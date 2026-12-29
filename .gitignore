@@ -3,8 +3,10 @@ build/
 app/build/
 local.properties
 .idea/
+.kotlin/
 *.iml
-*.apk
+*.idsig
 *.aab
+/*.apk
 app/keystore/
 .DS_Store
