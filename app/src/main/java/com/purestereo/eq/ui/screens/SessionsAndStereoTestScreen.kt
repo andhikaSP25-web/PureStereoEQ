@@ -1,7 +1,5 @@
 package com.purestereo.eq.ui.screens
 
-import android.content.Intent
-import android.provider.Settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -50,7 +48,6 @@ import com.purestereo.eq.model.StereoEqState
 import com.purestereo.eq.model.StereoPreset
 import com.purestereo.eq.model.formatDbOneDecimal
 import com.purestereo.eq.service.EqualizerForegroundService
-import com.purestereo.eq.service.MediaNotificationTrackerService
 import com.purestereo.eq.ui.EqViewModel
 import com.purestereo.eq.ui.theme.PowerAmoledColors
 
@@ -67,9 +64,6 @@ fun SessionsAndStereoTestScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val notifListenerGranted = remember(detectedPlayers) {
-        MediaNotificationTrackerService.isPermissionGranted(context)
-    }
     var showDevicePresetMenu by remember { mutableStateOf(false) }
 
     Column(
@@ -285,7 +279,7 @@ fun SessionsAndStereoTestScreen(
                     )
                     Text(
                         text = if (telemetry.globalMixSupported)
-                            "Menangkap pemutar yang tidak menyiarkan AudioSessionId"
+                            "Menangkap semua pemutar musik & video secara global tanpa izin sensitif"
                         else
                             "Dibatasi driver OEM pada perangkat ini (Per-App Session tetap aktif)",
                         color = PowerAmoledColors.TextSecondary,
@@ -300,44 +294,18 @@ fun SessionsAndStereoTestScreen(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Notification Listener Advanced Player Tracking Permission Card
-            Row(
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(10.dp))
-                    .background(PowerAmoledColors.SurfaceCard)
-                    .border(1.dp, PowerAmoledColors.BorderSubtle, RoundedCornerShape(10.dp))
-                    .clickable {
-                        try {
-                            context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                        } catch (_: Throwable) {
-                        }
-                    }
-                    .padding(10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                    .background(PowerAmoledColors.PureEmerald.copy(alpha = 0.08f))
+                    .border(1.dp, PowerAmoledColors.PureEmerald.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                    .padding(10.dp)
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Advanced Media Player Tracking",
-                        color = PowerAmoledColors.TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = if (notifListenerGranted)
-                            "Izin aktif • Mendeteksi MediaSession YouTube, Spotify, dll."
-                        else
-                            "Ketuk untuk mengaktifkan izin Notification Listener (seperti Poweramp EQ)",
-                        color = if (notifListenerGranted) PowerAmoledColors.PureEmerald else PowerAmoledColors.GainMidYellow,
-                        fontSize = 11.sp
-                    )
-                }
                 Text(
-                    text = if (notifListenerGranted) "ON" else "Setup",
-                    color = PowerAmoledColors.LeftCyan,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold
+                    text = "Privacy-First Global Engine: Terhubung otomatis ke Spotify, YouTube Music, VLC & pemutar lain melalui AudioEffect Control Panel & Session Broadcast tanpa meminta izin baca notifikasi atau internet.",
+                    color = PowerAmoledColors.TextSecondary,
+                    fontSize = 11.sp
                 )
             }
 
@@ -395,15 +363,15 @@ fun SessionsAndStereoTestScreen(
             if (detectedPlayers.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "Active Media Controllers:",
+                    text = "Active Playback Streams:",
                     color = PowerAmoledColors.TextSecondary,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold
                 )
                 detectedPlayers.forEach { mp ->
                     Text(
-                        text = "• ${mp.appName}: ${mp.trackTitle} ${if (mp.isPlaying) "(Playing)" else "(Paused)"}",
-                        color = if (mp.isPlaying) PowerAmoledColors.GainLowLime else PowerAmoledColors.TextMuted,
+                        text = "• ${mp.appName}: ${mp.trackTitle}",
+                        color = PowerAmoledColors.GainLowLime,
                         fontSize = 11.sp,
                         modifier = Modifier.padding(top = 2.dp)
                     )
