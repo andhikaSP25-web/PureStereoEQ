@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Left Channel Bars (Cyan/Blue) -->
+    <path
+        android:fillColor="#00B8FF"
+        android:pathData="M31,34h6v40h-6z" />
+    <path
+        android:fillColor="#00E5FF"
+        android:pathData="M43,26h6v56h-6z" />
+    <!-- Center Divider -->
+    <path
+        android:fillColor="#2E2E36"
+        android:pathData="M53,24h2v60h-2z" />
+    <!-- Right Channel Bars (Lime/Orange Poweramp Spectrum) -->
+    <path
+        android:fillColor="#AEEA00"
+        android:pathData="M59,30h6v48h-6z" />
+    <path
+        android:fillColor="#FF6D00"
+        android:pathData="M71,38h6v32h-6z" />
+    <!-- Slider Caps -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M29,48h10v4h-10zM41,38h10v4h-10zM57,58h10v4h-10zM69,46h10v4h-10z" />
+</vector>

@@ -1,0 +1,625 @@
+package com.purestereo.eq.data
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.purestereo.eq.audio.BiquadDspMath
+import com.purestereo.eq.audio.DualChannelDynamicsEngine
+import com.purestereo.eq.model.ChannelProfile
+import com.purestereo.eq.model.EqBand
+import com.purestereo.eq.model.EqMode
+import com.purestereo.eq.model.FilterType
+import com.purestereo.eq.model.GraphicBandCount
+import com.purestereo.eq.model.StereoChannelMode
+import com.purestereo.eq.model.StereoEqState
+import com.purestereo.eq.model.StereoPreset
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.util.UUID
+
+private val Context.eqDataStore: DataStore<Preferences> by preferencesDataStore(name = "pure_stereo_eq_store")
+
+enum class TargetChannel {
+    FOLLOW_MODE,
+    LEFT,
+    RIGHT,
+    BOTH
+}
+
+class EqRepository(
+    private val appContext: Context,
+    private val engine: DualChannelDynamicsEngine
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        prettyPrint = true
+    }
+
+    private val keyEqState = stringPreferencesKey("stereo_eq_state_v1")
+    private val keyCustomPresets = stringPreferencesKey("custom_presets_v1")
+    private val keyDeviceBindings = stringPreferencesKey("device_preset_bindings_v1")
+
+    private val _state = MutableStateFlow(StereoEqState())
+    val state: StateFlow<StereoEqState> = _state.asStateFlow()
+
+    private val _customPresets = MutableStateFlow<List<StereoPreset>>(emptyList())
+    val customPresets: StateFlow<List<StereoPreset>> = _customPresets.asStateFlow()
+
+    private val _deviceBindings = MutableStateFlow<Map<String, String>>(emptyMap())
+    val deviceBindings: StateFlow<Map<String, String>> = _deviceBindings.asStateFlow()
+
+    private var saveDebounceJob: Job? = null
+
+    init {
+        scope.launch {
+            loadPersistedData()
+            observeOutputDeviceAutoSwitch()
+        }
+    }
+
+    private suspend fun loadPersistedData() {
+        try {
+            val prefs = appContext.eqDataStore.data.first()
+            prefs[keyEqState]?.let { raw ->
+                val decoded = json.decodeFromString<StereoEqState>(raw)
+                _state.value = decoded
+                engine.updateState(decoded, immediate = true)
+            } ?: run {
+                engine.updateState(_state.value, immediate = true)
+            }
+
+            prefs[keyCustomPresets]?.let { raw ->
+                _customPresets.value = json.decodeFromString<List<StereoPreset>>(raw)
+            }
+
+            prefs[keyDeviceBindings]?.let { raw ->
+                _deviceBindings.value = json.decodeFromString<Map<String, String>>(raw)
+            }
+        } catch (_: Throwable) {
+            engine.updateState(_state.value, immediate = true)
+        }
+    }
+
+    private fun observeOutputDeviceAutoSwitch() {
+        scope.launch {
+            engine.outputDeviceChanged.collect { device ->
+                if (device == null) return@collect
+                val boundPresetId = _deviceBindings.value[device.deviceKey] ?: return@collect
+                val preset = (BuiltInPresets.all + _customPresets.value)
+                    .firstOrNull { it.id == boundPresetId } ?: return@collect
+                applyPreset(preset)
+            }
+        }
+    }
+
+    private fun commitState(transform: (StereoEqState) -> StereoEqState) {
+        val updated = transform(_state.value)
+        _state.value = updated
+        engine.updateState(updated)
+        schedulePersist(updated)
+    }
+
+    private fun schedulePersist(snapshot: StereoEqState) {
+        saveDebounceJob?.cancel()
+        saveDebounceJob = scope.launch {
+            delay(250L)
+            try {
+                appContext.eqDataStore.edit { prefs ->
+                    prefs[keyEqState] = json.encodeToString(snapshot)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun resolveEditTargets(current: StereoEqState, target: TargetChannel): Pair<Boolean, Boolean> {
+        return when (target) {
+            TargetChannel.BOTH -> true to true
+            TargetChannel.LEFT -> true to false
+            TargetChannel.RIGHT -> false to true
+            TargetChannel.FOLLOW_MODE -> when (current.channelMode) {
+                StereoChannelMode.LINKED, StereoChannelMode.SPLIT_VIEW -> true to true
+                StereoChannelMode.LEFT_ONLY -> true to false
+                StereoChannelMode.RIGHT_ONLY -> false to true
+            }
+        }
+    }
+
+    fun setMasterEnabled(enabled: Boolean) {
+        commitState { it.copy(masterEnabled = enabled) }
+    }
+
+    fun setChannelMode(mode: StereoChannelMode) {
+        commitState { it.copy(channelMode = mode) }
+    }
+
+    fun setEqMode(mode: EqMode) {
+        commitState { it.copy(eqMode = mode) }
+    }
+
+    fun setGraphicBandCount(newCount: GraphicBandCount) {
+        commitState { current ->
+            if (current.graphicBandCount == newCount &&
+                current.leftChannel.graphicBands.size == newCount.count &&
+                current.rightChannel.graphicBands.size == newCount.count
+            ) {
+                return@commitState current
+            }
+
+            val sr = engine.telemetry.value.sampleRateHz.toDouble()
+            val remappedL = remapGraphicBands(current.leftChannel, newCount, current.smoothnessQMultiplier, sr)
+            val remappedR = remapGraphicBands(current.rightChannel, newCount, current.smoothnessQMultiplier, sr)
+            current.copy(
+                graphicBandCount = newCount,
+                leftChannel = current.leftChannel.copy(graphicBands = remappedL),
+                rightChannel = current.rightChannel.copy(graphicBands = remappedR)
+            )
+        }
+    }
+
+    private fun remapGraphicBands(
+        profile: ChannelProfile,
+        newCount: GraphicBandCount,
+        smoothness: Double,
+        sampleRateHz: Double
+    ): List<EqBand> {
+        val cascade = BiquadDspMath.buildChannelCascade(
+            channel = profile.copy(bassToneDb = 0.0, trebleToneDb = 0.0),
+            mode = EqMode.GRAPHIC,
+            sampleRateHz = sampleRateHz,
+            smoothnessQMultiplier = smoothness
+        )
+        return newCount.frequencies().mapIndexed { index, freq ->
+            val sampledGain = BiquadDspMath.evaluateCascadeDb(cascade, freq, sampleRateHz)
+            val rounded = kotlin.math.round(sampledGain * 10.0) / 10.0
+            EqBand(
+                id = index,
+                frequencyHz = freq,
+                gainDb = rounded.coerceIn(-24.0, 24.0),
+                q = newCount.baseQ,
+                filterType = FilterType.PEAKING,
+                enabled = true
+            )
+        }
+    }
+
+    fun updatePreamp(db: Double, target: TargetChannel = TargetChannel.FOLLOW_MODE) {
+        val clamped = (kotlin.math.round(db * 10.0) / 10.0).coerceIn(-24.0, 12.0)
+        commitState { current ->
+            val (editL, editR) = resolveEditTargets(current, target)
+            current.copy(
+                leftChannel = if (editL) current.leftChannel.copy(preampDb = clamped) else current.leftChannel,
+                rightChannel = if (editR) current.rightChannel.copy(preampDb = clamped) else current.rightChannel
+            )
+        }
+    }
+
+    fun updateChannelTrims(leftTrimDb: Double, rightTrimDb: Double) {
+        val l = (kotlin.math.round(leftTrimDb * 10.0) / 10.0).coerceIn(-12.0, 12.0)
+        val r = (kotlin.math.round(rightTrimDb * 10.0) / 10.0).coerceIn(-12.0, 12.0)
+        commitState { current ->
+            current.copy(
+                leftChannel = current.leftChannel.copy(trimDb = l),
+                rightChannel = current.rightChannel.copy(trimDb = r)
+            )
+        }
+    }
+
+    fun updateBassTone(
+        gainDb: Double,
+        freqHz: Double? = null,
+        target: TargetChannel = TargetChannel.FOLLOW_MODE
+    ) {
+        val g = (kotlin.math.round(gainDb * 10.0) / 10.0).coerceIn(-15.0, 15.0)
+        commitState { current ->
+            val (editL, editR) = resolveEditTargets(current, target)
+            current.copy(
+                leftChannel = if (editL) {
+                    current.leftChannel.copy(
+                        bassToneDb = g,
+                        bassFreqHz = freqHz?.coerceIn(30.0, 250.0) ?: current.leftChannel.bassFreqHz
+                    )
+                } else current.leftChannel,
+                rightChannel = if (editR) {
+                    current.rightChannel.copy(
+                        bassToneDb = g,
+                        bassFreqHz = freqHz?.coerceIn(30.0, 250.0) ?: current.rightChannel.bassFreqHz
+                    )
+                } else current.rightChannel,
+                activePresetName = markModifiedName(current.activePresetName)
+            )
+        }
+    }
+
+    fun updateTrebleTone(
+        gainDb: Double,
+        freqHz: Double? = null,
+        target: TargetChannel = TargetChannel.FOLLOW_MODE
+    ) {
+        val g = (kotlin.math.round(gainDb * 10.0) / 10.0).coerceIn(-15.0, 15.0)
+        commitState { current ->
+            val (editL, editR) = resolveEditTargets(current, target)
+            current.copy(
+                leftChannel = if (editL) {
+                    current.leftChannel.copy(
+                        trebleToneDb = g,
+                        trebleFreqHz = freqHz?.coerceIn(2500.0, 16000.0) ?: current.leftChannel.trebleFreqHz
+                    )
+                } else current.leftChannel,
+                rightChannel = if (editR) {
+                    current.rightChannel.copy(
+                        trebleToneDb = g,
+                        trebleFreqHz = freqHz?.coerceIn(2500.0, 16000.0) ?: current.rightChannel.trebleFreqHz
+                    )
+                } else current.rightChannel,
+                activePresetName = markModifiedName(current.activePresetName)
+            )
+        }
+    }
+
+    fun updateBandGain(
+        bandIndex: Int,
+        gainDb: Double,
+        target: TargetChannel = TargetChannel.FOLLOW_MODE
+    ) {
+        commitState { current ->
+            val limit = current.maxGainRangeDb
+            val clamped = (kotlin.math.round(gainDb * 10.0) / 10.0).coerceIn(-limit, limit)
+            val (editL, editR) = resolveEditTargets(current, target)
+
+            fun updateProfile(profile: ChannelProfile): ChannelProfile {
+                return when (current.eqMode) {
+                    EqMode.GRAPHIC -> {
+                        if (bandIndex !in profile.graphicBands.indices) return profile
+                        val copy = profile.graphicBands.toMutableList()
+                        copy[bandIndex] = copy[bandIndex].copy(gainDb = clamped)
+                        profile.copy(graphicBands = copy)
+                    }
+                    EqMode.PARAMETRIC -> {
+                        if (bandIndex !in profile.parametricBands.indices) return profile
+                        val copy = profile.parametricBands.toMutableList()
+                        copy[bandIndex] = copy[bandIndex].copy(gainDb = clamped)
+                        profile.copy(parametricBands = copy)
+                    }
+                }
+            }
+
+            current.copy(
+                leftChannel = if (editL) updateProfile(current.leftChannel) else current.leftChannel,
+                rightChannel = if (editR) updateProfile(current.rightChannel) else current.rightChannel,
+                activePresetName = markModifiedName(current.activePresetName)
+            )
+        }
+    }
+
+    fun updateParametricBand(
+        bandIndex: Int,
+        updatedBand: EqBand,
+        target: TargetChannel = TargetChannel.FOLLOW_MODE
+    ) {
+        commitState { current ->
+            val (editL, editR) = resolveEditTargets(current, target)
+            val sanitized = updatedBand.copy(
+                frequencyHz = updatedBand.frequencyHz.coerceIn(20.0, 20000.0),
+                gainDb = (kotlin.math.round(updatedBand.gainDb * 10.0) / 10.0)
+                    .coerceIn(-current.maxGainRangeDb, current.maxGainRangeDb),
+                q = (kotlin.math.round(updatedBand.q * 100.0) / 100.0).coerceIn(0.1, 12.0)
+            )
+
+            fun applyTo(profile: ChannelProfile): ChannelProfile {
+                if (bandIndex !in profile.parametricBands.indices) return profile
+                val list = profile.parametricBands.toMutableList()
+                list[bandIndex] = sanitized.copy(id = bandIndex)
+                return profile.copy(parametricBands = list)
+            }
+
+            current.copy(
+                leftChannel = if (editL) applyTo(current.leftChannel) else current.leftChannel,
+                rightChannel = if (editR) applyTo(current.rightChannel) else current.rightChannel,
+                activePresetName = markModifiedName(current.activePresetName)
+            )
+        }
+    }
+
+    fun addParametricBand() {
+        commitState { current ->
+            fun appendBand(profile: ChannelProfile): ChannelProfile {
+                if (profile.parametricBands.size >= 16) return profile
+                val nextId = profile.parametricBands.size
+                val list = profile.parametricBands + EqBand(
+                    id = nextId,
+                    frequencyHz = 1000.0,
+                    gainDb = 0.0,
+                    q = 1.41,
+                    filterType = FilterType.PEAKING,
+                    enabled = true
+                )
+                return profile.copy(parametricBands = list)
+            }
+            current.copy(
+                eqMode = EqMode.PARAMETRIC,
+                leftChannel = appendBand(current.leftChannel),
+                rightChannel = appendBand(current.rightChannel)
+            )
+        }
+    }
+
+    fun removeParametricBand(bandIndex: Int) {
+        commitState { current ->
+            fun removeAt(profile: ChannelProfile): ChannelProfile {
+                if (profile.parametricBands.size <= 2 || bandIndex !in profile.parametricBands.indices) return profile
+                val list = profile.parametricBands.toMutableList().apply { removeAt(bandIndex) }
+                    .mapIndexed { idx, band -> band.copy(id = idx) }
+                return profile.copy(parametricBands = list)
+            }
+            current.copy(
+                leftChannel = removeAt(current.leftChannel),
+                rightChannel = removeAt(current.rightChannel)
+            )
+        }
+    }
+
+    fun setAutoPreampHeadroom(enabled: Boolean) {
+        commitState { it.copy(autoPreampHeadroom = enabled) }
+    }
+
+    fun setSafetyCeilingLimiter(enabled: Boolean) {
+        commitState { it.copy(safetyCeilingLimiter = enabled) }
+    }
+
+    fun setSmoothnessQMultiplier(multiplier: Double) {
+        commitState { it.copy(smoothnessQMultiplier = multiplier.coerceIn(0.55, 1.50)) }
+    }
+
+    fun setGlobalMixFallback(enabled: Boolean) {
+        commitState { it.copy(globalMixFallback = enabled) }
+    }
+
+    fun setMaxGainRangeDb(rangeDb: Double) {
+        val valid = if (rangeDb > 18.0) 24.0 else 15.0
+        commitState { it.copy(maxGainRangeDb = valid) }
+    }
+
+    fun setStartOnBoot(enabled: Boolean) {
+        commitState { it.copy(startOnBoot = enabled) }
+    }
+
+    // --- Dual-Channel Stereo Operations ---
+
+    fun copyLeftToRight() {
+        commitState { current ->
+            current.copy(
+                rightChannel = current.leftChannel,
+                activePresetName = markModifiedName(current.activePresetName)
+            )
+        }
+    }
+
+    fun copyRightToLeft() {
+        commitState { current ->
+            current.copy(
+                leftChannel = current.rightChannel,
+                activePresetName = markModifiedName(current.activePresetName)
+            )
+        }
+    }
+
+    fun swapLeftAndRight() {
+        commitState { current ->
+            current.copy(
+                leftChannel = current.rightChannel,
+                rightChannel = current.leftChannel,
+                activePresetName = markModifiedName(current.activePresetName)
+            )
+        }
+    }
+
+    fun smoothActiveChannelCurve(target: TargetChannel = TargetChannel.FOLLOW_MODE) {
+        commitState { current ->
+            val (editL, editR) = resolveEditTargets(current, target)
+            fun smooth(profile: ChannelProfile): ChannelProfile {
+                if (current.eqMode != EqMode.GRAPHIC) return profile
+                val bands = profile.graphicBands
+                if (bands.size < 3) return profile
+                val smoothed = bands.mapIndexed { i, band ->
+                    val prev = bands[(i - 1).coerceAtLeast(0)].gainDb
+                    val curr = band.gainDb
+                    val next = bands[(i + 1).coerceAtMost(bands.lastIndex)].gainDb
+                    val avg = kotlin.math.round(((prev + 2.0 * curr + next) / 4.0) * 10.0) / 10.0
+                    band.copy(gainDb = avg)
+                }
+                return profile.copy(graphicBands = smoothed)
+            }
+            current.copy(
+                leftChannel = if (editL) smooth(current.leftChannel) else current.leftChannel,
+                rightChannel = if (editR) smooth(current.rightChannel) else current.rightChannel,
+                activePresetName = markModifiedName(current.activePresetName)
+            )
+        }
+    }
+
+    fun invertActiveChannelGains(target: TargetChannel = TargetChannel.FOLLOW_MODE) {
+        commitState { current ->
+            val (editL, editR) = resolveEditTargets(current, target)
+            fun invert(profile: ChannelProfile): ChannelProfile {
+                return profile.copy(
+                    bassToneDb = -profile.bassToneDb,
+                    trebleToneDb = -profile.trebleToneDb,
+                    graphicBands = profile.graphicBands.map { it.copy(gainDb = -it.gainDb) },
+                    parametricBands = profile.parametricBands.map { it.copy(gainDb = -it.gainDb) }
+                )
+            }
+            current.copy(
+                leftChannel = if (editL) invert(current.leftChannel) else current.leftChannel,
+                rightChannel = if (editR) invert(current.rightChannel) else current.rightChannel,
+                activePresetName = markModifiedName(current.activePresetName)
+            )
+        }
+    }
+
+    fun resetFlat(target: TargetChannel = TargetChannel.BOTH) {
+        commitState { current ->
+            val (editL, editR) = resolveEditTargets(current, target)
+            val clean = ChannelProfile(
+                graphicBands = ChannelProfile.createDefaultGraphicBands(current.graphicBandCount),
+                parametricBands = ChannelProfile.createDefaultParametricBands()
+            )
+            current.copy(
+                leftChannel = if (editL) clean else current.leftChannel,
+                rightChannel = if (editR) clean else current.rightChannel,
+                activePresetName = if (editL && editR) "Flat Reference (0 dB)" else markModifiedName(current.activePresetName)
+            )
+        }
+    }
+
+    // --- Presets & AutoEQ Import / Export ---
+
+    fun applyPreset(preset: StereoPreset) {
+        commitState { current ->
+            val autoMode = if (preset.leftChannel != preset.rightChannel &&
+                current.channelMode == StereoChannelMode.LINKED
+            ) {
+                StereoChannelMode.SPLIT_VIEW
+            } else {
+                current.channelMode
+            }
+            current.copy(
+                eqMode = preset.eqMode,
+                graphicBandCount = preset.graphicBandCount,
+                channelMode = autoMode,
+                leftChannel = preset.leftChannel,
+                rightChannel = preset.rightChannel,
+                smoothnessQMultiplier = preset.smoothnessQMultiplier,
+                activePresetName = preset.name
+            )
+        }
+    }
+
+    fun saveCustomPreset(name: String): StereoPreset {
+        val snap = _state.value
+        val trimmed = name.trim().ifBlank { "Custom Stereo EQ" }
+        val preset = StereoPreset(
+            id = "custom_${UUID.randomUUID()}",
+            name = trimmed,
+            category = if (snap.leftChannel != snap.rightChannel) "Dual L/R Custom" else "Custom",
+            isBuiltIn = false,
+            eqMode = snap.eqMode,
+            graphicBandCount = snap.graphicBandCount,
+            leftChannel = snap.leftChannel,
+            rightChannel = snap.rightChannel,
+            smoothnessQMultiplier = snap.smoothnessQMultiplier
+        )
+        val updatedList = _customPresets.value + preset
+        _customPresets.value = updatedList
+        commitState { it.copy(activePresetName = preset.name) }
+        scope.launch {
+            appContext.eqDataStore.edit { prefs ->
+                prefs[keyCustomPresets] = json.encodeToString(updatedList)
+            }
+        }
+        return preset
+    }
+
+    fun deleteCustomPreset(presetId: String) {
+        val updatedList = _customPresets.value.filterNot { it.id == presetId }
+        _customPresets.value = updatedList
+        scope.launch {
+            appContext.eqDataStore.edit { prefs ->
+                prefs[keyCustomPresets] = json.encodeToString(updatedList)
+            }
+        }
+    }
+
+    fun bindPresetToDevice(deviceKey: String, presetId: String?) {
+        val updated = _deviceBindings.value.toMutableMap()
+        if (presetId == null) updated.remove(deviceKey) else updated[deviceKey] = presetId
+        _deviceBindings.value = updated
+        scope.launch {
+            appContext.eqDataStore.edit { prefs ->
+                prefs[keyDeviceBindings] = json.encodeToString(updated)
+            }
+        }
+    }
+
+    fun importAutoEq(
+        rawText: String,
+        target: TargetChannel,
+        presetLabel: String = "AutoEQ Import"
+    ): String? {
+        val current = _state.value
+        val (applyL, applyR) = resolveEditTargets(current, target)
+        val baseProfile = if (applyL) current.leftChannel else current.rightChannel
+        val parsed = AutoEqParser.parse(rawText, baseProfile) ?: return null
+
+        val nextChannelMode = if (applyL xor applyR) {
+            if (applyL) StereoChannelMode.LEFT_ONLY else StereoChannelMode.RIGHT_ONLY
+        } else {
+            current.channelMode
+        }
+
+        commitState { s ->
+            s.copy(
+                eqMode = parsed.detectedMode,
+                graphicBandCount = if (parsed.detectedMode == EqMode.GRAPHIC) GraphicBandCount.BANDS_31 else s.graphicBandCount,
+                channelMode = nextChannelMode,
+                leftChannel = if (applyL) parsed.profile else s.leftChannel,
+                rightChannel = if (applyR) parsed.profile else s.rightChannel,
+                activePresetName = presetLabel
+            )
+        }
+        return parsed.summary
+    }
+
+    fun exportCurrentPresetJson(): String {
+        val snap = _state.value
+        val exportObj = StereoPreset(
+            id = "export_${System.currentTimeMillis()}",
+            name = snap.activePresetName.removeSuffix(" *"),
+            category = "Exported Stereo",
+            isBuiltIn = false,
+            eqMode = snap.eqMode,
+            graphicBandCount = snap.graphicBandCount,
+            leftChannel = snap.leftChannel,
+            rightChannel = snap.rightChannel,
+            smoothnessQMultiplier = snap.smoothnessQMultiplier
+        )
+        return json.encodeToString(exportObj)
+    }
+
+    fun importStereoPresetJson(rawJson: String): Boolean {
+        return try {
+            val imported = json.decodeFromString<StereoPreset>(rawJson)
+                .copy(id = "custom_${UUID.randomUUID()}", isBuiltIn = false)
+            val updatedList = _customPresets.value + imported
+            _customPresets.value = updatedList
+            scope.launch {
+                appContext.eqDataStore.edit { prefs ->
+                    prefs[keyCustomPresets] = json.encodeToString(updatedList)
+                }
+            }
+            applyPreset(imported)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun markModifiedName(name: String): String {
+        return if (name.endsWith(" *")) name else "$name *"
+    }
+}
