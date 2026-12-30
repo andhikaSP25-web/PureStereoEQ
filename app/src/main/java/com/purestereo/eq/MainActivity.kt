@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -61,6 +62,16 @@ class MainActivity : ComponentActivity() {
     ) {
         viewModel.engine.refreshHardwareAudioInfo()
         viewModel.ensureEngineServiceStarted()
+        viewModel.startRtaIfEnabled()
+    }
+
+    private val rtaPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.setLiveSpectrumEnabled(true)
+            viewModel.startRtaIfEnabled()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -75,14 +86,30 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             PureStereoTheme {
-                PureStereoRootApp(viewModel = viewModel)
+                PureStereoRootApp(
+                    viewModel = viewModel,
+                    onRequestRtaPermission = {
+                        rtaPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                )
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        viewModel.startRtaIfEnabled()
     }
 
     override fun onResume() {
         super.onResume()
         viewModel.refreshAdbDumpStatusAndScan()
+        viewModel.startRtaIfEnabled()
+    }
+
+    override fun onStop() {
+        viewModel.stopRta()
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -90,10 +117,6 @@ class MainActivity : ComponentActivity() {
         captureControlPanelAudioSession(intent)
     }
 
-    /**
-     * Captures the calling player's AudioSessionId when launched directly from Spotify,
-     * YouTube Music, VLC, or Apple Music's "Equalizer" menu button.
-     */
     private fun captureControlPanelAudioSession(intent: Intent?) {
         if (intent?.action == AudioEffect.ACTION_DISPLAY_AUDIO_EFFECT_CONTROL_PANEL) {
             val sessionId = intent.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, -1)
@@ -121,19 +144,29 @@ class MainActivity : ComponentActivity() {
                 needed.add(Manifest.permission.BLUETOOTH_CONNECT)
             }
         }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.RECORD_AUDIO)
+        }
         if (needed.isNotEmpty()) {
             runtimePermissionLauncher.launch(needed.toTypedArray())
         } else {
             viewModel.ensureEngineServiceStarted()
+            viewModel.startRtaIfEnabled()
         }
     }
 }
 
 @Composable
-private fun PureStereoRootApp(viewModel: EqViewModel) {
+private fun PureStereoRootApp(
+    viewModel: EqViewModel,
+    onRequestRtaPermission: () -> Unit
+) {
     val eqState by viewModel.eqState.collectAsState()
     val telemetry by viewModel.telemetry.collectAsState()
     val curveData by viewModel.curveData.collectAsState()
+    val rtaSnapshot by viewModel.rtaSnapshot.collectAsState()
     val allPresets by viewModel.allPresets.collectAsState()
     val deviceBindings by viewModel.deviceBindings.collectAsState()
     val testSignalState by viewModel.testSignalState.collectAsState()
@@ -141,6 +174,11 @@ private fun PureStereoRootApp(viewModel: EqViewModel) {
     val serviceRunning by viewModel.serviceRunning.collectAsState()
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+
+    // Re-attach Live RTA Visualizer cleanly whenever primary active session changes
+    LaunchedEffect(telemetry.primarySessionId, eqState.liveSpectrumEnabled) {
+        viewModel.startRtaIfEnabled()
+    }
 
     Column(
         modifier = Modifier
@@ -154,9 +192,11 @@ private fun PureStereoRootApp(viewModel: EqViewModel) {
                     state = eqState,
                     telemetry = telemetry,
                     curveData = curveData,
+                    rtaSnapshot = rtaSnapshot,
                     presets = allPresets,
                     viewModel = viewModel,
-                    onJumpToSessions = { selectedTab = 1 }
+                    onJumpToSessions = { selectedTab = 1 },
+                    onRequestRtaPermission = onRequestRtaPermission
                 )
                 1 -> SessionsAndStereoTestScreen(
                     state = eqState,
@@ -175,7 +215,6 @@ private fun PureStereoRootApp(viewModel: EqViewModel) {
             }
         }
 
-        // Poweramp-style Bottom Rounded Pill Dock (NO knob icon — uses Bars, Linear Sliders/Stereo, Menu)
         PowerampBottomNavDock(
             selectedTab = selectedTab,
             onSelectTab = { selectedTab = it }

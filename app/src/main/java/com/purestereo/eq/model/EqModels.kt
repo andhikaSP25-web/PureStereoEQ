@@ -10,9 +10,29 @@ enum class EqMode(val label: String) {
 }
 
 /**
+ * Band Overlap Topology (matching Poweramp Equalizer's Band Overlap setting):
+ * - CASCADE: True series 64-bit Biquad cascade (adjacent bands sum organically for bold, significant impact)
+ * - ENVELOPE: Monotone Cubic Hermite Spline (non-overlapping flat plateaus)
+ */
+@Serializable
+enum class EqTopology(val label: String, val shortLabel: String) {
+    CASCADE("Cascade (Poweramp Bold)", "Cascade"),
+    ENVELOPE("Envelope (Flat Plateau)", "Envelope")
+}
+
+/**
+ * Multi-stage DynamicsProcessing resolution architecture (all stages <= 32 bands for Android 14/15/16 AIDL safety).
+ * All stages multiply inside the SAME single FFT pass -> 0% extra latency and 0% dynamic compression (MBC ratio = 1.0).
+ */
+@Serializable
+enum class StageResolutionMode(val label: String, val steps: Int, val detail: String) {
+    TRIPLE_94("94-Step Ultra-Max (Pre+LinMBC+Post)", 94, "1/9-oktaf • 3×32 band tergeser • Kehalusan Maksimal"),
+    DUAL_63("63-Step Dual-Stage (Pre+Post)", 63, "1/6-oktaf • 2×32 band tergeser • Tanpa tahap MBC"),
+    SINGLE_32("32-Step Classic (PreEQ)", 32, "1/3-oktaf • 1×32 band • Kompatibilitas dasar")
+}
+
+/**
  * FFT Block Size for Android DynamicsProcessing (VARIANT_FAVOR_FREQUENCY_RESOLUTION).
- * Larger block sizes yield exponentially finer sub-bass bin spacing (sampleRate / blockSize)
- * and eliminate circular-convolution harshness / stair-stepping in 20-120 Hz bass.
  */
 @Serializable
 enum class FftBlockSize(
@@ -23,7 +43,7 @@ enum class FftBlockSize(
     FAST_2048(2048, "2048 (Low Latency)", "~42 ms • 23.4 Hz/bin (Video/Game)"),
     SMOOTH_4096(4096, "4096 (Hi-Fi Smooth)", "~85 ms • 11.7 Hz/bin (Balanced)"),
     ULTRA_8192(8192, "8192 (Poweramp Ultra)", "~170 ms • 5.9 Hz/bin (Halus & Bersih)"),
-    MASTER_16384(16384, "16384 (Studio Max)", "~341 ms • 2.9 Hz/bin (Presisi 20 Hz)")
+    MASTER_16384(16384, "16384 (Studio Max)", "~341 ms • 2.9 Hz/bin (Halus Maksimal 20 Hz)")
 }
 
 @Serializable
@@ -32,9 +52,10 @@ enum class GraphicBandCount(
     val label: String,
     val baseQ: Double
 ) {
-    BANDS_10(10, "10 Band", 1.414),
-    BANDS_15(15, "15 Band", 2.145),
-    BANDS_31(31, "31 Band", 3.450);
+    // Exact ISO fractional-octave Q factors for rich, natural, non-muddy Cascade summing
+    BANDS_10(10, "10 Band", 1.414),  // 1-octave Q
+    BANDS_15(15, "15 Band", 2.145),  // 2/3-octave Q
+    BANDS_31(31, "31 Band", 4.318);  // Exact ISO 1/3-octave Q = sqrt(2^(1/3)) / (2^(1/3) - 1)
 
     fun frequencies(): List<Double> = when (this) {
         BANDS_10 -> ISO_10_FREQS
@@ -54,7 +75,6 @@ enum class GraphicBandCount(
             2500.0, 4000.0, 6300.0, 10000.0, 16000.0
         )
 
-        // Exact ISO 1/3-octave 31-band centers matching Poweramp Equalizer (20, 25, 32, 40, 50, 63, 80, 100 ... 20K)
         val ISO_31_FREQS = listOf(
             20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0,
             200.0, 250.0, 315.0, 400.0, 500.0, 630.0, 800.0, 1000.0, 1250.0, 1600.0,
@@ -142,26 +162,32 @@ data class ChannelProfile(
 data class StereoEqState(
     val masterEnabled: Boolean = true,
     val eqMode: EqMode = EqMode.GRAPHIC,
+    // TRUE CASCADE by default for bold, significant Poweramp-grade response!
+    val eqTopology: EqTopology = EqTopology.CASCADE,
     val graphicBandCount: GraphicBandCount = GraphicBandCount.BANDS_31,
     val channelMode: StereoChannelMode = StereoChannelMode.LINKED,
     val leftChannel: ChannelProfile = ChannelProfile(),
     val rightChannel: ChannelProfile = ChannelProfile(),
-    // Pure zero-compression true-peak headroom guard (subtracts composite peak + transient margin via linear inputGain)
+    // Auto-0dB Headroom Guard (crisp -0.5 dB ceiling by default so boosts stay bold & never clip!)
     val autoPreampHeadroom: Boolean = true,
-    // Hardware post-limiter OFF by default so output has 0% dynamic range compression
+    // Hardware post-limiter OFF by default -> 0% dynamic range compression
     val safetyCeilingLimiter: Boolean = false,
-    // Spectral curve smoothing factor (0.55 = ultra-silky broad, 0.85 = Poweramp smooth, 1.45 = crisp ISO)
-    val smoothnessQMultiplier: Double = 0.85,
-    // High-resolution FFT block size (8192 = 5.9 Hz/bin silky smooth sub-bass!)
-    val fftBlockSize: FftBlockSize = FftBlockSize.ULTRA_8192,
-    // Dual-stage staggered PreEQ(32)+PostEQ(32) for 63-step Android 15/16 AIDL-safe accuracy
+    // Cascade Q-width multiplier (1.00 = authentic ISO Cascade, < 1.0 = warmer/bolder overlap, > 1.0 = tighter)
+    val smoothnessQMultiplier: Double = 1.00,
+    // Studio Max 16384 FFT (2.9 Hz/bin down to 20 Hz) by default for maximum smoothness!
+    val fftBlockSize: FftBlockSize = FftBlockSize.MASTER_16384,
+    // 94-Step Triple-Stage (Pre32 + LinearMBC32 + Post32) default for maximum smoothness (1/9 octave)
+    val stageResolutionMode: StageResolutionMode = StageResolutionMode.TRIPLE_94,
+    // Legacy compatibility flag synced with stageResolutionMode
     val dualStageStaggeredEq: Boolean = true,
+    // Live Real-Time Audio Spectrum (RTA) & 0 dB Peak Meter overlay
+    val liveSpectrumEnabled: Boolean = true,
     // ADB DUMP AudioFlinger advanced session & sample-rate tracker
     val adbDumpTrackingEnabled: Boolean = true,
-    // Global output mix (Session 0) fallback ONLY when no per-app sessions are active (prevents double-EQ!)
+    // Global output mix (Session 0) fallback ONLY when no per-app sessions are active
     val globalMixFallback: Boolean = true,
-    // Generous inter-sample / transient true-peak headroom margin in dB for mastered -0.1 dBFS music
-    val headroomMarginDb: Double = -2.5,
+    // Crisp -0.5 dB default reserve so Cascade EQ changes feel bold & significant without clipping
+    val headroomMarginDb: Double = -0.5,
     // Max fader range (+/- 15 dB default like Poweramp, expandable to +/- 24 dB)
     val maxGainRangeDb: Double = 15.0,
     val startOnBoot: Boolean = true,
@@ -181,7 +207,7 @@ data class StereoPreset(
     val graphicBandCount: GraphicBandCount = GraphicBandCount.BANDS_31,
     val leftChannel: ChannelProfile,
     val rightChannel: ChannelProfile,
-    val smoothnessQMultiplier: Double = 0.85
+    val smoothnessQMultiplier: Double = 1.00
 )
 
 data class ActiveAudioSessionInfo(
@@ -218,7 +244,6 @@ fun formatFrequencyCompact(freqHz: Double): String {
                 if (formatted.endsWith("K")) formatted else "${formatted}K"
             }
         }
-        // Match Poweramp display convention: 31.5 Hz -> "32"
         freqHz in 31.0..32.0 -> "32"
         else -> freqHz.roundToInt().toString()
     }

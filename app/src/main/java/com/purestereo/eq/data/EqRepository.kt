@@ -11,9 +11,11 @@ import com.purestereo.eq.audio.DualChannelDynamicsEngine
 import com.purestereo.eq.model.ChannelProfile
 import com.purestereo.eq.model.EqBand
 import com.purestereo.eq.model.EqMode
+import com.purestereo.eq.model.EqTopology
 import com.purestereo.eq.model.FilterType
 import com.purestereo.eq.model.FftBlockSize
 import com.purestereo.eq.model.GraphicBandCount
+import com.purestereo.eq.model.StageResolutionMode
 import com.purestereo.eq.model.StereoChannelMode
 import com.purestereo.eq.model.StereoEqState
 import com.purestereo.eq.model.StereoPreset
@@ -182,6 +184,7 @@ class EqRepository(
         val evaluator = BiquadDspMath.createChannelEvaluator(
             channel = profile.copy(bassToneDb = 0.0, trebleToneDb = 0.0),
             mode = EqMode.GRAPHIC,
+            topology = _state.value.eqTopology,
             sampleRateHz = sampleRateHz,
             smoothnessQMultiplier = smoothness
         )
@@ -404,8 +407,25 @@ class EqRepository(
         commitState { it.copy(fftBlockSize = blockSize) }
     }
 
+    fun setEqTopology(topology: EqTopology) {
+        commitState { it.copy(eqTopology = topology) }
+    }
+
+    fun setStageResolutionMode(mode: StageResolutionMode) {
+        commitState {
+            it.copy(
+                stageResolutionMode = mode,
+                dualStageStaggeredEq = mode != StageResolutionMode.SINGLE_32
+            )
+        }
+    }
+
     fun setDualStageStaggeredEq(enabled: Boolean) {
-        commitState { it.copy(dualStageStaggeredEq = enabled) }
+        setStageResolutionMode(if (enabled) StageResolutionMode.TRIPLE_94 else StageResolutionMode.SINGLE_32)
+    }
+
+    fun setLiveSpectrumEnabled(enabled: Boolean) {
+        commitState { it.copy(liveSpectrumEnabled = enabled) }
     }
 
     fun setAdbDumpTrackingEnabled(enabled: Boolean) {
@@ -413,8 +433,39 @@ class EqRepository(
     }
 
     fun setHeadroomMarginDb(marginDb: Double) {
-        val clamped = (kotlin.math.round(marginDb * 10.0) / 10.0).coerceIn(-6.0, -0.5)
+        val clamped = (kotlin.math.round(marginDb * 10.0) / 10.0).coerceIn(-6.0, 0.0)
         commitState { it.copy(headroomMarginDb = clamped) }
+    }
+
+    /**
+     * One-tap studio alignment: sets manual Preamp so the composite Cascade EQ peak
+     * sits cleanly at exact 0.0 dB (preserving any relative L/R trim balance).
+     */
+    fun snapPreampToZeroDb(targetCeilingDb: Double = 0.0) {
+        commitState { current ->
+            val sr = engine.telemetry.value.sampleRateHz.toDouble()
+            val (specL, specR) = BiquadDspMath.computeStereoDynamicsSpecs(
+                left = current.leftChannel.copy(preampDb = 0.0),
+                right = current.rightChannel.copy(preampDb = 0.0),
+                mode = current.eqMode,
+                topology = current.eqTopology,
+                smoothnessQMultiplier = current.smoothnessQMultiplier,
+                autoPreampHeadroom = false,
+                headroomMarginDb = 0.0,
+                sampleRateHz = sr,
+                stageMode = current.stageResolutionMode
+            )
+            val worstRawPeak = kotlin.math.max(
+                specL.peakBoostDb + current.leftChannel.trimDb,
+                specR.peakBoostDb + current.rightChannel.trimDb
+            )
+            val exactPreamp = (kotlin.math.round((targetCeilingDb - worstRawPeak) * 10.0) / 10.0)
+                .coerceIn(-24.0, 12.0)
+            current.copy(
+                leftChannel = current.leftChannel.copy(preampDb = exactPreamp),
+                rightChannel = current.rightChannel.copy(preampDb = exactPreamp)
+            )
+        }
     }
 
     // --- Dual-Channel Stereo Operations ---

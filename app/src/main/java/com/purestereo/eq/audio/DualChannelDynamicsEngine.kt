@@ -11,6 +11,7 @@ import android.util.Log
 import com.purestereo.eq.model.ActiveAudioSessionInfo
 import com.purestereo.eq.model.FftBlockSize
 import com.purestereo.eq.model.OutputDeviceProfile
+import com.purestereo.eq.model.StageResolutionMode
 import com.purestereo.eq.model.StereoEqState
 import com.purestereo.eq.service.DumpedAudioSession
 import kotlinx.coroutines.CoroutineScope
@@ -30,9 +31,10 @@ import kotlin.math.abs
 data class EngineTelemetry(
     val sampleRateHz: Int = 48000,
     val framesPerBuffer: Int = 256,
-    val activeFftBlockSize: Int = FftBlockSize.ULTRA_8192.samples,
-    val activeDualStage: Boolean = true,
+    val activeFftBlockSize: Int = FftBlockSize.MASTER_16384.samples,
+    val activeStageMode: StageResolutionMode = StageResolutionMode.TRIPLE_94,
     val attachedSessions: List<ActiveAudioSessionInfo> = emptyList(),
+    val primarySessionId: Int = 0,
     val globalMixAttached: Boolean = false,
     val globalMixSuspendedForPerApp: Boolean = false,
     val globalMixSupported: Boolean = true,
@@ -41,6 +43,10 @@ data class EngineTelemetry(
     val effectivePreampRightDb: Float = 0f,
     val peakBoostLeftDb: Float = 0f,
     val peakBoostRightDb: Float = 0f,
+    val eqPeakFreqLeftHz: Double = 1000.0,
+    val eqPeakFreqRightHz: Double = 1000.0,
+    val eqNetPeakLeftDb: Float = 0f,
+    val eqNetPeakRightDb: Float = 0f,
     val autoHeadroomDb: Float = 0f,
     val isPureUncompressed: Boolean = true,
     val outputDevice: OutputDeviceProfile = OutputDeviceProfile(
@@ -53,19 +59,11 @@ data class EngineTelemetry(
 )
 
 /**
- * Studio-Grade Android Global Dual-Channel Equalizer Engine built on [DynamicsProcessing].
+ * Studio-Grade Android Global Dual-Channel Cascade Equalizer Engine (v3.0).
  *
- * v2.0 Ultra-Smooth Architecture:
- * 1. Frame-aligned high-resolution FFT block size (8192 default = 5.9 Hz/bin, up to 16384 = 2.9 Hz/bin)
- *    eliminates low-frequency circular-convolution distortion ("suara pecah").
- * 2. Dual-Stage Staggered PreEQ (32 bands) + PostEQ (32 bands) = 63 independent fine steps per channel
- *    (Left Ch 0 & Right Ch 1), 100% immune to Android 14/15/16 AIDL's 32-band per-stage cap.
- * 3. Exclusive Session Routing: automatically suspends Global Session 0 whenever dedicated per-app
- *    sessions are active so audio NEVER undergoes double-EQ processing.
- * 4. Diff-only coalesced Binder IPC updates (~33 ms): only sends bands that changed >= 0.04 dB,
- *    preventing audioserver IPC stalls, pops, and crackles while sliding faders live.
- * 5. Zero Compression: MBC completely disabled at native construction (`mbcInUse = false`) and
- *    Limiter bypassed by default, guarded by linear Slope-Aware True-Peak Auto-Preamp Headroom.
+ * Uses up to 3 staggered 32-band in-FFT stages (`PreEQ 32 + Static-Linear MBC 32 (ratio=1.0) + PostEQ 32`)
+ * = 94 independent 1/9-octave frequency steps per channel (Left Ch 0 & Right Ch 1), paired with
+ * 16384-sample FFT block alignment (2.93 Hz/bin) for maximum smoothness & 0% dynamic compression.
  */
 class DualChannelDynamicsEngine(
     private val appContext: Context
@@ -75,7 +73,7 @@ class DualChannelDynamicsEngine(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val engineMutex = Mutex()
 
-    private val stageBandCount = BiquadDspMath.STAGE_BAND_COUNT // 32 per stage (AIDL safe)
+    private val stageBandCount = BiquadDspMath.STAGE_BAND_COUNT // 32 per stage (Android 14-16 AIDL safe)
 
     private class SessionHolder(
         val sessionId: Int,
@@ -84,14 +82,18 @@ class DualChannelDynamicsEngine(
         val source: String,
         val streamSampleRateHz: Int,
         val fftBlockSize: Int,
-        val dualStageActive: Boolean,
+        val actualStageMode: StageResolutionMode,
         val dp: DynamicsProcessing,
         val preEqLeft: DynamicsProcessing.Eq,
         val preEqRight: DynamicsProcessing.Eq,
+        val linMbcLeft: DynamicsProcessing.Mbc?,
+        val linMbcRight: DynamicsProcessing.Mbc?,
         val postEqLeft: DynamicsProcessing.Eq?,
         val postEqRight: DynamicsProcessing.Eq?,
         val lastPreGainsL: FloatArray,
         val lastPreGainsR: FloatArray,
+        val lastMbcGainsL: FloatArray,
+        val lastMbcGainsR: FloatArray,
         val lastPostGainsL: FloatArray,
         val lastPostGainsR: FloatArray,
         var lastInputGainL: Float = Float.NaN,
@@ -112,8 +114,8 @@ class DualChannelDynamicsEngine(
 
     private var latestState: StereoEqState = StereoEqState()
     private var globalMixBlockedByOem: Boolean = false
-    private var lastBuiltBlockSize: Int = FftBlockSize.ULTRA_8192.samples
-    private var lastBuiltDualStage: Boolean = true
+    private var lastBuiltBlockSize: Int = FftBlockSize.MASTER_16384.samples
+    private var lastBuiltStageMode: StageResolutionMode = StageResolutionMode.TRIPLE_94
 
     private var pendingUpdateJob: Job? = null
     private var latestComputation: Pair<BiquadDspMath.EffectiveChannelComputation, BiquadDspMath.EffectiveChannelComputation>? = null
@@ -216,9 +218,6 @@ class DualChannelDynamicsEngine(
         )
     }
 
-    /**
-     * Registers or attaches an app's audio session ID (from Broadcast, Control Panel, or Test Tone).
-     */
     fun onAudioSessionOpened(
         sessionId: Int,
         packageName: String,
@@ -256,16 +255,11 @@ class DualChannelDynamicsEngine(
         }
     }
 
-    /**
-     * Synchronizes active playback sessions discovered by ADB `dumpsys media.audio_flinger`.
-     * Automatically attaches newly discovered players and cleans up stale ADB-discovered sessions.
-     */
     fun syncAdbDumpedSessions(dumped: List<DumpedAudioSession>) {
         scope.launch {
             engineMutex.withLock {
                 val activeIds = dumped.map { it.sessionId }.toSet()
 
-                // Remove stale ADB-discovered sessions that stopped playing
                 val toRemove = knownAppSessions.entries
                     .filter { (sid, meta) -> meta.source == "ADB DUMP" && sid !in activeIds }
                     .map { it.key }
@@ -274,16 +268,12 @@ class DualChannelDynamicsEngine(
                     releaseSessionLocked(sid)
                 }
 
-                // Attach newly playing sessions with their exact hardware stream sample rate!
                 var changed = toRemove.isNotEmpty()
                 for (item in dumped) {
                     val existing = sessions[item.sessionId]
                     val srChanged = existing != null && item.sampleRateHz in 8000..384000 &&
                         existing.streamSampleRateHz != item.sampleRateHz
-
-                    if (srChanged) {
-                        releaseSessionLocked(item.sessionId)
-                    }
+                    if (srChanged) releaseSessionLocked(item.sessionId)
 
                     if (!sessions.containsKey(item.sessionId)) {
                         knownAppSessions[item.sessionId] = KnownSessionMeta(
@@ -291,12 +281,7 @@ class DualChannelDynamicsEngine(
                             source = "ADB DUMP",
                             sampleRateHz = item.sampleRateHz
                         )
-                        attachSessionLocked(
-                            sessionId = item.sessionId,
-                            packageName = item.packageName,
-                            source = "ADB DUMP",
-                            streamSampleRateHz = item.sampleRateHz
-                        )
+                        attachSessionLocked(item.sessionId, item.packageName, "ADB DUMP", item.sampleRateHz)
                         applyLatestComputationToSessionLocked(item.sessionId, forceFullPush = true)
                         changed = true
                     }
@@ -310,10 +295,6 @@ class DualChannelDynamicsEngine(
         }
     }
 
-    /**
-     * Updates the stereo EQ configuration with 33 ms coalesced diff-only Binder IPC
-     * (zero audioserver IPC flooding, zero clicks/pops while dragging faders).
-     */
     fun updateState(newState: StereoEqState, immediate: Boolean = false) {
         latestState = newState
         if (immediate) {
@@ -321,7 +302,6 @@ class DualChannelDynamicsEngine(
             scope.launch { applyStateNow(newState) }
             return
         }
-        // Coalesce rapid drag gestures into clean ~30 Hz diff-only hardware updates
         if (pendingUpdateJob?.isActive == true) return
         pendingUpdateJob = scope.launch {
             delay(32L)
@@ -333,50 +313,71 @@ class DualChannelDynamicsEngine(
         engineMutex.withLock {
             val structuralChange =
                 state.fftBlockSize.samples != lastBuiltBlockSize ||
-                    state.dualStageStaggeredEq != lastBuiltDualStage
+                    state.stageResolutionMode != lastBuiltStageMode
 
             if (structuralChange) {
                 lastBuiltBlockSize = state.fftBlockSize.samples
-                lastBuiltDualStage = state.dualStageStaggeredEq
+                lastBuiltStageMode = state.stageResolutionMode
                 rebuildAllSessionsLocked()
             }
 
-            // Ensure known per-app sessions are attached
             for ((sid, meta) in knownAppSessions) {
                 if (!sessions.containsKey(sid)) {
                     attachSessionLocked(sid, meta.packageName, meta.source, meta.sampleRateHz)
                 }
             }
 
-            // Guarantee NO double-EQ processing between Global Session 0 and per-app sessions!
             reconcileGlobalMixExclusivityLocked()
 
             val sr = resolvePrimarySampleRateHzLocked().toDouble()
+            val effectiveStageMode = sessions.values.firstOrNull()?.actualStageMode ?: state.stageResolutionMode
+
             val computed = BiquadDspMath.computeStereoDynamicsSpecs(
                 left = state.leftChannel,
                 right = state.rightChannel,
                 mode = state.eqMode,
+                topology = state.eqTopology,
                 smoothnessQMultiplier = state.smoothnessQMultiplier,
                 autoPreampHeadroom = state.autoPreampHeadroom,
                 headroomMarginDb = state.headroomMarginDb,
                 sampleRateHz = sr,
-                dualStageStaggered = state.dualStageStaggeredEq
+                stageMode = effectiveStageMode
             )
             latestComputation = computed
             val (leftSpec, rightSpec) = computed
 
             for (holder in sessions.values) {
-                pushSpecDiffToHolderLocked(holder, leftSpec, rightSpec, state, forceFullPush = structuralChange)
+                // Recompute specifically if a session fell back to a different stage mode
+                val (hLeft, hRight) = if (holder.actualStageMode == effectiveStageMode) {
+                    leftSpec to rightSpec
+                } else {
+                    BiquadDspMath.computeStereoDynamicsSpecs(
+                        left = state.leftChannel,
+                        right = state.rightChannel,
+                        mode = state.eqMode,
+                        topology = state.eqTopology,
+                        smoothnessQMultiplier = state.smoothnessQMultiplier,
+                        autoPreampHeadroom = state.autoPreampHeadroom,
+                        headroomMarginDb = state.headroomMarginDb,
+                        sampleRateHz = holder.streamSampleRateHz.toDouble(),
+                        stageMode = holder.actualStageMode
+                    )
+                }
+                pushSpecDiffToHolderLocked(holder, hLeft, hRight, state, forceFullPush = structuralChange)
             }
 
             _telemetry.value = _telemetry.value.copy(
                 sampleRateHz = sr.toInt(),
                 activeFftBlockSize = state.fftBlockSize.samples,
-                activeDualStage = sessions.values.firstOrNull()?.dualStageActive ?: state.dualStageStaggeredEq,
+                activeStageMode = effectiveStageMode,
                 effectivePreampLeftDb = leftSpec.effectiveInputGainDb,
                 effectivePreampRightDb = rightSpec.effectiveInputGainDb,
                 peakBoostLeftDb = leftSpec.peakBoostDb.toFloat(),
                 peakBoostRightDb = rightSpec.peakBoostDb.toFloat(),
+                eqPeakFreqLeftHz = leftSpec.peakFreqHz,
+                eqPeakFreqRightHz = rightSpec.peakFreqHz,
+                eqNetPeakLeftDb = leftSpec.netPeakDb.toFloat(),
+                eqNetPeakRightDb = rightSpec.netPeakDb.toFloat(),
                 autoHeadroomDb = leftSpec.autoHeadroomAppliedDb.toFloat(),
                 isPureUncompressed = !state.safetyCeilingLimiter
             )
@@ -384,11 +385,6 @@ class DualChannelDynamicsEngine(
         }
     }
 
-    /**
-     * Prevents DOUBLE-EQ distortion:
-     * - If ANY dedicated per-app session (sid > 0) is attached -> release Global Mix Session 0!
-     * - If NO per-app sessions are attached and globalMixFallback is ON -> attach Session 0 cleanly.
-     */
     private fun reconcileGlobalMixExclusivityLocked() {
         val hasDedicatedPerApp = sessions.keys.any { it > 0 }
         val wantGlobalMix = latestState.globalMixFallback &&
@@ -436,51 +432,64 @@ class DualChannelDynamicsEngine(
 
         val effectiveSr = if (streamSampleRateHz in 8000..384000) streamSampleRateHz else _telemetry.value.sampleRateHz
         val blockSize = latestState.fftBlockSize.samples
-        val wantDualStage = latestState.dualStageStaggeredEq
         val frameDurationMs = BiquadDspMath.preferredFrameDurationMs(blockSize, effectiveSr)
 
-        // Attempt 1: Dual-stage Staggered PreEQ(32) + PostEQ(32) (= 63 fine steps, AIDL 32-band safe!)
-        // Attempt 2 (fallback if an OEM HAL rejects PostEQ): PreEQ(32) only
-        var dp: DynamicsProcessing? = null
-        var actualDualStage = wantDualStage
+        // Graceful 3-tier fallback chain: requested -> DUAL_63 -> SINGLE_32
+        val candidates = when (latestState.stageResolutionMode) {
+            StageResolutionMode.TRIPLE_94 -> listOf(
+                StageResolutionMode.TRIPLE_94,
+                StageResolutionMode.DUAL_63,
+                StageResolutionMode.SINGLE_32
+            )
+            StageResolutionMode.DUAL_63 -> listOf(
+                StageResolutionMode.DUAL_63,
+                StageResolutionMode.SINGLE_32
+            )
+            StageResolutionMode.SINGLE_32 -> listOf(StageResolutionMode.SINGLE_32)
+        }
 
-        try {
-            dp = createDynamicsProcessing(sessionId, frameDurationMs, dualStage = wantDualStage)
-        } catch (firstErr: Throwable) {
-            if (wantDualStage) {
-                Log.w(tag, "Dual-stage Pre+PostEQ rejected on session=$sessionId, falling back to 32-band PreEQ: ${firstErr.message}")
-                try {
-                    dp = createDynamicsProcessing(sessionId, frameDurationMs, dualStage = false)
-                    actualDualStage = false
-                } catch (secondErr: Throwable) {
-                    handleAttachFailureLocked(sessionId, packageName, secondErr)
-                    return
-                }
-            } else {
-                handleAttachFailureLocked(sessionId, packageName, firstErr)
-                return
+        var createdDp: DynamicsProcessing? = null
+        var actualMode = StageResolutionMode.SINGLE_32
+        var lastError: Throwable? = null
+
+        for (candidate in candidates) {
+            try {
+                createdDp = createDynamicsProcessing(sessionId, frameDurationMs, candidate)
+                actualMode = candidate
+                break
+            } catch (err: Throwable) {
+                lastError = err
+                Log.w(tag, "Stage mode $candidate rejected on session=$sessionId: ${err.message}")
             }
         }
 
-        val createdDp = dp ?: return
+        if (createdDp == null) {
+            handleAttachFailureLocked(sessionId, packageName, lastError ?: IllegalStateException("DP init failed"))
+            return
+        }
+
         try {
             val preEqL = DynamicsProcessing.Eq(true, true, stageBandCount)
             val preEqR = DynamicsProcessing.Eq(true, true, stageBandCount)
-            val postEqL = if (actualDualStage) DynamicsProcessing.Eq(true, true, stageBandCount) else null
-            val postEqR = if (actualDualStage) DynamicsProcessing.Eq(true, true, stageBandCount) else null
+            val useMbc = actualMode == StageResolutionMode.TRIPLE_94
+            val usePost = actualMode == StageResolutionMode.TRIPLE_94 || actualMode == StageResolutionMode.DUAL_63
 
-            // Initialize flat 0 dB with staggered cutoffs
-            val initSpecs = latestComputation ?: BiquadDspMath.computeStereoDynamicsSpecs(
+            val linMbcL = if (useMbc) DynamicsProcessing.Mbc(true, true, stageBandCount) else null
+            val linMbcR = if (useMbc) DynamicsProcessing.Mbc(true, true, stageBandCount) else null
+            val postEqL = if (usePost) DynamicsProcessing.Eq(true, true, stageBandCount) else null
+            val postEqR = if (usePost) DynamicsProcessing.Eq(true, true, stageBandCount) else null
+
+            val (leftSpec, rightSpec) = BiquadDspMath.computeStereoDynamicsSpecs(
                 left = latestState.leftChannel,
                 right = latestState.rightChannel,
                 mode = latestState.eqMode,
+                topology = latestState.eqTopology,
                 smoothnessQMultiplier = latestState.smoothnessQMultiplier,
                 autoPreampHeadroom = latestState.autoPreampHeadroom,
                 headroomMarginDb = latestState.headroomMarginDb,
                 sampleRateHz = effectiveSr.toDouble(),
-                dualStageStaggered = actualDualStage
+                stageMode = actualMode
             )
-            val (leftSpec, rightSpec) = initSpecs
 
             for (i in 0 until stageBandCount) {
                 preEqL.getBand(i).apply {
@@ -493,7 +502,11 @@ class DualChannelDynamicsEngine(
                     cutoffFrequency = rightSpec.preEqBands[i].cutoffFreqHz
                     gain = rightSpec.preEqBands[i].gainDb
                 }
-                if (actualDualStage && postEqL != null && postEqR != null) {
+                if (useMbc && linMbcL != null && linMbcR != null) {
+                    configureLinearMbcBand(linMbcL.getBand(i), leftSpec.linearMbcBands[i].cutoffFreqHz, leftSpec.linearMbcBands[i].gainDb)
+                    configureLinearMbcBand(linMbcR.getBand(i), rightSpec.linearMbcBands[i].cutoffFreqHz, rightSpec.linearMbcBands[i].gainDb)
+                }
+                if (usePost && postEqL != null && postEqR != null) {
                     postEqL.getBand(i).apply {
                         isEnabled = true
                         cutoffFrequency = leftSpec.postEqBands[i].cutoffFreqHz
@@ -509,7 +522,11 @@ class DualChannelDynamicsEngine(
 
             createdDp.setPreEqByChannelIndex(0, preEqL)
             createdDp.setPreEqByChannelIndex(1, preEqR)
-            if (actualDualStage && postEqL != null && postEqR != null) {
+            if (useMbc && linMbcL != null && linMbcR != null) {
+                createdDp.setMbcByChannelIndex(0, linMbcL)
+                createdDp.setMbcByChannelIndex(1, linMbcR)
+            }
+            if (usePost && postEqL != null && postEqR != null) {
                 createdDp.setPostEqByChannelIndex(0, postEqL)
                 createdDp.setPostEqByChannelIndex(1, postEqR)
             }
@@ -518,7 +535,6 @@ class DualChannelDynamicsEngine(
             createdDp.setLimiterAllChannelsTo(buildSafetyLimiter(latestState.safetyCeilingLimiter))
             createdDp.enabled = latestState.masterEnabled
 
-            // OEM auto-recovery listener: if ROM audio HAL silently disables effect on song change, re-sync
             createdDp.setEnableStatusListener { _, isEnabled ->
                 if (!isEnabled && latestState.masterEnabled) {
                     scope.launch {
@@ -546,14 +562,18 @@ class DualChannelDynamicsEngine(
                 source = source,
                 streamSampleRateHz = effectiveSr,
                 fftBlockSize = blockSize,
-                dualStageActive = actualDualStage,
+                actualStageMode = actualMode,
                 dp = createdDp,
                 preEqLeft = preEqL,
                 preEqRight = preEqR,
+                linMbcLeft = linMbcL,
+                linMbcRight = linMbcR,
                 postEqLeft = postEqL,
                 postEqRight = postEqR,
                 lastPreGainsL = FloatArray(stageBandCount) { leftSpec.preEqBands[it].gainDb },
                 lastPreGainsR = FloatArray(stageBandCount) { rightSpec.preEqBands[it].gainDb },
+                lastMbcGainsL = FloatArray(stageBandCount) { leftSpec.linearMbcBands[it].gainDb },
+                lastMbcGainsR = FloatArray(stageBandCount) { rightSpec.linearMbcBands[it].gainDb },
                 lastPostGainsL = FloatArray(stageBandCount) { leftSpec.postEqBands[it].gainDb },
                 lastPostGainsR = FloatArray(stageBandCount) { rightSpec.postEqBands[it].gainDb },
                 lastInputGainL = leftSpec.effectiveInputGainDb,
@@ -561,10 +581,7 @@ class DualChannelDynamicsEngine(
                 lastEnabled = latestState.masterEnabled,
                 lastLimiterEnabled = latestState.safetyCeilingLimiter
             )
-            Log.i(
-                tag,
-                "Attached studio DP session=$sessionId ($appLabel, $source) sr=${effectiveSr}Hz block=$blockSize (${frameDurationMs}ms) dualStage=$actualDualStage"
-            )
+            Log.i(tag, "Attached $actualMode (${actualMode.steps}-step) DP session=$sessionId ($appLabel) sr=${effectiveSr}Hz block=$blockSize")
         } catch (t: Throwable) {
             try {
                 createdDp.release()
@@ -574,20 +591,45 @@ class DualChannelDynamicsEngine(
         }
     }
 
+    /**
+     * Configures an MBC band as a 100% pure static linear gain stage (ZERO dynamic compression!).
+     * With ratio = 1.0, expanderRatio = 1.0, threshold = 0.0 dB, noiseGateThreshold = -120 dB:
+     * compressor slope = (1 - 1/1.0) = 0 -> output = input + preGain (pure flat static dB gain).
+     */
+    private fun configureLinearMbcBand(
+        band: DynamicsProcessing.MbcBand,
+        cutoffHz: Float,
+        gainDb: Float
+    ) {
+        band.isEnabled = true
+        band.cutoffFrequency = cutoffHz
+        band.attackTime = 3.0f
+        band.releaseTime = 80.0f
+        band.ratio = 1.0f
+        band.threshold = 0.0f
+        band.kneeWidth = 0.0f
+        band.noiseGateThreshold = -120.0f
+        band.expanderRatio = 1.0f
+        band.preGain = gainDb
+        band.postGain = 0.0f
+    }
+
     private fun createDynamicsProcessing(
         sessionId: Int,
         preferredFrameDurationMs: Float,
-        dualStage: Boolean
+        mode: StageResolutionMode
     ): DynamicsProcessing {
+        val useMbc = mode == StageResolutionMode.TRIPLE_94
+        val usePost = mode == StageResolutionMode.TRIPLE_94 || mode == StageResolutionMode.DUAL_63
         val config = DynamicsProcessing.Config.Builder(
             DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
             /* channelCount = */ 2,
             /* preEqInUse = */ true,
             /* preEqBandCount = */ stageBandCount,
-            /* mbcInUse = */ false, // 0% Multiband Compression!
-            /* mbcBandCount = */ 0,
-            /* postEqInUse = */ dualStage,
-            /* postEqBandCount = */ if (dualStage) stageBandCount else 0,
+            /* mbcInUse = */ useMbc,
+            /* mbcBandCount = */ if (useMbc) stageBandCount else 0,
+            /* postEqInUse = */ usePost,
+            /* postEqBandCount = */ if (usePost) stageBandCount else 0,
             /* limiterInUse = */ true
         )
             .setPreferredFrameDuration(preferredFrameDurationMs)
@@ -599,7 +641,7 @@ class DualChannelDynamicsEngine(
     private fun handleAttachFailureLocked(sessionId: Int, packageName: String, t: Throwable) {
         if (sessionId == 0) {
             globalMixBlockedByOem = true
-            Log.w(tag, "OEM blocks DynamicsProcessing on Global Session 0; per-app & ADB DUMP sessions active.")
+            Log.w(tag, "OEM blocks DynamicsProcessing on Global Session 0.")
         } else {
             Log.e(tag, "Failed attaching DynamicsProcessing to session=$sessionId ($packageName)", t)
             _telemetry.value = _telemetry.value.copy(lastError = t.message)
@@ -608,23 +650,20 @@ class DualChannelDynamicsEngine(
 
     private fun applyLatestComputationToSessionLocked(sessionId: Int, forceFullPush: Boolean) {
         val holder = sessions[sessionId] ?: return
-        val computed = latestComputation ?: BiquadDspMath.computeStereoDynamicsSpecs(
+        val computed = BiquadDspMath.computeStereoDynamicsSpecs(
             left = latestState.leftChannel,
             right = latestState.rightChannel,
             mode = latestState.eqMode,
+            topology = latestState.eqTopology,
             smoothnessQMultiplier = latestState.smoothnessQMultiplier,
             autoPreampHeadroom = latestState.autoPreampHeadroom,
             headroomMarginDb = latestState.headroomMarginDb,
             sampleRateHz = holder.streamSampleRateHz.toDouble(),
-            dualStageStaggered = holder.dualStageActive
+            stageMode = holder.actualStageMode
         )
         pushSpecDiffToHolderLocked(holder, computed.first, computed.second, latestState, forceFullPush)
     }
 
-    /**
-     * Diff-only Binder IPC updater: pushes ONLY changed bands (>= 0.04 dB) to prevent
-     * audioserver audio-thread lock contention and zipper crackles.
-     */
     private fun pushSpecDiffToHolderLocked(
         holder: SessionHolder,
         leftSpec: BiquadDspMath.EffectiveChannelComputation,
@@ -633,80 +672,88 @@ class DualChannelDynamicsEngine(
         forceFullPush: Boolean
     ) {
         try {
-            // 1. Update InputGain FIRST when reducing headroom (prevents transient clip before EQ boost!)
             val inL = leftSpec.effectiveInputGainDb
             val inR = rightSpec.effectiveInputGainDb
             val reducingHeadroom = (!holder.lastInputGainL.isNaN() && inL < holder.lastInputGainL) ||
                 (!holder.lastInputGainR.isNaN() && inR < holder.lastInputGainR)
 
-            if (reducingHeadroom) {
-                pushInputGainsIfChanged(holder, inL, inR, forceFullPush)
-            }
+            if (reducingHeadroom) pushInputGainsIfChanged(holder, inL, inR, forceFullPush)
 
-            // 2. Push ONLY PreEQ bands whose gain changed >= 0.04 dB
+            // 1. PreEQ diff-only update
             for (i in 0 until stageBandCount) {
-                val targetPreL = leftSpec.preEqBands[i].gainDb
-                val cutoffPreL = leftSpec.preEqBands[i].cutoffFreqHz
-                if (forceFullPush || abs(targetPreL - holder.lastPreGainsL[i]) >= 0.04f) {
+                val gL = leftSpec.preEqBands[i].gainDb
+                if (forceFullPush || abs(gL - holder.lastPreGainsL[i]) >= 0.04f) {
                     val b = holder.preEqLeft.getBand(i)
                     b.isEnabled = true
-                    b.cutoffFrequency = cutoffPreL
-                    b.gain = targetPreL
+                    b.cutoffFrequency = leftSpec.preEqBands[i].cutoffFreqHz
+                    b.gain = gL
                     holder.dp.setPreEqBandByChannelIndex(0, i, b)
-                    holder.lastPreGainsL[i] = targetPreL
+                    holder.lastPreGainsL[i] = gL
                 }
-
-                val targetPreR = rightSpec.preEqBands[i].gainDb
-                val cutoffPreR = rightSpec.preEqBands[i].cutoffFreqHz
-                if (forceFullPush || abs(targetPreR - holder.lastPreGainsR[i]) >= 0.04f) {
+                val gR = rightSpec.preEqBands[i].gainDb
+                if (forceFullPush || abs(gR - holder.lastPreGainsR[i]) >= 0.04f) {
                     val b = holder.preEqRight.getBand(i)
                     b.isEnabled = true
-                    b.cutoffFrequency = cutoffPreR
-                    b.gain = targetPreR
+                    b.cutoffFrequency = rightSpec.preEqBands[i].cutoffFreqHz
+                    b.gain = gR
                     holder.dp.setPreEqBandByChannelIndex(1, i, b)
-                    holder.lastPreGainsR[i] = targetPreR
+                    holder.lastPreGainsR[i] = gR
                 }
             }
 
-            // 3. Push ONLY PostEQ staggered bands that changed >= 0.04 dB (when dual-stage active)
-            if (holder.dualStageActive && holder.postEqLeft != null && holder.postEqRight != null) {
+            // 2. Pure Static-Linear MBC diff-only update (94-step mode)
+            if (holder.actualStageMode == StageResolutionMode.TRIPLE_94 &&
+                holder.linMbcLeft != null && holder.linMbcRight != null
+            ) {
                 for (i in 0 until stageBandCount) {
-                    val targetPostL = leftSpec.postEqBands[i].gainDb
-                    val cutoffPostL = leftSpec.postEqBands[i].cutoffFreqHz
-                    if (forceFullPush || abs(targetPostL - holder.lastPostGainsL[i]) >= 0.04f) {
+                    val gL = leftSpec.linearMbcBands[i].gainDb
+                    if (forceFullPush || abs(gL - holder.lastMbcGainsL[i]) >= 0.04f) {
+                        val b = holder.linMbcLeft.getBand(i)
+                        configureLinearMbcBand(b, leftSpec.linearMbcBands[i].cutoffFreqHz, gL)
+                        holder.dp.setMbcBandByChannelIndex(0, i, b)
+                        holder.lastMbcGainsL[i] = gL
+                    }
+                    val gR = rightSpec.linearMbcBands[i].gainDb
+                    if (forceFullPush || abs(gR - holder.lastMbcGainsR[i]) >= 0.04f) {
+                        val b = holder.linMbcRight.getBand(i)
+                        configureLinearMbcBand(b, rightSpec.linearMbcBands[i].cutoffFreqHz, gR)
+                        holder.dp.setMbcBandByChannelIndex(1, i, b)
+                        holder.lastMbcGainsR[i] = gR
+                    }
+                }
+            }
+
+            // 3. PostEQ diff-only update (94-step & 63-step modes)
+            if (holder.postEqLeft != null && holder.postEqRight != null) {
+                for (i in 0 until stageBandCount) {
+                    val gL = leftSpec.postEqBands[i].gainDb
+                    if (forceFullPush || abs(gL - holder.lastPostGainsL[i]) >= 0.04f) {
                         val b = holder.postEqLeft.getBand(i)
                         b.isEnabled = true
-                        b.cutoffFrequency = cutoffPostL
-                        b.gain = targetPostL
+                        b.cutoffFrequency = leftSpec.postEqBands[i].cutoffFreqHz
+                        b.gain = gL
                         holder.dp.setPostEqBandByChannelIndex(0, i, b)
-                        holder.lastPostGainsL[i] = targetPostL
+                        holder.lastPostGainsL[i] = gL
                     }
-
-                    val targetPostR = rightSpec.postEqBands[i].gainDb
-                    val cutoffPostR = rightSpec.postEqBands[i].cutoffFreqHz
-                    if (forceFullPush || abs(targetPostR - holder.lastPostGainsR[i]) >= 0.04f) {
+                    val gR = rightSpec.postEqBands[i].gainDb
+                    if (forceFullPush || abs(gR - holder.lastPostGainsR[i]) >= 0.04f) {
                         val b = holder.postEqRight.getBand(i)
                         b.isEnabled = true
-                        b.cutoffFrequency = cutoffPostR
-                        b.gain = targetPostR
+                        b.cutoffFrequency = rightSpec.postEqBands[i].cutoffFreqHz
+                        b.gain = gR
                         holder.dp.setPostEqBandByChannelIndex(1, i, b)
-                        holder.lastPostGainsR[i] = targetPostR
+                        holder.lastPostGainsR[i] = gR
                     }
                 }
             }
 
-            // 4. If increasing headroom (making louder), apply InputGain AFTER EQ bands drop
-            if (!reducingHeadroom) {
-                pushInputGainsIfChanged(holder, inL, inR, forceFullPush)
-            }
+            if (!reducingHeadroom) pushInputGainsIfChanged(holder, inL, inR, forceFullPush)
 
-            // 5. Update optional soft safety limiter only when toggled
             if (forceFullPush || holder.lastLimiterEnabled != state.safetyCeilingLimiter) {
                 holder.dp.setLimiterAllChannelsTo(buildSafetyLimiter(state.safetyCeilingLimiter))
                 holder.lastLimiterEnabled = state.safetyCeilingLimiter
             }
 
-            // 6. Update master enable state only when toggled
             if (forceFullPush || holder.lastEnabled != state.masterEnabled) {
                 holder.dp.enabled = state.masterEnabled
                 holder.lastEnabled = state.masterEnabled
@@ -716,12 +763,7 @@ class DualChannelDynamicsEngine(
         }
     }
 
-    private fun pushInputGainsIfChanged(
-        holder: SessionHolder,
-        inL: Float,
-        inR: Float,
-        force: Boolean
-    ) {
+    private fun pushInputGainsIfChanged(holder: SessionHolder, inL: Float, inR: Float, force: Boolean) {
         if (force || holder.lastInputGainL.isNaN() || abs(inL - holder.lastInputGainL) >= 0.03f) {
             holder.dp.setInputGainbyChannel(0, inL)
             holder.lastInputGainL = inL
@@ -733,8 +775,6 @@ class DualChannelDynamicsEngine(
     }
 
     private fun buildSafetyLimiter(enabled: Boolean): DynamicsProcessing.Limiter {
-        // When enabled == false (default), Limiter stage is completely bypassed -> 0% compression!
-        // When enabled == true, uses gentle transparent soft-knee mastering ceiling (-0.8 dBFS).
         return DynamicsProcessing.Limiter(
             /* inUse = */ true,
             /* enabled = */ enabled,
@@ -758,6 +798,7 @@ class DualChannelDynamicsEngine(
 
     private fun publishTelemetryLocked() {
         val hasDedicatedPerApp = sessions.keys.any { it > 0 }
+        val primarySid = sessions.keys.firstOrNull { it > 0 } ?: if (sessions.containsKey(0)) 0 else 0
         val list = sessions.values
             .sortedBy { it.sessionId }
             .map { holder ->
@@ -773,6 +814,7 @@ class DualChannelDynamicsEngine(
             }
         _telemetry.value = _telemetry.value.copy(
             attachedSessions = list,
+            primarySessionId = primarySid,
             globalMixAttached = sessions.containsKey(0),
             globalMixSuspendedForPerApp = hasDedicatedPerApp && latestState.globalMixFallback,
             globalMixSupported = !globalMixBlockedByOem

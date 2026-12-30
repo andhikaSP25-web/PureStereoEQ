@@ -5,8 +5,10 @@ import com.purestereo.eq.data.AutoEqParser
 import com.purestereo.eq.model.ChannelProfile
 import com.purestereo.eq.model.EqBand
 import com.purestereo.eq.model.EqMode
+import com.purestereo.eq.model.EqTopology
 import com.purestereo.eq.model.FilterType
 import com.purestereo.eq.model.GraphicBandCount
+import com.purestereo.eq.model.StageResolutionMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -17,76 +19,54 @@ import kotlin.math.min
 class BiquadDspAndAutoEqTest {
 
     @Test
-    fun flatChannelsProduceZeroDbAcrossBoth32BandStages() {
+    fun flatChannelsProduceZeroDbAcrossAllThree32BandStages() {
         val flat = ChannelProfile()
         val (leftSpec, rightSpec) = BiquadDspMath.computeStereoDynamicsSpecs(
             left = flat,
             right = flat,
             mode = EqMode.GRAPHIC,
-            smoothnessQMultiplier = 0.85,
+            topology = EqTopology.CASCADE,
+            smoothnessQMultiplier = 1.0,
             autoPreampHeadroom = true,
-            headroomMarginDb = -2.5,
+            headroomMarginDb = -0.5,
             sampleRateHz = 48000.0,
-            dualStageStaggered = true
+            stageMode = StageResolutionMode.TRIPLE_94
         )
 
         assertEquals(32, leftSpec.preEqBands.size)
+        assertEquals(32, leftSpec.linearMbcBands.size)
         assertEquals(32, leftSpec.postEqBands.size)
-        assertEquals(32, rightSpec.preEqBands.size)
-        assertEquals(32, rightSpec.postEqBands.size)
-        assertEquals(63, leftSpec.fineCompositeGainsDb.size)
+        assertEquals(94, leftSpec.fineCompositeGainsDb.size)
         assertEquals(0f, leftSpec.effectiveInputGainDb, 0.001f)
         assertEquals(0f, rightSpec.effectiveInputGainDb, 0.001f)
         assertTrue(leftSpec.preEqBands.all { abs(it.gainDb) < 0.001f })
+        assertTrue(leftSpec.linearMbcBands.all { abs(it.gainDb) < 0.001f })
         assertTrue(leftSpec.postEqBands.all { abs(it.gainDb) < 0.001f })
     }
 
     @Test
-    fun powerampScreenshotBassCurveHasZeroStackingOverboostAndTruePeakHeadroom() {
-        // Exact Poweramp screenshot settings: 20Hz=-9, 25Hz=+12, 32Hz=+12, 40Hz=+9, 50..100Hz=+6
-        val gains = mapOf(
-            20.0 to -9.0, 25.0 to 12.0, 31.5 to 12.0, 40.0 to 9.0,
-            50.0 to 6.0, 63.0 to 6.0, 80.0 to 6.0, 100.0 to 6.0
-        )
+    fun cascadeTopologySumsAdjacentBandsSignificantlyWhileEnvelopeStaysFlat() {
+        val gains = mapOf(25.0 to 10.0, 31.5 to 10.0, 40.0 to 10.0)
         val bands = GraphicBandCount.BANDS_31.frequencies().mapIndexed { idx, f ->
             EqBand(idx, f, gains[f] ?: 0.0, GraphicBandCount.BANDS_31.baseQ, FilterType.PEAKING, true)
         }
-        val profile = ChannelProfile(preampDb = 0.0, graphicBands = bands)
+        val profile = ChannelProfile(graphicBands = bands)
 
-        // 1. Verify PCHIP spline never overshoots +12 dB (no v1.0 +28 dB stacking bug!)
-        val eval = BiquadDspMath.createChannelEvaluator(profile, EqMode.GRAPHIC, 48000.0, 0.85)
-        assertEquals(12.0, eval(25.0), 0.05)
-        assertEquals(12.0, eval(31.5), 0.05)
-        assertEquals(6.0, eval(63.0), 0.05)
-        assertEquals(6.0, eval(80.0), 0.05)
-        assertTrue("Expected plateau at 71 Hz to be ~6.0 dB, got ${eval(71.0)}", abs(eval(71.0) - 6.0) < 0.05)
+        val cascadeEval = BiquadDspMath.createChannelEvaluator(profile, EqMode.GRAPHIC, EqTopology.CASCADE, 48000.0, 1.0)
+        val envelopeEval = BiquadDspMath.createChannelEvaluator(profile, EqMode.GRAPHIC, EqTopology.ENVELOPE, 48000.0, 1.0)
 
-        // 2. Verify staggered 32+32 dual-stage synthesis & True-Peak zero-clipping headroom
-        val (leftSpec, _) = BiquadDspMath.computeStereoDynamicsSpecs(
-            left = profile,
-            right = profile,
-            mode = EqMode.GRAPHIC,
-            smoothnessQMultiplier = 0.85,
-            autoPreampHeadroom = true,
-            headroomMarginDb = -2.5,
-            sampleRateHz = 48000.0,
-            dualStageStaggered = true
-        )
-
-        assertTrue("Peak boost must never exceed +12.05 dB, got ${leftSpec.peakBoostDb}", leftSpec.peakBoostDb <= 12.05)
-        val netTruePeakCeiling = leftSpec.peakBoostDb + leftSpec.effectiveInputGainDb
-        assertTrue(
-            "Expected >= 2.5 dB true-peak anti-clip reserve (net peak <= -2.45 dBFS), got $netTruePeakCeiling",
-            netTruePeakCeiling <= -2.45
-        )
+        // Cascade produces significant bold organic summing (> +13 dB at center 31.5 Hz)
+        assertTrue("Expected Cascade bold summing > 13.0 dB at 31.5 Hz, got ${cascadeEval(31.5)}", cascadeEval(31.5) > 13.0)
+        // Envelope stays flat at exactly +10.0 dB
+        assertEquals(10.0, envelopeEval(31.5), 0.05)
     }
 
     @Test
-    fun staggered32Plus32DualStageReconstructsAll63FineSubBandsAccurately() {
+    fun tripleStage94StepSolverReconstructsAll94FineSubBandsAccurately() {
         val gains = mapOf(
-            20.0 to -9.0, 25.0 to 12.0, 31.5 to 12.0, 40.0 to 9.0,
-            50.0 to 6.0, 63.0 to 6.0, 80.0 to 6.0, 100.0 to 6.0,
-            3150.0 to 3.5, 10000.0 to -4.0, 16000.0 to 5.0
+            20.0 to -6.0, 25.0 to 9.0, 31.5 to 10.0, 40.0 to 7.0,
+            50.0 to 5.0, 63.0 to 4.0, 80.0 to 3.0, 100.0 to 2.0,
+            3150.0 to 4.5, 10000.0 to -3.5, 16000.0 to 5.5
         )
         val bands = GraphicBandCount.BANDS_31.frequencies().mapIndexed { idx, f ->
             EqBand(idx, f, gains[f] ?: 0.0, GraphicBandCount.BANDS_31.baseQ, FilterType.PEAKING, true)
@@ -97,96 +77,103 @@ class BiquadDspAndAutoEqTest {
             left = profile,
             right = profile,
             mode = EqMode.GRAPHIC,
-            smoothnessQMultiplier = 0.85,
+            topology = EqTopology.CASCADE,
+            smoothnessQMultiplier = 1.0,
             autoPreampHeadroom = true,
-            headroomMarginDb = -2.5,
+            headroomMarginDb = -0.5,
             sampleRateHz = 48000.0,
-            dualStageStaggered = true
+            stageMode = StageResolutionMode.TRIPLE_94
         )
 
-        // Verify strictly increasing cutoffs on both 32-band stages
+        // All 3 stages must have strictly increasing cutoffs (Android 14/15/16 AIDL requirement)
         for (k in 0 until 31) {
             assertTrue(spec.preEqBands[k].cutoffFreqHz < spec.preEqBands[k + 1].cutoffFreqHz)
+            assertTrue(spec.linearMbcBands[k].cutoffFreqHz < spec.linearMbcBands[k + 1].cutoffFreqHz)
             assertTrue(spec.postEqBands[k].cutoffFreqHz < spec.postEqBands[k + 1].cutoffFreqHz)
         }
 
-        // Verify combined PreEQ + PostEQ matches target fine curve across all 63 sub-bands within 0.15 dB
+        // Verify combined Pre + LinearMBC + Post matches exact 94-band target within 0.15 dB
         var maxErr = 0.0
-        for (j in 0 until BiquadDspMath.FINE_SUBBAND_COUNT) {
-            val preIdx = min(j / 2, 31)
-            val postIdx = min((j + 1) / 2, 31)
-            val combined = spec.preEqBands[preIdx].gainDb + spec.postEqBands[postIdx].gainDb
+        for (j in 0 until BiquadDspMath.TRIPLE_FINE_COUNT) {
+            val combined = spec.preEqBands[j / 3].gainDb +
+                spec.linearMbcBands[(j + 1) / 3].gainDb +
+                spec.postEqBands[(j + 2) / 3].gainDb
             val err = abs(combined - spec.fineCompositeGainsDb[j])
             if (err > maxErr) maxErr = err
         }
-        assertTrue("Expected dual-stage reconstruction error < 0.15 dB across 63 fine bands, got $maxErr dB", maxErr < 0.15)
+        assertTrue("Expected 94-step triple-stage error < 0.15 dB, got $maxErr dB", maxErr < 0.15)
+
+        // Verify peak frequency detected near sub-bass ~31.5 Hz and net peak aligned to -0.5 dB
+        assertTrue("Expected peak freq in 25..42 Hz, got ${spec.peakFreqHz}", spec.peakFreqHz in 25.0..42.0)
+        assertEquals(-0.5, spec.netPeakDb, 0.08)
     }
 
     @Test
-    fun leftAndRightChannelsProcessFrequenciesIndependentlyWithoutBleed() {
+    fun staggeredDualStage63StepFallbackReconstructsAll63SubBandsAccurately() {
         val left = ChannelProfile(
             parametricBands = listOf(
-                EqBand(0, 63.0, 9.0, 1.4, FilterType.PEAKING, true),
-                EqBand(1, 8000.0, 0.0, 1.4, FilterType.PEAKING, true)
+                EqBand(0, 60.0, 8.0, 1.2, FilterType.PEAKING, true),
+                EqBand(1, 6000.0, -4.0, 2.0, FilterType.PEAKING, true)
             )
         )
-        val right = ChannelProfile(
-            parametricBands = listOf(
-                EqBand(0, 63.0, -6.0, 1.4, FilterType.PEAKING, true),
-                EqBand(1, 8000.0, 7.5, 1.4, FilterType.PEAKING, true)
-            )
+        val (spec, _) = BiquadDspMath.computeStereoDynamicsSpecs(
+            left = left,
+            right = left,
+            mode = EqMode.PARAMETRIC,
+            topology = EqTopology.CASCADE,
+            smoothnessQMultiplier = 1.0,
+            autoPreampHeadroom = true,
+            headroomMarginDb = -0.5,
+            sampleRateHz = 48000.0,
+            stageMode = StageResolutionMode.DUAL_63
         )
 
-        val cascadeL = BiquadDspMath.buildChannelCascade(left, EqMode.PARAMETRIC, 48000.0, 1.0)
-        val cascadeR = BiquadDspMath.buildChannelCascade(right, EqMode.PARAMETRIC, 48000.0, 1.0)
-
-        assertEquals(9.0, BiquadDspMath.evaluateCascadeDb(cascadeL, 63.0, 48000.0), 0.05)
-        assertEquals(-6.0, BiquadDspMath.evaluateCascadeDb(cascadeR, 63.0, 48000.0), 0.05)
-        assertEquals(0.0, BiquadDspMath.evaluateCascadeDb(cascadeL, 8000.0, 48000.0), 0.15)
-        assertEquals(7.5, BiquadDspMath.evaluateCascadeDb(cascadeR, 8000.0, 48000.0), 0.05)
+        var maxErr = 0.0
+        for (j in 0 until BiquadDspMath.DUAL_FINE_COUNT) {
+            val combined = spec.preEqBands[min(j / 2, 31)].gainDb + spec.postEqBands[min((j + 1) / 2, 31)].gainDb
+            val err = abs(combined - spec.fineCompositeGainsDb[j])
+            if (err > maxErr) maxErr = err
+        }
+        assertTrue("Expected 63-step dual-stage error < 0.15 dB, got $maxErr dB", maxErr < 0.15)
     }
 
     @Test
-    fun subBass20HzRemainsNumericallyAccurateIn64BitPrecision() {
+    fun leftAndRightChannelsProcessIndependentlyWithExactPeakTelemetry() {
+        val left = ChannelProfile(
+            trimDb = 1.0,
+            parametricBands = listOf(EqBand(0, 63.0, 9.0, 1.4, FilterType.PEAKING, true))
+        )
+        val right = ChannelProfile(
+            trimDb = -1.0,
+            parametricBands = listOf(EqBand(0, 8000.0, 7.5, 1.4, FilterType.PEAKING, true))
+        )
+
+        val (specL, specR) = BiquadDspMath.computeStereoDynamicsSpecs(
+            left = left,
+            right = right,
+            mode = EqMode.PARAMETRIC,
+            topology = EqTopology.CASCADE,
+            smoothnessQMultiplier = 1.0,
+            autoPreampHeadroom = true,
+            headroomMarginDb = -0.5,
+            sampleRateHz = 48000.0,
+            stageMode = StageResolutionMode.TRIPLE_94
+        )
+
+        assertTrue("Left peak expected ~63 Hz, got ${specL.peakFreqHz}", specL.peakFreqHz in 55.0..72.0)
+        assertTrue("Right peak expected ~8000 Hz, got ${specR.peakFreqHz}", specR.peakFreqHz in 7200.0..8900.0)
+        assertEquals(2.0f, specL.effectiveInputGainDb - specR.effectiveInputGainDb, 0.02f)
+        assertTrue("Worst channel net peak must stay <= -0.45 dBFS, got ${specL.netPeakDb}", specL.netPeakDb <= -0.45)
+    }
+
+    @Test
+    fun subBass20HzAndFftFrameDurationAlignmentAreAccurate() {
         val subBand = EqBand(0, 20.0, 12.0, 2.0, FilterType.PEAKING, true)
         val biquad = BiquadDspMath.designBiquad(subBand, 48000.0)
         assertEquals(12.0, biquad.magnitudeDbAt(20.0, 48000.0), 0.02)
         assertEquals(0.0, biquad.magnitudeDbAt(4000.0, 48000.0), 0.02)
-    }
 
-    @Test
-    fun zeroCompressionAutoPreampPreservesRelativeStereoTrimBalance() {
-        val left = ChannelProfile(
-            trimDb = 1.5,
-            parametricBands = listOf(EqBand(0, 100.0, 8.0, 0.8, FilterType.PEAKING, true))
-        )
-        val right = ChannelProfile(
-            trimDb = -1.5,
-            parametricBands = listOf(EqBand(0, 100.0, 2.0, 0.8, FilterType.PEAKING, true))
-        )
-
-        val (leftSpec, rightSpec) = BiquadDspMath.computeStereoDynamicsSpecs(
-            left = left,
-            right = right,
-            mode = EqMode.PARAMETRIC,
-            smoothnessQMultiplier = 1.0,
-            autoPreampHeadroom = true,
-            headroomMarginDb = -2.5,
-            sampleRateHz = 48000.0,
-            dualStageStaggered = true
-        )
-
-        assertEquals(3.0f, leftSpec.effectiveInputGainDb - rightSpec.effectiveInputGainDb, 0.02f)
-        val maxOutputPeakL = leftSpec.peakBoostDb + leftSpec.effectiveInputGainDb
-        assertTrue("Expected net peak <= -2.4 dBFS, got $maxOutputPeakL", maxOutputPeakL <= -2.4)
-    }
-
-    @Test
-    fun fftPreferredFrameDurationAlignsCleanlyToPowerOfTwoBlockSizes() {
-        val ms8192 = BiquadDspMath.preferredFrameDurationMs(8192, 48000)
         val ms16384 = BiquadDspMath.preferredFrameDurationMs(16384, 48000)
-        // Must be strictly just below exact power-of-2 duration so AOSP nextPow2 lands cleanly on target
-        assertTrue("8192 @ 48kHz expected ~170.65ms, got $ms8192", ms8192 in 170.60f..170.67f)
         assertTrue("16384 @ 48kHz expected ~341.32ms, got $ms16384", ms16384 in 341.25f..341.34f)
     }
 

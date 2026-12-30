@@ -3,6 +3,7 @@ package com.purestereo.eq
 import android.app.Application
 import android.content.Context
 import com.purestereo.eq.audio.DualChannelDynamicsEngine
+import com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer
 import com.purestereo.eq.audio.StereoTestToneGenerator
 import com.purestereo.eq.data.EqRepository
 import com.purestereo.eq.service.AdbAudioFlingerTracker
@@ -28,6 +29,9 @@ class PureStereoApp : Application() {
     lateinit var adbTracker: AdbAudioFlingerTracker
         private set
 
+    lateinit var rtaAnalyzer: LiveAudioSpectrumAnalyzer
+        private set
+
     lateinit var testToneGenerator: StereoTestToneGenerator
         private set
 
@@ -42,6 +46,7 @@ class PureStereoApp : Application() {
         engine = DualChannelDynamicsEngine(applicationContext)
         repository = EqRepository(applicationContext, engine)
         adbTracker = AdbAudioFlingerTracker(applicationContext)
+        rtaAnalyzer = LiveAudioSpectrumAnalyzer(applicationContext)
         engine.setAdbDumpGranted(adbTracker.isDumpPermissionGranted())
         testToneGenerator = StereoTestToneGenerator(
             packageName = packageName,

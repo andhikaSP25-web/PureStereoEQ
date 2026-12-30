@@ -272,6 +272,8 @@ class AdbAudioFlingerTracker(
     }
 
     companion object {
+        const val BREVENT_GRANT_DUMP_CMD = "pm grant com.purestereo.eq android.permission.DUMP"
+        const val BREVENT_DISABLE_BT_ABS_VOL_CMD = "settings put secure bluetooth_disable_absolute_volume 1"
         const val ADB_GRANT_DUMP_CMD = "adb shell pm grant com.purestereo.eq android.permission.DUMP"
         const val ADB_DISABLE_BT_ABS_VOL_CMD = "adb shell settings put secure bluetooth_disable_absolute_volume 1"
     }

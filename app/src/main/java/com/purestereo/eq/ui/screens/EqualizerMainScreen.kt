@@ -56,9 +56,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.purestereo.eq.audio.EngineTelemetry
+import com.purestereo.eq.audio.LiveRtaSnapshot
 import com.purestereo.eq.data.TargetChannel
 import com.purestereo.eq.model.EqBand
 import com.purestereo.eq.model.EqMode
+import com.purestereo.eq.model.EqTopology
 import com.purestereo.eq.model.FilterType
 import com.purestereo.eq.model.GraphicBandCount
 import com.purestereo.eq.model.StereoChannelMode
@@ -84,9 +86,11 @@ fun EqualizerMainScreen(
     state: StereoEqState,
     telemetry: EngineTelemetry,
     curveData: StereoCurveUiData,
+    rtaSnapshot: LiveRtaSnapshot,
     presets: List<StereoPreset>,
     viewModel: EqViewModel,
     onJumpToSessions: () -> Unit,
+    onRequestRtaPermission: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val faderScrollState = rememberScrollState()
@@ -285,6 +289,22 @@ fun EqualizerMainScreen(
                                 showModeMenu = false
                             }
                         )
+                        HorizontalDivider(color = PowerAmoledColors.BorderSubtle)
+                        EqTopology.entries.forEach { topo ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "Band Overlap: ${topo.label}",
+                                        color = if (state.eqTopology == topo)
+                                            PowerAmoledColors.PureEmerald else PowerAmoledColors.TextSecondary
+                                    )
+                                },
+                                onClick = {
+                                    viewModel.setEqTopology(topo)
+                                    showModeMenu = false
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -408,9 +428,11 @@ fun EqualizerMainScreen(
 
         Spacer(modifier = Modifier.height(6.dp))
 
-        // 3. Poweramp-Style Mini Frequency Curve + Draggable Viewport Scrubber Box
+        // 3. Real-Time Audio RTA Spectrum + 0 dB Peak Reference + Draggable Viewport Scrubber Box
         StereoCurveOverviewBox(
             curveData = curveData,
+            rtaSnapshot = rtaSnapshot,
+            liveSpectrumEnabled = state.liveSpectrumEnabled,
             maxRangeDb = state.maxGainRangeDb.toFloat(),
             viewportStartFraction = viewportStartFraction,
             viewportWidthFraction = viewportWidthFraction,
@@ -419,7 +441,9 @@ fun EqualizerMainScreen(
                     val dest = (targetProgress * faderScrollState.maxValue).roundToInt()
                     faderScrollState.scrollTo(dest)
                 }
-            }
+            },
+            onSnapPreampZeroDb = { viewModel.snapPreampToZeroDb() },
+            onRequestRtaPermission = onRequestRtaPermission
         )
 
         Spacer(modifier = Modifier.height(10.dp))

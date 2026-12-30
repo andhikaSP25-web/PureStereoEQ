@@ -98,8 +98,13 @@ fun SessionsAndStereoTestScreen(
             val binHz = telemetry.sampleRateHz.toDouble() / telemetry.activeFftBlockSize.coerceAtLeast(512)
             InfoRow(
                 label = "EQ Synthesis Architecture",
-                value = if (telemetry.activeDualStage) "Staggered Pre(32)+Post(32) = 63-Step" else "Single PreEQ (32-Band)",
+                value = telemetry.activeStageMode.label,
                 valueColor = PowerAmoledColors.LeftCyan
+            )
+            InfoRow(
+                label = "Band Overlap Mode",
+                value = state.eqTopology.label,
+                valueColor = PowerAmoledColors.PureEmerald
             )
             InfoRow(
                 label = "FFT Resolution (Bass Accuracy)",
@@ -222,13 +227,13 @@ fun SessionsAndStereoTestScreen(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Command 1: Grant DUMP
+            // Command 1: Grant DUMP (Brevent / LADB ready — no 'adb shell' prefix!)
             AdbCommandBox(
-                title = "1. Aktifkan Pelacakan Sesi & Sample Rate Presisi (Wajib untuk hasil sehalus Poweramp):",
-                command = AdbAudioFlingerTracker.ADB_GRANT_DUMP_CMD,
+                title = "1. Salin untuk Brevent / LADB di HP (tambah 'adb shell' di depan jika dari PC):",
+                command = AdbAudioFlingerTracker.BREVENT_GRANT_DUMP_CMD,
                 onCopy = {
-                    clipboard.setText(AnnotatedString(AdbAudioFlingerTracker.ADB_GRANT_DUMP_CMD))
-                    copiedBanner = "Perintah ADB DUMP disalin! Tempel di Terminal PC / LADB / Brevent."
+                    clipboard.setText(AnnotatedString(AdbAudioFlingerTracker.BREVENT_GRANT_DUMP_CMD))
+                    copiedBanner = "Perintah Brevent/LADB disalin! Langsung tempel di Exec command Brevent."
                 }
             )
 
@@ -236,11 +241,11 @@ fun SessionsAndStereoTestScreen(
 
             // Command 2: Disable BT Absolute Volume (Poweramp DVC Headroom)
             AdbCommandBox(
-                title = "2. (Opsional TWS/Bluetooth) Matikan Absolute Volume agar Headroom Luas (Seperti DVC):",
-                command = AdbAudioFlingerTracker.ADB_DISABLE_BT_ABS_VOL_CMD,
+                title = "2. (Opsional TWS/Bluetooth) Matikan Absolute Volume (Brevent / LADB):",
+                command = AdbAudioFlingerTracker.BREVENT_DISABLE_BT_ABS_VOL_CMD,
                 onCopy = {
-                    clipboard.setText(AnnotatedString(AdbAudioFlingerTracker.ADB_DISABLE_BT_ABS_VOL_CMD))
-                    copiedBanner = "Perintah Disable Bluetooth Absolute Volume disalin! Putuskan & sambungkan ulang TWS setelah dijalankan."
+                    clipboard.setText(AnnotatedString(AdbAudioFlingerTracker.BREVENT_DISABLE_BT_ABS_VOL_CMD))
+                    copiedBanner = "Perintah Disable Bluetooth Absolute Volume disalin! Putuskan & sambungkan ulang TWS."
                 }
             )
 
