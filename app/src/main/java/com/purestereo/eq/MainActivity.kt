@@ -80,6 +80,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        viewModel.refreshAdbDumpStatusAndScan()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         captureControlPanelAudioSession(intent)
@@ -95,7 +100,7 @@ class MainActivity : ComponentActivity() {
             val callerPkg = intent.getStringExtra(AudioEffect.EXTRA_PACKAGE_NAME)
                 ?: callingPackage.orEmpty()
             if (sessionId >= 0) {
-                viewModel.engine.onAudioSessionOpened(sessionId, callerPkg)
+                viewModel.engine.onAudioSessionOpened(sessionId, callerPkg, source = "Control Panel")
             }
         }
     }

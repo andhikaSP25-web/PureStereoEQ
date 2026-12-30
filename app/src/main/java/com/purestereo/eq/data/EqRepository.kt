@@ -12,6 +12,7 @@ import com.purestereo.eq.model.ChannelProfile
 import com.purestereo.eq.model.EqBand
 import com.purestereo.eq.model.EqMode
 import com.purestereo.eq.model.FilterType
+import com.purestereo.eq.model.FftBlockSize
 import com.purestereo.eq.model.GraphicBandCount
 import com.purestereo.eq.model.StereoChannelMode
 import com.purestereo.eq.model.StereoEqState
@@ -178,14 +179,14 @@ class EqRepository(
         smoothness: Double,
         sampleRateHz: Double
     ): List<EqBand> {
-        val cascade = BiquadDspMath.buildChannelCascade(
+        val evaluator = BiquadDspMath.createChannelEvaluator(
             channel = profile.copy(bassToneDb = 0.0, trebleToneDb = 0.0),
             mode = EqMode.GRAPHIC,
             sampleRateHz = sampleRateHz,
             smoothnessQMultiplier = smoothness
         )
         return newCount.frequencies().mapIndexed { index, freq ->
-            val sampledGain = BiquadDspMath.evaluateCascadeDb(cascade, freq, sampleRateHz)
+            val sampledGain = evaluator(freq)
             val rounded = kotlin.math.round(sampledGain * 10.0) / 10.0
             EqBand(
                 id = index,
@@ -397,6 +398,23 @@ class EqRepository(
 
     fun setStartOnBoot(enabled: Boolean) {
         commitState { it.copy(startOnBoot = enabled) }
+    }
+
+    fun setFftBlockSize(blockSize: FftBlockSize) {
+        commitState { it.copy(fftBlockSize = blockSize) }
+    }
+
+    fun setDualStageStaggeredEq(enabled: Boolean) {
+        commitState { it.copy(dualStageStaggeredEq = enabled) }
+    }
+
+    fun setAdbDumpTrackingEnabled(enabled: Boolean) {
+        commitState { it.copy(adbDumpTrackingEnabled = enabled) }
+    }
+
+    fun setHeadroomMarginDb(marginDb: Double) {
+        val clamped = (kotlin.math.round(marginDb * 10.0) / 10.0).coerceIn(-6.0, -0.5)
+        commitState { it.copy(headroomMarginDb = clamped) }
     }
 
     // --- Dual-Channel Stereo Operations ---

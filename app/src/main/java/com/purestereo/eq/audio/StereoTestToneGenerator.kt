@@ -19,7 +19,7 @@ import kotlin.math.sin
 import kotlin.random.Random
 
 enum class TestSignalType(val label: String) {
-    PINK_NOISE("Pink Noise (-14 dBFS)"),
+    PINK_NOISE("Pink Noise (-18 dBFS)"),
     LOG_SWEEP("20Hz–20kHz Log Sweep"),
     SUB_BASS_45("Sub-Bass 45 Hz"),
     MID_1KHZ("Reference 1 kHz")
@@ -41,9 +41,8 @@ data class TestSignalState(
 )
 
 /**
- * Built-in 32-bit Float PCM Stereo Test Signal Generator.
- * Attaches its [AudioTrack.getAudioSessionId] directly to [DualChannelDynamicsEngine] so users
- * can verify independent Left & Right frequency shaping and zero-clipping clarity immediately.
+ * Built-in 32-bit Float PCM Stereo Test Signal Generator with smooth cosine fade-in
+ * and clean -18 dBFS reference amplitude for distortion-free L/R EQ verification.
  */
 class StereoTestToneGenerator(
     private val packageName: String,
@@ -75,7 +74,7 @@ class StereoTestToneGenerator(
             sampleRate,
             AudioFormat.CHANNEL_OUT_STEREO,
             AudioFormat.ENCODING_PCM_FLOAT
-        ).coerceAtLeast(4096)
+        ).coerceAtLeast(8192)
 
         val track = AudioTrack.Builder()
             .setAudioAttributes(
@@ -102,16 +101,18 @@ class StereoTestToneGenerator(
         playJob = scope.launch {
             val framesPerChunk = 1024
             val stereoBuffer = FloatArray(framesPerChunk * 2)
-            val amplitude = 0.18f // ~ -15 dBFS clean reference level with plenty of EQ boost headroom
+            val amplitude = 0.125f // -18 dBFS reference amplitude for clean, zero-clipping headroom
+            val fadeSamples = sampleRate / 40 // 25 ms click-free fade-in
 
-            // Paul Kellet accurate 7-state Pink Noise filter states (independent L/R decorrelated stereo)
             var b0L = 0.0; var b1L = 0.0; var b2L = 0.0; var b3L = 0.0; var b4L = 0.0; var b5L = 0.0; var b6L = 0.0
             var b0R = 0.0; var b1R = 0.0; var b2R = 0.0; var b3R = 0.0; var b4R = 0.0; var b5R = 0.0; var b6R = 0.0
 
             var phase = 0.0
             var sweepProgress = 0.0
-            val sweepDurationSamples = sampleRate * 8.0 // 8-second smooth 20Hz -> 20kHz sweep
+            val sweepDurationSamples = sampleRate * 10.0 // 10-second silky log sweep
             var totalFrames = 0L
+            var gainSmoothL = 1.0f
+            var gainSmoothR = 1.0f
 
             try {
                 track.play()
@@ -145,8 +146,8 @@ class StereoTestToneGenerator(
                                 val pinkR = (b0R + b1R + b2R + b3R + b4R + b5R + b6R + whiteR * 0.5362) * 0.11
                                 b6R = whiteR * 0.115926
 
-                                sampleL = (pinkL * amplitude * 1.4).toFloat().coerceIn(-0.95f, 0.95f)
-                                sampleR = (pinkR * amplitude * 1.4).toFloat().coerceIn(-0.95f, 0.95f)
+                                sampleL = (pinkL * amplitude * 1.25).toFloat().coerceIn(-0.85f, 0.85f)
+                                sampleR = (pinkR * amplitude * 1.25).toFloat().coerceIn(-0.85f, 0.85f)
                             }
 
                             TestSignalType.LOG_SWEEP -> {
@@ -179,19 +180,26 @@ class StereoTestToneGenerator(
                             }
                         }
 
-                        // Apply channel routing test mode (Stereo, Left-Only, Right-Only, or 1.2s Alternating L/R)
-                        when (cfg.routingMode) {
-                            TestRoutingMode.STEREO -> Unit
-                            TestRoutingMode.LEFT_ONLY -> sampleR = 0f
-                            TestRoutingMode.RIGHT_ONLY -> sampleL = 0f
-                            TestRoutingMode.ALTERNATING -> {
-                                val altLeft = ((totalFrames / (sampleRate * 6 / 5)) % 2L) == 0L
-                                if (altLeft) sampleR = 0f else sampleL = 0f
-                            }
+                        // Smooth channel-switch envelope (zero pop when switching L / R / Alt)
+                        val targetL = when (cfg.routingMode) {
+                            TestRoutingMode.RIGHT_ONLY -> 0f
+                            TestRoutingMode.ALTERNATING -> if (((totalFrames / (sampleRate * 3 / 2)) % 2L) == 0L) 1f else 0f
+                            else -> 1f
                         }
+                        val targetR = when (cfg.routingMode) {
+                            TestRoutingMode.LEFT_ONLY -> 0f
+                            TestRoutingMode.ALTERNATING -> if (((totalFrames / (sampleRate * 3 / 2)) % 2L) == 1L) 1f else 0f
+                            else -> 1f
+                        }
+                        gainSmoothL += (targetL - gainSmoothL) * 0.004f
+                        gainSmoothR += (targetR - gainSmoothR) * 0.004f
 
-                        stereoBuffer[frame * 2] = sampleL
-                        stereoBuffer[frame * 2 + 1] = sampleR
+                        val startEnv = if (totalFrames < fadeSamples) {
+                            (totalFrames.toFloat() / fadeSamples.toFloat())
+                        } else 1f
+
+                        stereoBuffer[frame * 2] = sampleL * gainSmoothL * startEnv
+                        stereoBuffer[frame * 2 + 1] = sampleR * gainSmoothR * startEnv
                         totalFrames++
                     }
 

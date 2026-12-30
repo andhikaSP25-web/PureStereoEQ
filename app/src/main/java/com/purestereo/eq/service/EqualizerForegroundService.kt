@@ -24,9 +24,12 @@ import com.purestereo.eq.PureStereoApp
 import com.purestereo.eq.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 class EqualizerForegroundService : Service() {
@@ -37,6 +40,7 @@ class EqualizerForegroundService : Service() {
     private lateinit var app: PureStereoApp
     private lateinit var audioManager: AudioManager
     private lateinit var notificationManager: NotificationManager
+    private var adbPollJob: Job? = null
 
     private val dynamicSessionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent?) {
@@ -45,7 +49,7 @@ class EqualizerForegroundService : Service() {
             val pkg = intent.getStringExtra(AudioEffect.EXTRA_PACKAGE_NAME).orEmpty()
             when (action) {
                 AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION -> {
-                    if (sessionId >= 0) app.engine.onAudioSessionOpened(sessionId, pkg)
+                    if (sessionId >= 0) app.engine.onAudioSessionOpened(sessionId, pkg, source = "Broadcast")
                 }
                 AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION -> {
                     if (sessionId > 0) app.engine.onAudioSessionClosed(sessionId, pkg)
@@ -57,7 +61,7 @@ class EqualizerForegroundService : Service() {
     private val playbackCallback = object : AudioManager.AudioPlaybackCallback() {
         override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
             app.engine.refreshHardwareAudioInfo()
-            // Re-sync engine state when active playback streams change
+            triggerSingleAdbScan()
             if (!configs.isNullOrEmpty() && app.repository.state.value.masterEnabled) {
                 app.engine.updateState(app.repository.state.value)
             }
@@ -85,12 +89,51 @@ class EqualizerForegroundService : Service() {
             ContextCompat.RECEIVER_EXPORTED
         )
         audioManager.registerAudioPlaybackCallback(playbackCallback, null)
+        startAdbAudioFlingerPollingLoop()
 
         serviceScope.launch {
             combine(app.repository.state, app.engine.telemetry) { eqState, telemetry ->
-                buildStatusNotification(eqState.masterEnabled, eqState.activePresetName, eqState.isChannelsIdentical, telemetry.sampleRateHz, telemetry.attachedSessions.size, !eqState.safetyCeilingLimiter)
+                buildStatusNotification(
+                    enabled = eqState.masterEnabled,
+                    presetName = eqState.activePresetName,
+                    channelsLinked = eqState.isChannelsIdentical,
+                    sampleRateHz = telemetry.sampleRateHz,
+                    fftBlock = telemetry.activeFftBlockSize,
+                    sessionCount = telemetry.attachedSessions.size,
+                    pureUncompressed = !eqState.safetyCeilingLimiter
+                )
             }.collect { notification ->
                 notificationManager.notify(NOTIFICATION_ID, notification)
+            }
+        }
+    }
+
+    private fun startAdbAudioFlingerPollingLoop() {
+        adbPollJob?.cancel()
+        adbPollJob = serviceScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                val granted = app.adbTracker.isDumpPermissionGranted()
+                app.engine.setAdbDumpGranted(granted)
+                val eqState = app.repository.state.value
+                if (granted && eqState.masterEnabled && eqState.adbDumpTrackingEnabled) {
+                    if (audioManager.isMusicActive || app.engine.telemetry.value.attachedSessions.any { it.source == "ADB DUMP" }) {
+                        val active = app.adbTracker.pollActivePlaybackSessions()
+                        app.engine.syncAdbDumpedSessions(active)
+                    }
+                }
+                delay(if (audioManager.isMusicActive) 2200L else 4500L)
+            }
+        }
+    }
+
+    private fun triggerSingleAdbScan() {
+        serviceScope.launch(Dispatchers.IO) {
+            val granted = app.adbTracker.isDumpPermissionGranted()
+            app.engine.setAdbDumpGranted(granted)
+            val eqState = app.repository.state.value
+            if (granted && eqState.masterEnabled && eqState.adbDumpTrackingEnabled) {
+                val active = app.adbTracker.pollActivePlaybackSessions()
+                app.engine.syncAdbDumpedSessions(active)
             }
         }
     }
@@ -100,6 +143,9 @@ class EqualizerForegroundService : Service() {
             ACTION_TOGGLE_MASTER -> {
                 val curr = app.repository.state.value.masterEnabled
                 app.repository.setMasterEnabled(!curr)
+            }
+            ACTION_FORCE_ADB_SCAN -> {
+                triggerSingleAdbScan()
             }
             ACTION_STOP_ENGINE -> {
                 app.repository.setMasterEnabled(false)
@@ -111,8 +157,9 @@ class EqualizerForegroundService : Service() {
                 val sid = intent?.getIntExtra(EXTRA_SESSION_ID, -1) ?: -1
                 val pkg = intent?.getStringExtra(EXTRA_PACKAGE_NAME).orEmpty()
                 if (sid >= 0) {
-                    app.engine.onAudioSessionOpened(sid, pkg)
+                    app.engine.onAudioSessionOpened(sid, pkg, source = "Broadcast")
                 }
+                triggerSingleAdbScan()
             }
         }
         return START_STICKY
@@ -120,6 +167,7 @@ class EqualizerForegroundService : Service() {
 
     override fun onDestroy() {
         app.setServiceRunning(false)
+        adbPollJob?.cancel()
         serviceScope.cancel()
         try {
             unregisterReceiver(dynamicSessionReceiver)
@@ -156,6 +204,7 @@ class EqualizerForegroundService : Service() {
             presetName = eq.activePresetName,
             channelsLinked = eq.isChannelsIdentical,
             sampleRateHz = tel.sampleRateHz,
+            fftBlock = tel.activeFftBlockSize,
             sessionCount = tel.attachedSessions.size,
             pureUncompressed = !eq.safetyCeilingLimiter
         )
@@ -176,6 +225,7 @@ class EqualizerForegroundService : Service() {
         presetName: String,
         channelsLinked: Boolean,
         sampleRateHz: Int,
+        fftBlock: Int,
         sessionCount: Int,
         pureUncompressed: Boolean
     ): Notification {
@@ -206,11 +256,11 @@ class EqualizerForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val stereoTag = if (channelsLinked) "L+R Stereo" else "Dual L≠R"
-        val modeTag = if (pureUncompressed) "0-Comp Pure" else "Safety Ceiling"
+        val stereoTag = if (channelsLinked) "L+R" else "Dual L≠R"
+        val modeTag = if (pureUncompressed) "0-Comp" else "Soft Ceiling"
         val srKhz = sampleRateHz / 1000
         val title = if (enabled) "PureStereo EQ • $presetName" else "PureStereo EQ • Bypassed"
-        val subtitle = "$stereoTag • $modeTag • ${srKhz}kHz • $sessionCount sesi aktif"
+        val subtitle = "$stereoTag • $modeTag • ${fftBlock}pt FFT • ${srKhz}kHz • $sessionCount sesi"
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
@@ -221,16 +271,8 @@ class EqualizerForegroundService : Service() {
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .addAction(
-                0,
-                if (enabled) "Bypass" else "Enable",
-                toggleIntent
-            )
-            .addAction(
-                0,
-                "Stop",
-                stopIntent
-            )
+            .addAction(0, if (enabled) "Bypass" else "Enable", toggleIntent)
+            .addAction(0, "Stop", stopIntent)
             .build()
     }
 
@@ -239,6 +281,7 @@ class EqualizerForegroundService : Service() {
         private const val NOTIFICATION_ID = 4801
 
         const val ACTION_TOGGLE_MASTER = "com.purestereo.eq.ACTION_TOGGLE_MASTER"
+        const val ACTION_FORCE_ADB_SCAN = "com.purestereo.eq.ACTION_FORCE_ADB_SCAN"
         const val ACTION_STOP_ENGINE = "com.purestereo.eq.ACTION_STOP_ENGINE"
         const val EXTRA_SESSION_ID = "extra_session_id"
         const val EXTRA_PACKAGE_NAME = "extra_package_name"
@@ -253,8 +296,17 @@ class EqualizerForegroundService : Service() {
             try {
                 ContextCompat.startForegroundService(context, intent)
             } catch (t: Throwable) {
-                // On Android 12+ background starts without exemption, engine still processes in-memory
                 Log.w("EqForegroundService", "Background FGS start restricted: ${t.message}")
+            }
+        }
+
+        fun triggerAdbScan(context: Context) {
+            val intent = Intent(context, EqualizerForegroundService::class.java).apply {
+                action = ACTION_FORCE_ADB_SCAN
+            }
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (_: Throwable) {
             }
         }
     }

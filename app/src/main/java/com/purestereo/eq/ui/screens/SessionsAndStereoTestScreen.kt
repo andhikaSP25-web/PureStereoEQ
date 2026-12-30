@@ -35,7 +35,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -47,6 +50,7 @@ import com.purestereo.eq.audio.TestSignalType
 import com.purestereo.eq.model.StereoEqState
 import com.purestereo.eq.model.StereoPreset
 import com.purestereo.eq.model.formatDbOneDecimal
+import com.purestereo.eq.service.AdbAudioFlingerTracker
 import com.purestereo.eq.service.EqualizerForegroundService
 import com.purestereo.eq.ui.EqViewModel
 import com.purestereo.eq.ui.theme.PowerAmoledColors
@@ -64,7 +68,9 @@ fun SessionsAndStereoTestScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     var showDevicePresetMenu by remember { mutableStateOf(false) }
+    var copiedBanner by remember { mutableStateOf<String?>(null) }
 
     Column(
         modifier = modifier
@@ -74,16 +80,35 @@ fun SessionsAndStereoTestScreen(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // 1. Live DSP Purity & Stereo Headroom Card
-        SectionCard(title = "Pure 64-Bit Dual-Channel DSP Status") {
+        copiedBanner?.let { msg ->
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(PowerAmoledColors.PureEmerald.copy(alpha = 0.16f))
+                    .border(1.dp, PowerAmoledColors.PureEmerald, RoundedCornerShape(12.dp))
+                    .padding(10.dp)
+            ) {
+                Text(text = msg, color = PowerAmoledColors.PureEmerald, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        // 1. Live Studio DSP Purity & Resolution Card
+        SectionCard(title = "Studio 64-Bit Dual-Channel DSP Status") {
+            val binHz = telemetry.sampleRateHz.toDouble() / telemetry.activeFftBlockSize.coerceAtLeast(512)
             InfoRow(
-                label = "Pipeline Architecture",
-                value = "64-Bit Biquad → 2x64-Band PreEQ",
+                label = "EQ Synthesis Architecture",
+                value = if (telemetry.activeDualStage) "Staggered Pre(32)+Post(32) = 63-Step" else "Single PreEQ (32-Band)",
                 valueColor = PowerAmoledColors.LeftCyan
             )
             InfoRow(
+                label = "FFT Resolution (Bass Accuracy)",
+                value = "${telemetry.activeFftBlockSize} pts (${String.format(java.util.Locale.US, "%.1f", binHz)} Hz/bin)",
+                valueColor = PowerAmoledColors.GainLowLime
+            )
+            InfoRow(
                 label = "Dynamic Compression (MBC)",
-                value = if (telemetry.isPureUncompressed) "0% (Bypassed / Pure Linear)" else "Safety Ceiling -0.2 dBFS",
+                value = if (telemetry.isPureUncompressed) "0% (Pure Uncompressed Linear)" else "Soft Ceiling -0.8 dBFS",
                 valueColor = if (telemetry.isPureUncompressed) PowerAmoledColors.PureEmerald else PowerAmoledColors.GainMidYellow
             )
             InfoRow(
@@ -91,8 +116,17 @@ fun SessionsAndStereoTestScreen(
                 value = "L: ${formatDbOneDecimal(telemetry.effectivePreampLeftDb.toDouble())} dB  |  R: ${formatDbOneDecimal(telemetry.effectivePreampRightDb.toDouble())} dB"
             )
             InfoRow(
-                label = "Auto-Preamp Anti-Clip Offset",
+                label = "True-Peak Anti-Clip Offset",
                 value = "${formatDbOneDecimal(telemetry.autoHeadroomDb.toDouble())} dB"
+            )
+            InfoRow(
+                label = "Session Routing (Anti Double-EQ)",
+                value = when {
+                    telemetry.globalMixSuspendedForPerApp -> "Per-App Exclusive (Session 0 Paused ✓)"
+                    telemetry.globalMixAttached -> "Global Output Mix (Session 0)"
+                    else -> "Standby (Menunggu Sesi)"
+                },
+                valueColor = if (telemetry.globalMixSuspendedForPerApp) PowerAmoledColors.PureEmerald else PowerAmoledColors.TextPrimary
             )
             InfoRow(
                 label = "Output Hardware & Sample Rate",
@@ -157,17 +191,97 @@ fun SessionsAndStereoTestScreen(
             }
         }
 
-        // 2. Built-in Stereo L/R Test Signal Generator
+        // 2. ADB Poweramp-Style Advanced Player Tracking & Bluetooth Headroom Setup
+        SectionCard(title = "ADB Advanced Player Tracking (Ala Poweramp EQ)") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (telemetry.adbDumpGranted) "ADB DUMP Permission: AKTIF ✓" else "ADB DUMP Permission: Belum Aktif",
+                        color = if (telemetry.adbDumpGranted) PowerAmoledColors.PureEmerald else PowerAmoledColors.GainMidYellow,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (telemetry.adbDumpGranted)
+                            "Mendeteksi AudioSessionId & Sample Rate asli (44.1/48/96kHz) dari Spotify, YouTube, TikTok, dll."
+                        else
+                            "Jalankan 1 perintah ADB di bawah (lewat PC atau LADB/Shizuku di HP) agar EQ menangkap semua aplikasi & sample rate presisi tanpa double-EQ.",
+                        color = PowerAmoledColors.TextSecondary,
+                        fontSize = 11.sp
+                    )
+                }
+                Switch(
+                    checked = state.adbDumpTrackingEnabled,
+                    onCheckedChange = { viewModel.setAdbDumpTrackingEnabled(it) }
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Command 1: Grant DUMP
+            AdbCommandBox(
+                title = "1. Aktifkan Pelacakan Sesi & Sample Rate Presisi (Wajib untuk hasil sehalus Poweramp):",
+                command = AdbAudioFlingerTracker.ADB_GRANT_DUMP_CMD,
+                onCopy = {
+                    clipboard.setText(AnnotatedString(AdbAudioFlingerTracker.ADB_GRANT_DUMP_CMD))
+                    copiedBanner = "Perintah ADB DUMP disalin! Tempel di Terminal PC / LADB / Brevent."
+                }
+            )
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // Command 2: Disable BT Absolute Volume (Poweramp DVC Headroom)
+            AdbCommandBox(
+                title = "2. (Opsional TWS/Bluetooth) Matikan Absolute Volume agar Headroom Luas (Seperti DVC):",
+                command = AdbAudioFlingerTracker.ADB_DISABLE_BT_ABS_VOL_CMD,
+                onCopy = {
+                    clipboard.setText(AnnotatedString(AdbAudioFlingerTracker.ADB_DISABLE_BT_ABS_VOL_CMD))
+                    copiedBanner = "Perintah Disable Bluetooth Absolute Volume disalin! Putuskan & sambungkan ulang TWS setelah dijalankan."
+                }
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = {
+                        viewModel.refreshAdbDumpStatusAndScan()
+                        copiedBanner = if (telemetry.adbDumpGranted) {
+                            "Memindai AudioFlinger aktif..."
+                        } else {
+                            "Izin DUMP belum terdeteksi. Pastikan perintah ADB sudah dijalankan tanpa error."
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = PowerAmoledColors.LeftCyan),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = if (telemetry.adbDumpGranted) "Scan Sesi AudioFlinger" else "Cek Status ADB",
+                        color = PowerAmoledColors.BgPitchBlack,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        }
+
+        // 3. Built-in Stereo L/R Test Signal Generator
         SectionCard(title = "Stereo L & R Verification Signal Generator") {
             Text(
-                text = "Uji langsung pemisahan frekuensi jalur Kiri (L) dan Kanan (R) serta kejernihan headroom tanpa membuka aplikasi pemutar luar.",
+                text = "Uji langsung pemisahan frekuensi jalur Kiri (L) dan Kanan (R) serta kehalusan bass 20–100 Hz tanpa distorsi.",
                 color = PowerAmoledColors.TextSecondary,
                 fontSize = 11.sp
             )
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Signal Type Chips
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -187,7 +301,6 @@ fun SessionsAndStereoTestScreen(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // L / R Routing Isolation Chips
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -235,8 +348,8 @@ fun SessionsAndStereoTestScreen(
             }
         }
 
-        // 3. Global Audio Session Engine & Active Apps
-        SectionCard(title = "Global Audio Sessions (Spotify, YouTube, Players)") {
+        // 4. Global Audio Session Engine & Active Apps
+        SectionCard(title = "Active Audio Sessions (Spotify, YouTube, Players)") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -279,9 +392,9 @@ fun SessionsAndStereoTestScreen(
                     )
                     Text(
                         text = if (telemetry.globalMixSupported)
-                            "Menangkap semua pemutar musik & video secara global tanpa izin sensitif"
+                            "Aktif otomatis HANYA saat tidak ada sesi per-aplikasi (Anti Double-EQ)"
                         else
-                            "Dibatasi driver OEM pada perangkat ini (Per-App Session tetap aktif)",
+                            "Dibatasi OEM pada perangkat ini (Gunakan ADB DUMP di atas untuk per-app tracking)",
                         color = PowerAmoledColors.TextSecondary,
                         fontSize = 11.sp
                     )
@@ -289,23 +402,6 @@ fun SessionsAndStereoTestScreen(
                 Switch(
                     checked = state.globalMixFallback,
                     onCheckedChange = { viewModel.setGlobalMixFallback(it) }
-                )
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(PowerAmoledColors.PureEmerald.copy(alpha = 0.08f))
-                    .border(1.dp, PowerAmoledColors.PureEmerald.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
-                    .padding(10.dp)
-            ) {
-                Text(
-                    text = "Privacy-First Global Engine: Terhubung otomatis ke Spotify, YouTube Music, VLC & pemutar lain melalui AudioEffect Control Panel & Session Broadcast tanpa meminta izin baca notifikasi atau internet.",
-                    color = PowerAmoledColors.TextSecondary,
-                    fontSize = 11.sp
                 )
             }
 
@@ -337,15 +433,16 @@ fun SessionsAndStereoTestScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = s.appLabel,
                                 color = PowerAmoledColors.TextPrimary,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
+                            val srInfo = if (s.streamSampleRateHz > 0) " • ${s.streamSampleRateHz} Hz" else ""
                             Text(
-                                text = "Session #${s.sessionId} • Dual 64-Band L/R Active",
+                                text = "Session #${s.sessionId} • ${s.source}$srInfo • Dual L/R Active",
                                 color = PowerAmoledColors.PureEmerald,
                                 fontSize = 10.sp
                             )
@@ -359,25 +456,50 @@ fun SessionsAndStereoTestScreen(
                     }
                 }
             }
-
-            if (detectedPlayers.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = "Active Playback Streams:",
-                    color = PowerAmoledColors.TextSecondary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                detectedPlayers.forEach { mp ->
-                    Text(
-                        text = "• ${mp.appName}: ${mp.trackTitle}",
-                        color = PowerAmoledColors.GainLowLime,
-                        fontSize = 11.sp,
-                        modifier = Modifier.padding(top = 2.dp)
-                    )
-                }
-            }
         }
+    }
+}
+
+@Composable
+private fun AdbCommandBox(
+    title: String,
+    command: String,
+    onCopy: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(PowerAmoledColors.SurfaceCard)
+            .border(1.dp, PowerAmoledColors.BorderSubtle, RoundedCornerShape(10.dp))
+            .clickable { onCopy() }
+            .padding(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = title,
+                color = PowerAmoledColors.TextSecondary,
+                fontSize = 10.sp,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = "SALIN",
+                color = PowerAmoledColors.GainLowLime,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = command,
+            color = PowerAmoledColors.LeftCyan,
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace
+        )
     }
 }
 

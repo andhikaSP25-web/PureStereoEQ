@@ -5,6 +5,7 @@ import android.content.Context
 import com.purestereo.eq.audio.DualChannelDynamicsEngine
 import com.purestereo.eq.audio.StereoTestToneGenerator
 import com.purestereo.eq.data.EqRepository
+import com.purestereo.eq.service.AdbAudioFlingerTracker
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,6 +25,9 @@ class PureStereoApp : Application() {
     lateinit var repository: EqRepository
         private set
 
+    lateinit var adbTracker: AdbAudioFlingerTracker
+        private set
+
     lateinit var testToneGenerator: StereoTestToneGenerator
         private set
 
@@ -37,9 +41,11 @@ class PureStereoApp : Application() {
         super.onCreate()
         engine = DualChannelDynamicsEngine(applicationContext)
         repository = EqRepository(applicationContext, engine)
+        adbTracker = AdbAudioFlingerTracker(applicationContext)
+        engine.setAdbDumpGranted(adbTracker.isDumpPermissionGranted())
         testToneGenerator = StereoTestToneGenerator(
             packageName = packageName,
-            onSessionOpened = { sid, pkg -> engine.onAudioSessionOpened(sid, pkg) },
+            onSessionOpened = { sid, pkg -> engine.onAudioSessionOpened(sid, pkg, source = "Built-in Test", streamSampleRateHz = 48000) },
             onSessionClosed = { sid, pkg -> engine.onAudioSessionClosed(sid, pkg) }
         )
     }

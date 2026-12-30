@@ -14,6 +14,7 @@ import com.purestereo.eq.data.BuiltInPresets
 import com.purestereo.eq.data.TargetChannel
 import com.purestereo.eq.model.EqBand
 import com.purestereo.eq.model.EqMode
+import com.purestereo.eq.model.FftBlockSize
 import com.purestereo.eq.model.GraphicBandCount
 import com.purestereo.eq.model.StereoChannelMode
 import com.purestereo.eq.model.StereoEqState
@@ -131,6 +132,18 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     fun setGlobalMixFallback(enabled: Boolean) = repository.setGlobalMixFallback(enabled)
     fun setMaxGainRange(rangeDb: Double) = repository.setMaxGainRangeDb(rangeDb)
     fun setStartOnBoot(enabled: Boolean) = repository.setStartOnBoot(enabled)
+    fun setFftBlockSize(blockSize: FftBlockSize) = repository.setFftBlockSize(blockSize)
+    fun setDualStageStaggeredEq(enabled: Boolean) = repository.setDualStageStaggeredEq(enabled)
+    fun setAdbDumpTrackingEnabled(enabled: Boolean) = repository.setAdbDumpTrackingEnabled(enabled)
+    fun setHeadroomMarginDb(marginDb: Double) = repository.setHeadroomMarginDb(marginDb)
+
+    fun refreshAdbDumpStatusAndScan() {
+        val granted = app.adbTracker.isDumpPermissionGranted()
+        engine.setAdbDumpGranted(granted)
+        if (granted) {
+            EqualizerForegroundService.triggerAdbScan(app)
+        }
+    }
 
     fun copyLeftToRight() = repository.copyLeftToRight()
     fun copyRightToLeft() = repository.copyRightToLeft()

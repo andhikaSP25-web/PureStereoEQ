@@ -9,6 +9,23 @@ enum class EqMode(val label: String) {
     PARAMETRIC("Parametric PEQ")
 }
 
+/**
+ * FFT Block Size for Android DynamicsProcessing (VARIANT_FAVOR_FREQUENCY_RESOLUTION).
+ * Larger block sizes yield exponentially finer sub-bass bin spacing (sampleRate / blockSize)
+ * and eliminate circular-convolution harshness / stair-stepping in 20-120 Hz bass.
+ */
+@Serializable
+enum class FftBlockSize(
+    val samples: Int,
+    val label: String,
+    val detail: String
+) {
+    FAST_2048(2048, "2048 (Low Latency)", "~42 ms • 23.4 Hz/bin (Video/Game)"),
+    SMOOTH_4096(4096, "4096 (Hi-Fi Smooth)", "~85 ms • 11.7 Hz/bin (Balanced)"),
+    ULTRA_8192(8192, "8192 (Poweramp Ultra)", "~170 ms • 5.9 Hz/bin (Halus & Bersih)"),
+    MASTER_16384(16384, "16384 (Studio Max)", "~341 ms • 2.9 Hz/bin (Presisi 20 Hz)")
+}
+
 @Serializable
 enum class GraphicBandCount(
     val count: Int,
@@ -129,20 +146,26 @@ data class StereoEqState(
     val channelMode: StereoChannelMode = StereoChannelMode.LINKED,
     val leftChannel: ChannelProfile = ChannelProfile(),
     val rightChannel: ChannelProfile = ChannelProfile(),
-    // Pure zero-compression headroom protection (subtracts peak positive gain via linear inputGain)
+    // Pure zero-compression true-peak headroom guard (subtracts composite peak + transient margin via linear inputGain)
     val autoPreampHeadroom: Boolean = true,
     // Hardware post-limiter OFF by default so output has 0% dynamic range compression
     val safetyCeilingLimiter: Boolean = false,
-    // Curve Q-smoothness multiplier: < 1.0 = silkier broad transitions, 1.0 = natural ISO, > 1.0 = surgical
+    // Spectral curve smoothing factor (0.55 = ultra-silky broad, 0.85 = Poweramp smooth, 1.45 = crisp ISO)
     val smoothnessQMultiplier: Double = 0.85,
-    // Global output mix (Session 0) fallback for players that don't broadcast AudioSessionId
+    // High-resolution FFT block size (8192 = 5.9 Hz/bin silky smooth sub-bass!)
+    val fftBlockSize: FftBlockSize = FftBlockSize.ULTRA_8192,
+    // Dual-stage staggered PreEQ(32)+PostEQ(32) for 63-step Android 15/16 AIDL-safe accuracy
+    val dualStageStaggeredEq: Boolean = true,
+    // ADB DUMP AudioFlinger advanced session & sample-rate tracker
+    val adbDumpTrackingEnabled: Boolean = true,
+    // Global output mix (Session 0) fallback ONLY when no per-app sessions are active (prevents double-EQ!)
     val globalMixFallback: Boolean = true,
-    // Extra true-peak headroom margin in dB when Auto-Preamp is active
-    val headroomMarginDb: Double = -0.3,
+    // Generous inter-sample / transient true-peak headroom margin in dB for mastered -0.1 dBFS music
+    val headroomMarginDb: Double = -2.5,
     // Max fader range (+/- 15 dB default like Poweramp, expandable to +/- 24 dB)
     val maxGainRangeDb: Double = 15.0,
     val startOnBoot: Boolean = true,
-    val activePresetName: String = "Flat Reference"
+    val activePresetName: String = "Flat Reference (0 dB)"
 ) {
     val isChannelsIdentical: Boolean
         get() = leftChannel == rightChannel
@@ -166,6 +189,8 @@ data class ActiveAudioSessionInfo(
     val packageName: String,
     val appLabel: String,
     val isAttached: Boolean,
+    val source: String = "Broadcast",
+    val streamSampleRateHz: Int = 0,
     val openedAtMillis: Long = System.currentTimeMillis()
 )
 

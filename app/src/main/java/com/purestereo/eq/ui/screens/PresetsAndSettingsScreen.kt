@@ -37,7 +37,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.purestereo.eq.data.TargetChannel
+import com.purestereo.eq.model.FftBlockSize
 import com.purestereo.eq.model.StereoEqState
+import com.purestereo.eq.model.formatDbOneDecimal
 import com.purestereo.eq.ui.EqViewModel
 import com.purestereo.eq.ui.theme.PowerAmoledColors
 
@@ -74,20 +76,105 @@ fun PresetsAndSettingsScreen(
             }
         }
 
-        // 1. Audio Purity & Zero-Compression DSP Engine Tuning
-        SectionCard(title = "Audio Purity & Frequency Smoothness") {
-            SettingToggleRow(
-                title = "Auto-Preamp Headroom Guard (Zero-Compression)",
-                subtitle = "Menurunkan input gain secara linear sesuai puncak boost tertinggi L/R agar 0% clipping & 0% kompresi.",
-                checked = state.autoPreampHeadroom,
-                onToggle = { viewModel.toggleAutoPreamp() }
+        // 1. Studio FFT Resolution & Anti-Distortion Architecture (THE CORE OF SMOOTH BASS!)
+        SectionCard(title = "Resolusi FFT & Kehalusan Frekuensi (Anti Pecah)") {
+            Text(
+                text = "Ukuran blok FFT menentukan ketajaman pemisahan sub-bass (20–100 Hz). Gunakan 8192 atau 16384 agar transisi frekuensi sehalus Poweramp tanpa aliasing.",
+                color = PowerAmoledColors.TextSecondary,
+                fontSize = 11.sp
             )
 
             Spacer(modifier = Modifier.height(8.dp))
 
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                FftBlockSize.entries.forEach { block ->
+                    val selected = state.fftBlockSize == block
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(
+                                if (selected) PowerAmoledColors.LeftCyan.copy(alpha = 0.16f)
+                                else PowerAmoledColors.SurfaceCard
+                            )
+                            .border(
+                                1.dp,
+                                if (selected) PowerAmoledColors.LeftCyan else PowerAmoledColors.BorderSubtle,
+                                RoundedCornerShape(12.dp)
+                            )
+                            .clickable { viewModel.setFftBlockSize(block) }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text(
+                                text = block.label,
+                                color = if (selected) PowerAmoledColors.LeftCyan else PowerAmoledColors.TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = block.detail,
+                                color = PowerAmoledColors.TextSecondary,
+                                fontSize = 10.sp
+                            )
+                        }
+                        if (selected) {
+                            Text(
+                                text = "AKTIF",
+                                color = PowerAmoledColors.GainLowLime,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
             SettingToggleRow(
-                title = "Hardware Safety Ceiling Limiter",
-                subtitle = "Biarkan OFF untuk suara murni 100% tanpa kompresi seperti Poweramp DVC/Headroom.",
+                title = "Dual-Stage Staggered EQ (Pre 32 + Post 32 = 63 Langkah)",
+                subtitle = "Memecah kurva ke 2 tahap tergeser 1/2 band: 100% aman di Android 14/15/16 AIDL (batas 32 band) dan memotong separuh lonjakan tiap band.",
+                checked = state.dualStageStaggeredEq,
+                onToggle = { viewModel.setDualStageStaggeredEq(it) }
+            )
+        }
+
+        // 2. Audio Purity & Zero-Compression Headroom Tuning
+        SectionCard(title = "Audio Purity & True-Peak Headroom (0% Kompresi)") {
+            SettingToggleRow(
+                title = "Auto-Preamp True-Peak Headroom Guard (0-Comp)",
+                subtitle = "Menurunkan input gain secara linear sebelum EQ agar musik modern (-0.1 dBFS) tidak pernah clipping di AudioFlinger tanpa kompresi.",
+                checked = state.autoPreampHeadroom,
+                onToggle = { viewModel.toggleAutoPreamp() }
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Text(
+                text = "True-Peak Anti-Clip Reserve: ${formatDbOneDecimal(state.headroomMarginDb)} dB" +
+                    if (state.headroomMarginDb <= -2.5) " (Sangat Bersih / Anti Pecah)" else " (Lebih Lantang)",
+                color = PowerAmoledColors.TextPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Slider(
+                value = (-state.headroomMarginDb).toFloat().coerceIn(0.5f, 6.0f),
+                onValueChange = { viewModel.setHeadroomMarginDb(-it.toDouble()) },
+                valueRange = 0.5f..6.0f,
+                colors = SliderDefaults.colors(
+                    thumbColor = PowerAmoledColors.PureEmerald,
+                    activeTrackColor = PowerAmoledColors.PureEmerald
+                )
+            )
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            SettingToggleRow(
+                title = "Soft Mastering Safety Limiter (-0.8 dBFS)",
+                subtitle = "Biarkan OFF untuk suara murni 100% tanpa kompresi; aktifkan hanya jika Auto-Preamp dimatikan dan ingin volume maksimal bebas pecah.",
                 checked = state.safetyCeilingLimiter,
                 onToggle = { viewModel.toggleSafetyLimiter() }
             )
@@ -95,13 +182,13 @@ fun PresetsAndSettingsScreen(
             Spacer(modifier = Modifier.height(10.dp))
 
             val smoothLabel = when {
-                state.smoothnessQMultiplier < 0.75 -> "Ultra-Silky Broad (${String.format(java.util.Locale.US, "%.2fx", state.smoothnessQMultiplier)})"
+                state.smoothnessQMultiplier < 0.75 -> "Ultra-Silky Analog (${String.format(java.util.Locale.US, "%.2fx", state.smoothnessQMultiplier)})"
                 state.smoothnessQMultiplier <= 0.95 -> "Poweramp Smooth Balanced (${String.format(java.util.Locale.US, "%.2fx", state.smoothnessQMultiplier)})"
                 state.smoothnessQMultiplier <= 1.15 -> "Standard ISO (${String.format(java.util.Locale.US, "%.2fx", state.smoothnessQMultiplier)})"
-                else -> "Surgical Narrow (${String.format(java.util.Locale.US, "%.2fx", state.smoothnessQMultiplier)})"
+                else -> "Crisp Surgical (${String.format(java.util.Locale.US, "%.2fx", state.smoothnessQMultiplier)})"
             }
             Text(
-                text = "Graphic Filter Q Smoothness: $smoothLabel",
+                text = "Spectral Curve Smoothness: $smoothLabel",
                 color = PowerAmoledColors.TextPrimary,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold
@@ -135,7 +222,7 @@ fun PresetsAndSettingsScreen(
             )
         }
 
-        // 2. AutoEQ / Squig.link Per-Channel Importer (L+R, Left Only, or Right Only!)
+        // 3. AutoEQ / Squig.link Per-Channel Importer
         SectionCard(title = "Import AutoEQ / Squig.link (Per-Channel L / R)") {
             Text(
                 text = "Tempel teks AutoEQ Parametric (Filter 1: ON PK/LSC/HSC...) atau GraphicEQ, lalu pilih apakah diterapkan ke Kedua Jalur (L+R), Kiri Saja (L), atau Kanan Saja (R).",
@@ -237,7 +324,7 @@ fun PresetsAndSettingsScreen(
             }
         }
 
-        // 3. Full Dual-Channel JSON Backup / Share
+        // 4. Full Dual-Channel JSON Backup / Share
         SectionCard(title = "Backup & Share Dual-Channel Stereo JSON") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
