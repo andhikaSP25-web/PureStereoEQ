@@ -254,15 +254,16 @@ class BiquadDspAndAutoEqTest {
     }
 
     @Test
-    fun palette12HasTwelveDistinctNonRedColorsAndClampsSafely() {
-        val palette = com.purestereo.eq.ui.theme.PowerAmoledColors.Palette12
+    fun palette36HasThirtySixDistinctNonRedColorsAndClampsSafely() {
+        val palette = com.purestereo.eq.ui.theme.PowerAmoledColors.Palette36
         val clipRed = com.purestereo.eq.ui.theme.PowerAmoledColors.ClipRed
-        assertEquals(12, palette.size)
+        assertEquals(36, palette.size)
+        assertEquals(36, palette.map { it.name }.distinct().size)
         // Verify safe index clamping
         assertEquals(palette.first().color, com.purestereo.eq.ui.theme.PowerAmoledColors.paletteColor(-5))
         assertEquals(palette.last().color, com.purestereo.eq.ui.theme.PowerAmoledColors.paletteColor(99))
 
-        // Verify none of the 12 colors is visually close to ClipRed (#FF1744: R=1.0, G=0.09, B=0.27)
+        // Verify none of the 36 colors is visually close to ClipRed (#FF1744: R=1.0, G=0.09, B=0.27)
         for (swatch in palette) {
             val dr = swatch.color.red - clipRed.red
             val dg = swatch.color.green - clipRed.green

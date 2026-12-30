@@ -5,8 +5,12 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.database.ContentObserver
 import android.media.AudioManager
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
@@ -84,6 +88,17 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private val volumeContentObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            if (SystemClock.elapsedRealtime() - lastSliderVolumeSetAtMs > 320L) {
+                val latest = readSystemMediaVolumePercent()
+                if (latest != _masterVolumePercent.value) {
+                    _masterVolumePercent.value = latest
+                }
+            }
+        }
+    }
+
     init {
         try {
             ContextCompat.registerReceiver(
@@ -91,6 +106,14 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
                 volumeReceiver,
                 IntentFilter(VOLUME_CHANGED_ACTION),
                 ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        } catch (_: Throwable) {
+        }
+        try {
+            app.contentResolver.registerContentObserver(
+                Settings.System.CONTENT_URI,
+                true,
+                volumeContentObserver
             )
         } catch (_: Throwable) {
         }
@@ -385,6 +408,10 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         try {
             app.unregisterReceiver(volumeReceiver)
+        } catch (_: Throwable) {
+        }
+        try {
+            app.contentResolver.unregisterContentObserver(volumeContentObserver)
         } catch (_: Throwable) {
         }
         rtaAnalyzer.stop()

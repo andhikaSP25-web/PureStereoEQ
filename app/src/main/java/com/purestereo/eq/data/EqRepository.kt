@@ -117,11 +117,11 @@ class EqRepository(
                     leftChannel = sanitizeProfile(decodedRaw.leftChannel),
                     rightChannel = sanitizeProfile(decodedRaw.rightChannel),
                     eqScalePercent = decodedRaw.eqScalePercent.coerceIn(50, 150),
-                    eqFaderColorIndex = decodedRaw.eqFaderColorIndex.coerceIn(0, 11),
-                    leftChannelColorIndex = decodedRaw.leftChannelColorIndex.coerceIn(0, 11),
-                    rightChannelColorIndex = decodedRaw.rightChannelColorIndex.coerceIn(0, 11),
-                    curveAndMainRtaColorIndex = decodedRaw.curveAndMainRtaColorIndex.coerceIn(0, 11),
-                    uiAccentColorIndex = decodedRaw.uiAccentColorIndex.coerceIn(0, 11)
+                    eqFaderColorIndex = decodedRaw.eqFaderColorIndex.coerceIn(0, 35),
+                    leftChannelColorIndex = decodedRaw.leftChannelColorIndex.coerceIn(0, 35),
+                    rightChannelColorIndex = decodedRaw.rightChannelColorIndex.coerceIn(0, 35),
+                    curveAndMainRtaColorIndex = decodedRaw.curveAndMainRtaColorIndex.coerceIn(0, 35),
+                    uiAccentColorIndex = decodedRaw.uiAccentColorIndex.coerceIn(0, 35)
                 )
                 if (!hasUserCommitted.get()) {
                     _state.value = decoded
@@ -498,7 +498,7 @@ class EqRepository(
     }
 
     fun setThemeColorIndex(target: ThemeColorTarget, colorIndex: Int) {
-        val idx = colorIndex.coerceIn(0, 11)
+        val idx = colorIndex.coerceIn(0, 35)
         commitState { cur ->
             when (target) {
                 ThemeColorTarget.EQ_FADERS -> cur.copy(eqFaderColorIndex = idx)
@@ -660,17 +660,10 @@ class EqRepository(
         val safeLeft = sanitizeProfile(preset.leftChannel)
         val safeRight = sanitizeProfile(preset.rightChannel)
         commitState { current ->
-            val autoMode = if (safeLeft != safeRight &&
-                current.channelMode == StereoChannelMode.LINKED
-            ) {
-                StereoChannelMode.SPLIT_VIEW
-            } else {
-                current.channelMode
-            }
             current.copy(
                 eqMode = EqMode.GRAPHIC,
                 graphicBandCount = preset.graphicBandCount,
-                channelMode = autoMode,
+                channelMode = StereoChannelMode.LINKED,
                 leftChannel = safeLeft,
                 rightChannel = safeRight,
                 smoothnessQMultiplier = preset.smoothnessQMultiplier,

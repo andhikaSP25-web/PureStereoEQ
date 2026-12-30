@@ -42,9 +42,11 @@ object PowerAmoledColors {
     val GainHighOrange = Color(0xFFFFAB00)
 
     /**
-     * 12 distinct, high-contrast AMOLED colors — deliberately zero red hues so ClipRed never clashes.
+     * 36 distinct, high-contrast AMOLED colors (common + aesthetic) — deliberately zero red hues
+     * so [ClipRed] (> 0 dB / CLIP!) never clashes. Indices 0..11 match v3.2.x defaults identically.
      */
-    val Palette12: List<SwatchColorOption> = listOf(
+    val Palette36: List<SwatchColorOption> = listOf(
+        // 0..11: Classic v3.2 palette (preserved identically for existing users)
         SwatchColorOption(0, "Cyan", Color(0xFF00E5FF)),
         SwatchColorOption(1, "Biru", Color(0xFF2979FF)),
         SwatchColorOption(2, "Indigo", Color(0xFF651FFF)),
@@ -56,15 +58,43 @@ object PowerAmoledColors {
         SwatchColorOption(8, "Akuamarin", Color(0xFF00B8D4)),
         SwatchColorOption(9, "Kuning", Color(0xFFFFD600)),
         SwatchColorOption(10, "Amber", Color(0xFFFFAB00)),
-        SwatchColorOption(11, "Perak", Color(0xFFECEFF1))
+        SwatchColorOption(11, "Perak", Color(0xFFECEFF1)),
+        // 12..23: Warna Umum Populer
+        SwatchColorOption(12, "Putih", Color(0xFFFFFFFF)),
+        SwatchColorOption(13, "Abu Terang", Color(0xFFB0BEC5)),
+        SwatchColorOption(14, "Biru Langit", Color(0xFF40C4FF)),
+        SwatchColorOption(15, "Biru Laut", Color(0xFF0288D1)),
+        SwatchColorOption(16, "Kobalt", Color(0xFF3D5AFE)),
+        SwatchColorOption(17, "Hijau Daun", Color(0xFF4CAF50)),
+        SwatchColorOption(18, "Hijau Limau", Color(0xFFAEEA00)),
+        SwatchColorOption(19, "Kuning Lemon", Color(0xFFFFEE58)),
+        SwatchColorOption(20, "Emas", Color(0xFFFFC107)),
+        SwatchColorOption(21, "Oranye", Color(0xFFFF9100)),
+        SwatchColorOption(22, "Pink Pastel", Color(0xFFF48FB1)),
+        SwatchColorOption(23, "Ungu Tua", Color(0xFF7C4DFF)),
+        // 24..35: Warna Menarik / Estetik AMOLED
+        SwatchColorOption(24, "Es Biru", Color(0xFF80D8FF)),
+        SwatchColorOption(25, "Mint", Color(0xFF69F0AE)),
+        SwatchColorOption(26, "Jade", Color(0xFF00C853)),
+        SwatchColorOption(27, "Teal", Color(0xFF009688)),
+        SwatchColorOption(28, "Safir", Color(0xFF304FFE)),
+        SwatchColorOption(29, "Periwinkle", Color(0xFF8C9EFF)),
+        SwatchColorOption(30, "Lavender", Color(0xFFB388FF)),
+        SwatchColorOption(31, "Lilac", Color(0xFFEA80FC)),
+        SwatchColorOption(32, "Orkid", Color(0xFFCE93D8)),
+        SwatchColorOption(33, "Pistachio", Color(0xFFC6FF00)),
+        SwatchColorOption(34, "Champagne", Color(0xFFFFE082)),
+        SwatchColorOption(35, "Aprikot", Color(0xFFFFB74D))
     )
 
+    val PALETTE_LAST_INDEX: Int get() = Palette36.lastIndex
+
     fun paletteColor(index: Int): Color {
-        return Palette12[index.coerceIn(0, Palette12.lastIndex)].color
+        return Palette36[index.coerceIn(0, Palette36.lastIndex)].color
     }
 
     fun paletteName(index: Int): String {
-        return Palette12[index.coerceIn(0, Palette12.lastIndex)].name
+        return Palette36[index.coerceIn(0, Palette36.lastIndex)].name
     }
 }
 

@@ -9,23 +9,33 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -43,6 +53,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -51,6 +62,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -129,6 +141,23 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         captureControlPanelAudioSession(intent)
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        val handled = super.onKeyDown(keyCode, event)
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            window?.decorView?.post { viewModel.refreshMasterVolume() }
+            window?.decorView?.postDelayed({ viewModel.refreshMasterVolume() }, 65L)
+        }
+        return handled
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        val handled = super.onKeyUp(keyCode, event)
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            window?.decorView?.post { viewModel.refreshMasterVolume() }
+        }
+        return handled
     }
 
     @SuppressLint("BatteryLife")
@@ -275,42 +304,73 @@ private fun PowerampBottomNavDock(
         Icons.Default.Tune to "Pengaturan"
     )
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 6.dp)
             .height(46.dp)
             .clip(RoundedCornerShape(23.dp))
             .background(PowerAmoledColors.SurfaceCard)
+            .border(1.dp, PowerAmoledColors.BorderSubtle.copy(alpha = 0.5f), RoundedCornerShape(23.dp))
+            .padding(4.dp)
     ) {
+        val pillWidth = maxWidth / items.size
+        val pillOffsetState = animateDpAsState(
+            targetValue = pillWidth * selectedTab.coerceIn(0, items.lastIndex),
+            animationSpec = spring(dampingRatio = 0.80f, stiffness = 420f),
+            label = "bottom_nav_sliding_pill"
+        )
+
+        // Smooth Sliding Pill Indicator (layout/placement phase only — zero recompositions!)
+        Box(
+            modifier = Modifier
+                .offset { IntOffset(pillOffsetState.value.roundToPx(), 0) }
+                .width(pillWidth)
+                .fillMaxHeight()
+                .clip(RoundedCornerShape(19.dp))
+                .background(accentColor.copy(alpha = 0.18f))
+                .border(1.dp, accentColor.copy(alpha = 0.45f), RoundedCornerShape(19.dp))
+        )
+
         Row(
             modifier = Modifier.fillMaxSize(),
-            horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically
         ) {
             items.forEachIndexed { index, (icon, label) ->
                 val active = selectedTab == index
+                val iconTint by animateColorAsState(
+                    targetValue = if (active) accentColor else PowerAmoledColors.TextMuted,
+                    animationSpec = tween(durationMillis = 180),
+                    label = "nav_icon_tint_$index"
+                )
+                val labelColor by animateColorAsState(
+                    targetValue = if (active) PowerAmoledColors.TextPrimary else PowerAmoledColors.TextMuted,
+                    animationSpec = tween(durationMillis = 180),
+                    label = "nav_label_color_$index"
+                )
+                val interactionSource = remember { MutableInteractionSource() }
                 Row(
                     modifier = Modifier
                         .weight(1f)
-                        .height(38.dp)
-                        .padding(horizontal = 6.dp)
+                        .fillMaxHeight()
                         .clip(RoundedCornerShape(19.dp))
-                        .background(if (active) accentColor.copy(alpha = 0.14f) else Color.Transparent)
-                        .clickable { onSelectTab(index) },
+                        .clickable(
+                            interactionSource = interactionSource,
+                            indication = null
+                        ) { onSelectTab(index) },
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         imageVector = icon,
                         contentDescription = label,
-                        tint = if (active) accentColor else PowerAmoledColors.TextMuted,
+                        tint = iconTint,
                         modifier = Modifier.size(20.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = label,
-                        color = if (active) PowerAmoledColors.TextPrimary else PowerAmoledColors.TextMuted,
+                        color = labelColor,
                         fontSize = 12.sp,
                         fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
                     )
@@ -319,3 +379,4 @@ private fun PowerampBottomNavDock(
         }
     }
 }
+

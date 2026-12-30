@@ -116,6 +116,7 @@ class DualChannelDynamicsEngine(
 
     private var latestState: StereoEqState = StereoEqState()
     private var globalMixBlockedByOem: Boolean = false
+    private var hardwareSampleRateHz: Int = 48000
     private var lastBuiltBlockSize: Int = FftBlockSize.MASTER_16384.samples
     private var lastBuiltStageMode: StageResolutionMode = StageResolutionMode.TRIPLE_94
 
@@ -156,9 +157,15 @@ class DualChannelDynamicsEngine(
         val frames = fpbProp?.toIntOrNull()?.takeIf { it > 0 } ?: 256
 
         val outDevice = detectActiveOutputDevice(sampleRate)
+        hardwareSampleRateHz = outDevice.sampleRateHz.takeIf { it in 8000..384000 } ?: sampleRate
+        val activeSessionSr = sessions.values
+            .firstOrNull { it.sessionId > 0 && it.streamSampleRateHz in 8000..384000 }
+            ?.streamSampleRateHz
+        val effectiveSr = activeSessionSr ?: hardwareSampleRateHz
+
         val prevKey = _telemetry.value.outputDevice.deviceKey
         _telemetry.value = _telemetry.value.copy(
-            sampleRateHz = sampleRate,
+            sampleRateHz = effectiveSr,
             framesPerBuffer = frames,
             outputDevice = outDevice
         )
@@ -429,7 +436,7 @@ class DualChannelDynamicsEngine(
         return sessions.values
             .firstOrNull { it.sessionId > 0 && it.streamSampleRateHz in 8000..384000 }
             ?.streamSampleRateHz
-            ?: _telemetry.value.sampleRateHz
+            ?: hardwareSampleRateHz
     }
 
     private fun attachSessionLocked(

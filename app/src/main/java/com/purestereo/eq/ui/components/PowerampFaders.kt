@@ -1,5 +1,8 @@
 package com.purestereo.eq.ui.components
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -21,7 +24,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,6 +49,7 @@ import com.purestereo.eq.ui.theme.PowerAmoledColors
 
 /**
  * Vertical capsule fader with ±1 dB clickable rail, double-tap 0 dB reset,
+ * smooth spring glide animation on value changes (instant 1:1 tracking during finger drag),
  * customizable non-red track color, slider lock protection, and tappable dB precision readout.
  */
 @Composable
@@ -67,6 +74,20 @@ fun PowerampVerticalFader(
     val currentLocked by rememberUpdatedState(locked)
     val currentOnChange by rememberUpdatedState(onValueChange)
     val currentOnReset by rememberUpdatedState(onResetZero)
+
+    var isDragging by remember { mutableStateOf(false) }
+    val animatedValState = animateFloatAsState(
+        targetValue = valueDb.toFloat(),
+        animationSpec = if (isDragging) snap() else spring(dampingRatio = 0.84f, stiffness = 440f),
+        label = "vertical_fader_val"
+    )
+    val animatedOppState = oppositeChannelDb?.let { opp ->
+        animateFloatAsState(
+            targetValue = opp.toFloat(),
+            animationSpec = spring(dampingRatio = 0.86f, stiffness = 440f),
+            label = "vertical_fader_opp"
+        )
+    }
 
     val containerModifier = if (isPreampContainer) {
         modifier
@@ -136,7 +157,14 @@ fun PowerampVerticalFader(
                     var dragValue = currentVal
                     detectDragGestures(
                         onDragStart = {
+                            isDragging = true
                             dragValue = currentVal
+                        },
+                        onDragEnd = {
+                            isDragging = false
+                        },
+                        onDragCancel = {
+                            isDragging = false
                         },
                         onDrag = { change, dragAmount ->
                             change.consume()
@@ -154,6 +182,9 @@ fun PowerampVerticalFader(
 
         Box(modifier = gestureModifier) {
             Canvas(modifier = Modifier.fillMaxSize()) {
+                val drawValDb = animatedValState.value.toDouble()
+                val drawOppDb = animatedOppState?.value?.toDouble()
+
                 val centerX = size.width * 0.5f
                 val thumbW = 28.dp.toPx().coerceAtMost(size.width * 0.78f)
                 val thumbH = 52.dp.toPx()
@@ -167,7 +198,7 @@ fun PowerampVerticalFader(
                 }
 
                 val zeroY = dbToY(0.0)
-                val thumbCenterY = dbToY(valueDb)
+                val thumbCenterY = dbToY(drawValDb)
 
                 val tickOffset = thumbW * 0.42f
                 val tickLen = 3.dp.toPx()
@@ -211,8 +242,8 @@ fun PowerampVerticalFader(
                     cap = StrokeCap.Round
                 )
 
-                if (oppositeChannelDb != null && kotlin.math.abs(oppositeChannelDb - valueDb) >= 0.15) {
-                    val oppY = dbToY(oppositeChannelDb)
+                if (drawOppDb != null && kotlin.math.abs(drawOppDb - drawValDb) >= 0.15) {
+                    val oppY = dbToY(drawOppDb)
                     drawLine(
                         color = oppositeAccentColor.copy(alpha = 0.85f),
                         start = Offset(centerX - thumbW * 0.45f, oppY),
@@ -231,7 +262,7 @@ fun PowerampVerticalFader(
                     cornerRadius = corner
                 )
                 drawRoundRect(
-                    color = if (kotlin.math.abs(valueDb) > 0.1) activeColor.copy(alpha = 0.68f) else PowerAmoledColors.BorderThumb,
+                    color = if (kotlin.math.abs(drawValDb) > 0.1) activeColor.copy(alpha = 0.68f) else PowerAmoledColors.BorderThumb,
                     topLeft = thumbTopLeft,
                     size = Size(thumbW, thumbH),
                     cornerRadius = corner,
@@ -386,6 +417,13 @@ private fun MiniChannelRail(
     val currentOnChange by rememberUpdatedState(onValueChange)
     val currentOnReset by rememberUpdatedState(onReset)
 
+    var isDragging by remember { mutableStateOf(false) }
+    val animatedValState = animateFloatAsState(
+        targetValue = valueDb.toFloat(),
+        animationSpec = if (isDragging) snap() else spring(dampingRatio = 0.84f, stiffness = 440f),
+        label = "mini_fader_val"
+    )
+
     Column(
         modifier = modifier,
         horizontalAlignment = Alignment.CenterHorizontally
@@ -445,7 +483,12 @@ private fun MiniChannelRail(
                 .pointerInput(minDb, maxDb) {
                     var dragVal = currentVal
                     detectDragGestures(
-                        onDragStart = { dragVal = currentVal },
+                        onDragStart = {
+                            isDragging = true
+                            dragVal = currentVal
+                        },
+                        onDragEnd = { isDragging = false },
+                        onDragCancel = { isDragging = false },
                         onDrag = { change, dragAmount ->
                             change.consume()
                             if (currentLocked) return@detectDragGestures
@@ -461,12 +504,13 @@ private fun MiniChannelRail(
 
         Box(modifier = railMod) {
             Canvas(modifier = Modifier.fillMaxSize()) {
+                val drawValDb = animatedValState.value.toDouble()
                 val cx = size.width * 0.5f
                 val thumbW = 18.dp.toPx().coerceAtMost(size.width * 0.86f)
                 val thumbH = 34.dp.toPx()
                 val topY = thumbH * 0.5f + 2.dp.toPx()
                 val botY = (size.height - thumbH * 0.5f - 2.dp.toPx()).coerceAtLeast(topY + 8f)
-                val norm = ((valueDb - minDb) / (maxDb - minDb)).toFloat().coerceIn(0f, 1f)
+                val norm = ((drawValDb - minDb) / (maxDb - minDb)).toFloat().coerceIn(0f, 1f)
                 val ty = botY - norm * (botY - topY)
 
                 drawLine(
@@ -507,7 +551,8 @@ private fun MiniChannelRail(
 }
 
 /**
- * Horizontal Linear Precision Bar (zero circular rotary knobs).
+ * Horizontal Linear Precision Bar (zero circular rotary knobs) with silky spring glide animation
+ * on programmatic / hardware volume button updates and instant 1:1 finger tracking while dragging.
  */
 @Composable
 fun LinearPrecisionBar(
@@ -529,6 +574,13 @@ fun LinearPrecisionBar(
     val currentLocked by rememberUpdatedState(locked)
     val currentOnChange by rememberUpdatedState(onValueChange)
     val currentOnReset by rememberUpdatedState(onReset)
+
+    var isDragging by remember { mutableStateOf(false) }
+    val animatedValState = animateFloatAsState(
+        targetValue = valueDb.toFloat(),
+        animationSpec = if (isDragging) snap() else spring(dampingRatio = 0.82f, stiffness = 360f),
+        label = "linear_bar_slide"
+    )
 
     Column(
         modifier = modifier
@@ -577,7 +629,12 @@ fun LinearPrecisionBar(
             tapMod.pointerInput(minDb, maxDb) {
                 var dragVal = currentVal
                 detectDragGestures(
-                    onDragStart = { dragVal = currentVal },
+                    onDragStart = {
+                        isDragging = true
+                        dragVal = currentVal
+                    },
+                    onDragEnd = { isDragging = false },
+                    onDragCancel = { isDragging = false },
                     onDrag = { change, dragAmount ->
                         change.consume()
                         if (currentLocked) return@detectDragGestures
@@ -592,6 +649,7 @@ fun LinearPrecisionBar(
 
         Box(modifier = barMod) {
             Canvas(modifier = Modifier.fillMaxSize()) {
+                val drawValDb = animatedValState.value.toDouble()
                 val cy = size.height * 0.5f
                 val padX = 12.dp.toPx()
                 val leftX = padX
@@ -604,7 +662,7 @@ fun LinearPrecisionBar(
                 }
 
                 val zeroX = dbToX(0.0)
-                val valX = dbToX(valueDb)
+                val valX = dbToX(drawValDb)
 
                 drawLine(
                     color = PowerAmoledColors.TrackInactive,
@@ -657,3 +715,4 @@ fun LinearPrecisionBar(
         }
     }
 }
+

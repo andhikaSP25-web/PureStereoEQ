@@ -27,15 +27,17 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
-import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.BluetoothAudio
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material.icons.filled.Speaker
+import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -64,15 +66,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -132,6 +131,7 @@ fun EqualizerMainScreen(
     var showPresetSheet by remember { mutableStateOf(false) }
     var showSavePresetDialog by remember { mutableStateOf(false) }
     var pendingReplacePresetName by remember { mutableStateOf<String?>(null) }
+    var showMasterToggleConfirmDialog by remember { mutableStateOf(false) }
     var showAudioInfoDialog by remember { mutableStateOf(false) }
     var precisionTarget by remember { mutableStateOf<PrecisionDbTarget?>(null) }
 
@@ -502,13 +502,13 @@ fun EqualizerMainScreen(
                             else PowerAmoledColors.BorderSubtle,
                             RoundedCornerShape(20.dp)
                         )
-                        .clickable { viewModel.toggleMasterEnabled() }
+                        .clickable { showMasterToggleConfirmDialog = true }
                         .padding(horizontal = 9.dp, vertical = 6.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Default.GraphicEq,
-                        contentDescription = "Aktifkan EQ",
+                        contentDescription = if (state.masterEnabled) "Matikan EQ" else "Hidupkan EQ",
                         tint = if (state.masterEnabled) uiAccentColor else PowerAmoledColors.TextMuted,
                         modifier = Modifier.size(16.dp)
                     )
@@ -755,13 +755,58 @@ fun EqualizerMainScreen(
         }
     }
 
-    // Poweramp-Style Audio Info Modal Dialog (opened by clicking 1/48K pill)
+    // Confirmation dialog when toggling Equalizer On / Off (prevents accidental taps)
+    if (showMasterToggleConfirmDialog) {
+        val turningOff = state.masterEnabled
+        AlertDialog(
+            onDismissRequest = { showMasterToggleConfirmDialog = false },
+            containerColor = PowerAmoledColors.SurfaceCard,
+            title = {
+                Text(
+                    text = if (turningOff) "Matikan Equalizer" else "Hidupkan Equalizer",
+                    color = PowerAmoledColors.TextPrimary,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = if (turningOff) "Apakah dimatikan?" else "Apakah dihidupkan?",
+                    color = PowerAmoledColors.TextSecondary,
+                    fontSize = 14.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.toggleMasterEnabled()
+                        showMasterToggleConfirmDialog = false
+                    }
+                ) {
+                    Text(
+                        text = if (turningOff) "Matikan" else "Hidupkan",
+                        color = if (turningOff) PowerAmoledColors.HeadroomWarnYellow else uiAccentColor,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showMasterToggleConfirmDialog = false }) {
+                    Text("Batal", color = PowerAmoledColors.TextSecondary)
+                }
+            }
+        )
+    }
+
+    // Original EqualizerSP Audio Info Studio Dashboard Modal (opened by clicking 1/48K pill)
     if (showAudioInfoDialog) {
         AudioInfoDialog(
             state = state,
             telemetry = telemetry,
             masterVolumePercent = masterVolumePercent,
             uiAccentColor = uiAccentColor,
+            curveMainColor = curveMainColor,
+            leftColor = leftColor,
+            rightColor = rightColor,
             onDismiss = { showAudioInfoDialog = false },
             onOpenSettings = {
                 showAudioInfoDialog = false
@@ -779,12 +824,22 @@ fun EqualizerMainScreen(
         var orderedPresets by remember { mutableStateOf(presets) }
         var draggedPresetId by remember { mutableStateOf<String?>(null) }
         var dragOffsetY by remember { mutableFloatStateOf(0f) }
+        var pendingSavedOrderIds by remember { mutableStateOf<List<String>?>(null) }
         val itemHeightsPx = remember { mutableStateMapOf<String, Int>() }
         var showOrderSavedBadge by remember { mutableStateOf(false) }
 
         LaunchedEffect(presets, draggedPresetId) {
             if (draggedPresetId == null) {
-                orderedPresets = presets
+                val incomingIds = presets.map { it.id }
+                val pending = pendingSavedOrderIds
+                if (pending != null) {
+                    if (incomingIds == pending || presets.size != orderedPresets.size) {
+                        orderedPresets = presets
+                        pendingSavedOrderIds = null
+                    }
+                } else {
+                    orderedPresets = presets
+                }
             }
         }
 
@@ -924,19 +979,23 @@ fun EqualizerMainScreen(
                                             onVerticalDrag = { change, dragAmount ->
                                                 change.consume()
                                                 dragOffsetY += dragAmount
-                                                val currentList = orderedPresets
-                                                val currentIndex = currentList.indexOfFirst { it.id == preset.id }
-                                                if (currentIndex < 0) return@detectVerticalDragGestures
-                                                val rowHeight = (itemHeightsPx[preset.id] ?: 140).toFloat()
-                                                val swapThreshold = rowHeight * 0.68f
+                                                val rowHeight = (itemHeightsPx[preset.id] ?: 140).toFloat().coerceAtLeast(60f)
+                                                val swapThreshold = rowHeight * 0.65f
 
-                                                if (dragOffsetY > swapThreshold && currentIndex < currentList.lastIndex) {
+                                                while (dragOffsetY > swapThreshold) {
+                                                    val currentList = orderedPresets
+                                                    val currentIndex = currentList.indexOfFirst { it.id == preset.id }
+                                                    if (currentIndex !in 0 until currentList.lastIndex) break
                                                     val mutable = currentList.toMutableList()
                                                     val moved = mutable.removeAt(currentIndex)
                                                     mutable.add(currentIndex + 1, moved)
                                                     orderedPresets = mutable
                                                     dragOffsetY -= rowHeight
-                                                } else if (dragOffsetY < -swapThreshold && currentIndex > 0) {
+                                                }
+                                                while (dragOffsetY < -swapThreshold) {
+                                                    val currentList = orderedPresets
+                                                    val currentIndex = currentList.indexOfFirst { it.id == preset.id }
+                                                    if (currentIndex <= 0) break
                                                     val mutable = currentList.toMutableList()
                                                     val moved = mutable.removeAt(currentIndex)
                                                     mutable.add(currentIndex - 1, moved)
@@ -946,16 +1005,18 @@ fun EqualizerMainScreen(
                                             },
                                             onDragEnd = {
                                                 val finalIds = orderedPresets.map { it.id }
+                                                pendingSavedOrderIds = finalIds
+                                                viewModel.savePresetOrder(finalIds)
                                                 draggedPresetId = null
                                                 dragOffsetY = 0f
-                                                viewModel.savePresetOrder(finalIds)
                                                 showOrderSavedBadge = true
                                             },
                                             onDragCancel = {
                                                 val finalIds = orderedPresets.map { it.id }
+                                                pendingSavedOrderIds = finalIds
+                                                viewModel.savePresetOrder(finalIds)
                                                 draggedPresetId = null
                                                 dragOffsetY = 0f
-                                                viewModel.savePresetOrder(finalIds)
                                             }
                                         )
                                     },
@@ -994,7 +1055,10 @@ fun EqualizerMainScreen(
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
-                                    .clickable { viewModel.deletePreset(preset.id) }
+                                    .clickable {
+                                        pendingSavedOrderIds = null
+                                        viewModel.deletePreset(preset.id)
+                                    }
                                     .padding(6.dp),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -1184,8 +1248,9 @@ private fun formatSampleRateCompact(sampleRateHz: Int): String {
 }
 
 /**
- * Poweramp-inspired Audio Info pipeline modal showing live Global Equalization -> DSP telemetry:
- * Sample Rate, Block Size, Equalizer stages/bands/Q/overlap, Tone & Volume, Preamp, Preset, and Sessions.
+ * Original EqualizerSP Studio Audio Info Dashboard Modal.
+ * Displays live Output Device, Sample Rate / FFT Block, Dual-Channel DSP specs,
+ * Tone & Volume readouts, Compressor / Limiter / Balance protection status, and active sessions.
  */
 @Composable
 private fun AudioInfoDialog(
@@ -1193,6 +1258,9 @@ private fun AudioInfoDialog(
     telemetry: EngineTelemetry,
     masterVolumePercent: Int,
     uiAccentColor: Color,
+    curveMainColor: Color,
+    leftColor: Color,
+    rightColor: Color,
     onDismiss: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
@@ -1204,17 +1272,25 @@ private fun AudioInfoDialog(
     )
     val bassDbL = state.leftChannel.bassToneDb
     val bassPct = ((bassDbL / 12.0) * 100.0).roundToInt().coerceIn(0, 100)
-    val volLText = if (state.leftChannel.isChannelMuted) "MUTE" else "${formatDbOneDecimal(state.leftChannel.trimDb)} dB"
-    val volRText = if (state.rightChannel.isChannelMuted) "MUTE" else "${formatDbOneDecimal(state.rightChannel.trimDb)} dB"
+    val volLShort = if (state.leftChannel.isChannelMuted) "MUTE" else "${formatDbOneDecimal(state.leftChannel.trimDb)}dB"
+    val volRShort = if (state.rightChannel.isChannelMuted) "MUTE" else "${formatDbOneDecimal(state.rightChannel.trimDb)}dB"
+    val isBalanceOffset = abs(state.leftChannel.trimDb - state.rightChannel.trimDb) >= 0.05 ||
+        state.leftChannel.isChannelMuted || state.rightChannel.isChannelMuted
+    val balanceLabel = when {
+        state.leftChannel.isChannelMuted && state.rightChannel.isChannelMuted -> "Mute"
+        isBalanceOffset -> "$volLShort / $volRShort"
+        else -> "Seimbang"
+    }
     val preampText = if (abs(state.leftChannel.preampDb - state.rightChannel.preampDb) < 0.05) {
         "${formatDbOneDecimal(state.leftChannel.preampDb)} dB"
     } else {
-        "L ${formatDbOneDecimal(state.leftChannel.preampDb)} dB / R ${formatDbOneDecimal(state.rightChannel.preampDb)} dB"
+        "L ${formatDbOneDecimal(state.leftChannel.preampDb)} / R ${formatDbOneDecimal(state.rightChannel.preampDb)}"
     }
-    val autoHeadroomInfo = if (state.autoPreampHeadroom) {
-        "Auto 0dB (${formatDbOneDecimal(telemetry.autoHeadroomDb.toDouble())} dB)"
-    } else {
-        "Manual"
+    val deviceIcon: ImageVector = when {
+        telemetry.outputDevice.routeType.contains("Bluetooth", ignoreCase = true) -> Icons.Default.BluetoothAudio
+        telemetry.outputDevice.routeType.contains("USB", ignoreCase = true) -> Icons.Default.Usb
+        telemetry.outputDevice.routeType.contains("Wired", ignoreCase = true) -> Icons.Default.Headphones
+        else -> Icons.Default.Speaker
     }
 
     Dialog(
@@ -1223,14 +1299,14 @@ private fun AudioInfoDialog(
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth(0.90f)
-                .heightIn(max = 580.dp)
+                .fillMaxWidth(0.92f)
+                .heightIn(max = 600.dp)
                 .clip(RoundedCornerShape(24.dp))
-                .background(Color(0xFF17181B))
-                .border(1.dp, PowerAmoledColors.BorderSubtle.copy(alpha = 0.7f), RoundedCornerShape(24.dp))
-                .padding(horizontal = 20.dp, vertical = 18.dp)
+                .background(PowerAmoledColors.SurfaceCard)
+                .border(1.dp, uiAccentColor.copy(alpha = 0.35f), RoundedCornerShape(24.dp))
+                .padding(16.dp)
         ) {
-            // Top Header: Circular Speaker Icon + "Audio Info" + Top-Right Settings Gear
+            // 1. Original EqualizerSP Header Bar
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1238,305 +1314,327 @@ private fun AudioInfoDialog(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .border(1.5.dp, Color.White, CircleShape),
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(uiAccentColor.copy(alpha = 0.16f))
+                            .border(1.dp, uiAccentColor.copy(alpha = 0.5f), RoundedCornerShape(11.dp)),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                            imageVector = Icons.Default.GraphicEq,
                             contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(16.dp)
+                            tint = uiAccentColor,
+                            modifier = Modifier.size(19.dp)
                         )
                     }
-                    Text(
-                        text = "Audio Info",
-                        color = Color.White,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Column {
+                        Text(
+                            text = "Informasi Audio",
+                            color = PowerAmoledColors.TextPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(
+                                        if (state.masterEnabled) curveMainColor.copy(alpha = 0.18f)
+                                        else PowerAmoledColors.SurfaceDark
+                                    )
+                                    .padding(horizontal = 6.dp, vertical = 1.dp)
+                            ) {
+                                Text(
+                                    text = if (state.masterEnabled) "EQ AKTIF" else "EQ NONAKTIF",
+                                    color = if (state.masterEnabled) curveMainColor else PowerAmoledColors.TextMuted,
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                            }
+                            Text(
+                                text = "EqualizerSP Global",
+                                color = PowerAmoledColors.TextMuted,
+                                fontSize = 10.5.sp
+                            )
+                        }
+                    }
                 }
 
                 Box(
                     modifier = Modifier
                         .size(34.dp)
                         .clip(CircleShape)
+                        .background(PowerAmoledColors.SurfaceDark)
+                        .border(1.dp, PowerAmoledColors.BorderSubtle, CircleShape)
                         .clickable { onOpenSettings() },
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Default.Settings,
                         contentDescription = "Buka Pengaturan",
-                        tint = Color.White,
-                        modifier = Modifier.size(21.dp)
+                        tint = PowerAmoledColors.TextPrimary,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(18.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
-            // Scrollable Poweramp-style Vertical Audio Pipeline
+            // 2. Scrollable Modular Telemetry Cards
             Column(
                 modifier = Modifier
                     .weight(1f, fill = false)
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // Stage 1: Global Equalization
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.Top
-                ) {
-                    Box(
-                        modifier = Modifier.width(30.dp),
-                        contentAlignment = Alignment.TopCenter
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Smartphone,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Global Equalization",
-                            color = Color.White,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            textDecoration = TextDecoration.Underline
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "${telemetry.outputDevice.displayName} • ${if (state.masterEnabled) "Aktif" else "Bypass"}",
-                            color = PowerAmoledColors.TextSecondary,
-                            fontSize = 12.sp
-                        )
-                    }
-                }
-
-                // Connector Arrow
-                Row(modifier = Modifier.padding(vertical = 4.dp)) {
-                    Box(
-                        modifier = Modifier.width(30.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.ArrowDownward,
-                            contentDescription = null,
-                            tint = PowerAmoledColors.TextSecondary,
-                            modifier = Modifier.size(15.dp)
-                        )
-                    }
-                }
-
-                // Stage 2: DSP Header
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        modifier = Modifier.width(30.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.GraphicEq,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(21.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text(
-                        text = "DSP",
-                        color = Color.White,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                        textDecoration = TextDecoration.Underline
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(6.dp))
-
-                // Vertical Pipeline Spine + Technical Details
+                // Row A: Output Device + Engine Clock Hero Tiles
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(IntrinsicSize.Min)
+                        .height(IntrinsicSize.Min),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .width(30.dp)
-                            .fillMaxHeight(),
-                        contentAlignment = Alignment.TopCenter
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .width(1.6.dp)
-                                .fillMaxHeight()
-                                .background(Color(0xFF7B808A))
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.width(10.dp))
-
                     Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        modifier = Modifier
+                            .weight(1.15f)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(PowerAmoledColors.SurfaceDark)
+                            .border(1.dp, PowerAmoledColors.BorderSubtle.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
+                            .padding(11.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        // Sample Rate
-                        AudioInfoSection(label = "Sample Rate") {
-                            Text(
-                                text = srKhzText,
-                                color = Color.White,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-
-                        // Block Size
-                        AudioInfoSection(label = "Block Size") {
-                            Text(
-                                text = "${telemetry.activeFftBlockSize}",
-                                color = Color.White,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                textDecoration = TextDecoration.Underline
-                            )
-                        }
-
-                        // Equalizer Details
-                        AudioInfoSection(label = "Equalizer") {
-                            Text(
-                                text = "${telemetry.activeStageMode.label} (${telemetry.activeStageMode.steps}-Step Dual L/R)",
-                                color = Color.White,
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                textDecoration = TextDecoration.Underline
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = deviceIcon,
+                                contentDescription = null,
+                                tint = uiAccentColor,
+                                modifier = Modifier.size(14.dp)
                             )
                             Text(
-                                text = "Equalizer Mode: Graphic (${state.channelMode.badge})",
-                                color = Color(0xFFE2E6EC),
-                                fontSize = 13.sp
-                            )
-                            Text(
-                                text = "Bands: ${state.graphicBandCount.count} (20 - 20K, Q: $effectiveQ)",
-                                color = Color.White,
-                                fontSize = 13.sp,
-                                textDecoration = TextDecoration.Underline
-                            )
-                            Text(
-                                text = buildAnnotatedString {
-                                    append("Graphic Bands Overlap: ")
-                                    withStyle(SpanStyle(textDecoration = TextDecoration.Underline, fontWeight = FontWeight.SemiBold)) {
-                                        append(state.eqTopology.label.lowercase(Locale.US))
-                                    }
-                                },
-                                color = Color.White,
-                                fontSize = 13.sp
-                            )
-                            Text(
-                                text = buildAnnotatedString {
-                                    append("Pipeline Mode: ")
-                                    withStyle(SpanStyle(textDecoration = TextDecoration.Underline, fontWeight = FontWeight.SemiBold)) {
-                                        append(if (state.safetyCeilingLimiter) "Safety Limiter" else "Pure Uncompressed")
-                                    }
-                                    if (state.eqScalePercent != 100) {
-                                        append(" • Scale ${state.eqScalePercent}%")
-                                    }
-                                },
-                                color = Color.White,
-                                fontSize = 13.sp
-                            )
-                        }
-
-                        // Tone & Volume
-                        AudioInfoSection(label = "Tone & Volume") {
-                            Text(
-                                text = buildAnnotatedString {
-                                    withStyle(SpanStyle(textDecoration = TextDecoration.Underline, fontWeight = FontWeight.SemiBold)) {
-                                        append("Bass")
-                                    }
-                                    append(" ${state.leftChannel.bassFreqHz.roundToInt()} Hz, Q: 0.70 (${formatDbOneDecimal(bassDbL)} dB / $bassPct%)")
-                                },
-                                color = Color.White,
-                                fontSize = 13.sp
-                            )
-                            Text(
-                                text = buildAnnotatedString {
-                                    withStyle(SpanStyle(textDecoration = TextDecoration.Underline, fontWeight = FontWeight.SemiBold)) {
-                                        append("Vol Master")
-                                    }
-                                    append(" $masterVolumePercent%")
-                                },
-                                color = Color.White,
-                                fontSize = 13.sp
-                            )
-                            Text(
-                                text = buildAnnotatedString {
-                                    withStyle(SpanStyle(textDecoration = TextDecoration.Underline, fontWeight = FontWeight.SemiBold)) {
-                                        append("Vol L / Vol R")
-                                    }
-                                    append(" $volLText / $volRText")
-                                },
-                                color = Color.White,
-                                fontSize = 13.sp
-                            )
-                        }
-
-                        // Preamp
-                        AudioInfoSection(label = "Preamp") {
-                            Text(
-                                text = "$preampText • $autoHeadroomInfo",
-                                color = Color.White,
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-
-                        // Preset
-                        AudioInfoSection(label = "Preset") {
-                            Text(
-                                text = state.activePresetName,
-                                color = uiAccentColor,
-                                fontSize = 13.5.sp,
+                                text = "OUTPUT DEVICE",
+                                color = PowerAmoledColors.TextMuted,
+                                fontSize = 9.5.sp,
                                 fontWeight = FontWeight.Bold
                             )
                         }
+                        Text(
+                            text = telemetry.outputDevice.displayName,
+                            color = PowerAmoledColors.TextPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = telemetry.outputDevice.routeType,
+                            color = PowerAmoledColors.TextSecondary,
+                            fontSize = 10.5.sp
+                        )
+                    }
 
-                        // Active Audio Sessions
-                        AudioInfoSection(label = "Sesi Audio (${telemetry.attachedSessions.size})") {
-                            if (telemetry.attachedSessions.isEmpty()) {
-                                Text(
-                                    text = if (state.globalMixFallback) "Siaga (Output Global)" else "Belum ada pemutar aktif",
-                                    color = PowerAmoledColors.TextSecondary,
-                                    fontSize = 12.5.sp
-                                )
+                    Column(
+                        modifier = Modifier
+                            .weight(0.85f)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(PowerAmoledColors.SurfaceDark)
+                            .border(1.dp, PowerAmoledColors.BorderSubtle.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
+                            .padding(11.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "DSP CLOCK",
+                            color = PowerAmoledColors.TextMuted,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = srKhzText,
+                            color = curveMainColor,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Text(
+                            text = "FFT ${telemetry.activeFftBlockSize} • ${telemetry.framesPerBuffer}f",
+                            color = PowerAmoledColors.TextSecondary,
+                            fontSize = 10.5.sp
+                        )
+                    }
+                }
+
+                // Row B: Core Equalizer & Preamp Spec Card
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(PowerAmoledColors.SurfaceDark)
+                        .border(1.dp, PowerAmoledColors.BorderSubtle.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Text(
+                        text = "MESIN EQUALIZER & PRESET",
+                        color = PowerAmoledColors.TextMuted,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    AudioInfoMetricRow(
+                        label = "Preset Aktif",
+                        value = state.activePresetName,
+                        valueColor = uiAccentColor
+                    )
+                    AudioInfoMetricRow(
+                        label = "Arsitektur",
+                        value = "${telemetry.activeStageMode.steps}-Step Dual L/R"
+                    )
+                    AudioInfoMetricRow(
+                        label = "Konfigurasi",
+                        value = "${state.graphicBandCount.count} Band • ${state.eqTopology.label} • Q $effectiveQ"
+                    )
+                    AudioInfoMetricRow(
+                        label = "Jalur & Skala",
+                        value = "${state.channelMode.badge} (${if (state.isChannelsIdentical) "L=R" else "L≠R"}) • ${state.eqScalePercent}%"
+                    )
+                    AudioInfoMetricRow(
+                        label = "Preamp",
+                        value = "$preampText (${if (state.autoPreampHeadroom) "Auto 0dB" else "Manual"})"
+                    )
+                }
+
+                // Row C: Tone & Volume 3-Column Strip
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    AudioInfoMiniCard(
+                        title = "BASS",
+                        primary = "${if (bassDbL > 0.04) "+" else ""}${formatDbOneDecimal(bassDbL)} dB",
+                        secondary = "${state.leftChannel.bassFreqHz.roundToInt()}Hz • $bassPct%",
+                        accent = curveMainColor,
+                        modifier = Modifier.weight(1f)
+                    )
+                    AudioInfoMiniCard(
+                        title = "VOL MASTER",
+                        primary = "$masterVolumePercent%",
+                        secondary = "Media HP",
+                        accent = uiAccentColor,
+                        modifier = Modifier.weight(1f)
+                    )
+                    AudioInfoMiniCard(
+                        title = "VOL L / R",
+                        primary = volLShort,
+                        secondary = "R: $volRShort",
+                        accent = if (isBalanceOffset) leftColor else rightColor,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                // Row D: Dynamics & Protection Status Strip (Compressor / Limiter / Balance)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    AudioInfoStatusChip(
+                        label = "Compressor",
+                        status = "Nonaktif",
+                        statusColor = curveMainColor,
+                        modifier = Modifier.weight(1f)
+                    )
+                    AudioInfoStatusChip(
+                        label = "Limiter",
+                        status = if (state.safetyCeilingLimiter) "Aktif" else "Nonaktif",
+                        statusColor = if (state.safetyCeilingLimiter) PowerAmoledColors.HeadroomWarnYellow else curveMainColor,
+                        modifier = Modifier.weight(1f)
+                    )
+                    AudioInfoStatusChip(
+                        label = "Balance",
+                        status = balanceLabel,
+                        statusColor = if (isBalanceOffset) leftColor else PowerAmoledColors.TextPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                // Row E: Active Audio Sessions Card
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(PowerAmoledColors.SurfaceDark)
+                        .border(1.dp, PowerAmoledColors.BorderSubtle.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "SESI AUDIO AKTIF (${telemetry.attachedSessions.size})",
+                            color = PowerAmoledColors.TextMuted,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = if (telemetry.adbDumpGranted) "ADB ✓" else "Global",
+                            color = if (telemetry.adbDumpGranted) curveMainColor else PowerAmoledColors.TextSecondary,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    if (telemetry.attachedSessions.isEmpty()) {
+                        Text(
+                            text = if (state.globalMixFallback) "Siaga memproses output global."
+                            else "Belum ada pemutar musik aktif.",
+                            color = PowerAmoledColors.TextSecondary,
+                            fontSize = 11.5.sp
+                        )
+                    } else {
+                        telemetry.attachedSessions.forEach { s ->
+                            val sSr = if (s.streamSampleRateHz > 0) {
+                                String.format(Locale.US, "%.1f kHz", s.streamSampleRateHz / 1000.0)
                             } else {
-                                telemetry.attachedSessions.forEach { s ->
-                                    val sSr = if (s.streamSampleRateHz > 0) {
-                                        String.format(Locale.US, "%.1f kHz", s.streamSampleRateHz / 1000.0)
-                                    } else {
-                                        srKhzText
-                                    }
-                                    Text(
-                                        text = "${s.appLabel} (#${s.sessionId} • $sSr)",
-                                        color = Color(0xFFE2E6EC),
-                                        fontSize = 12.5.sp
-                                    )
-                                }
+                                srKhzText
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = s.appLabel,
+                                    color = PowerAmoledColors.TextPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "#${s.sessionId} • $sSr",
+                                    color = curveMainColor,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
                             }
                         }
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1551,18 +1649,105 @@ private fun AudioInfoDialog(
 }
 
 @Composable
-private fun AudioInfoSection(
+private fun AudioInfoMetricRow(
     label: String,
-    content: @Composable () -> Unit
+    value: String,
+    valueColor: Color = PowerAmoledColors.TextPrimary
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
         Text(
             text = label,
-            color = Color(0xFF9CA3AF),
-            fontSize = 11.5.sp,
-            fontWeight = FontWeight.Medium
+            color = PowerAmoledColors.TextSecondary,
+            fontSize = 11.5.sp
         )
-        content()
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = value,
+            color = valueColor,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
+
+@Composable
+private fun AudioInfoMiniCard(
+    title: String,
+    primary: String,
+    secondary: String,
+    accent: Color,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(PowerAmoledColors.SurfaceDark)
+            .border(1.dp, PowerAmoledColors.BorderSubtle.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 9.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(
+            text = title,
+            color = PowerAmoledColors.TextMuted,
+            fontSize = 8.8.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
+        )
+        Text(
+            text = primary,
+            color = accent,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.ExtraBold,
+            maxLines = 1
+        )
+        Text(
+            text = secondary,
+            color = PowerAmoledColors.TextSecondary,
+            fontSize = 9.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun AudioInfoStatusChip(
+    label: String,
+    status: String,
+    statusColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(11.dp))
+            .background(PowerAmoledColors.SurfaceDark)
+            .border(1.dp, PowerAmoledColors.BorderSubtle.copy(alpha = 0.6f), RoundedCornerShape(11.dp))
+            .padding(horizontal = 8.dp, vertical = 7.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = label,
+            color = PowerAmoledColors.TextMuted,
+            fontSize = 9.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = status,
+            color = statusColor,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
 

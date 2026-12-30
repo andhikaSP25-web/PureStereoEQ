@@ -4,6 +4,7 @@ import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -323,15 +325,15 @@ fun PresetsAndSettingsScreen(
             }
         }
 
-        // 2. Separate 12-Color Theme Customization (Zero Red Clash!)
-        SectionCard(title = "Warna Tampilan (12 Pilihan)") {
+        // 2. Separate 36-Color Theme Customization (Horizontally Swipeable, Zero Red Clash!)
+        SectionCard(title = "Warna Tampilan (36 Pilihan)") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Warna merah dikhususkan untuk peringatan Clip (> 0 dB).",
+                    text = "Geser warna ke kiri • Merah khusus peringatan Clip (> 0 dB).",
                     color = PowerAmoledColors.TextSecondary,
                     fontSize = 11.sp,
                     modifier = Modifier.weight(1f)
@@ -680,7 +682,20 @@ private fun ColorPaletteSelectorBlock(
     selectedIndex: Int,
     onSelect: (Int) -> Unit
 ) {
-    val selectedOption = PowerAmoledColors.Palette12[selectedIndex.coerceIn(0, PowerAmoledColors.Palette12.lastIndex)]
+    val palette = PowerAmoledColors.Palette36
+    val selectedOption = palette[selectedIndex.coerceIn(0, palette.lastIndex)]
+    val rowScrollState = rememberScrollState()
+
+    // Pair the 36 swatches into 18 vertical columns of 2 rows:
+    // Col 0..5 = classic 12, Col 6..11 = warna umum, Col 12..17 = warna menarik AMOLED
+    val columns = remember(palette) {
+        val topRow = palette.filterIndexed { i, _ -> (i / 6) % 2 == 0 }
+        val bottomRow = palette.filterIndexed { i, _ -> (i / 6) % 2 == 1 }
+        topRow.indices.map { col ->
+            topRow[col] to bottomRow.getOrNull(col)
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -699,51 +714,80 @@ private fun ColorPaletteSelectorBlock(
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold
             )
-            Text(
-                text = selectedOption.name,
-                color = selectedOption.color,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = selectedOption.name,
+                    color = selectedOption.color,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "→",
+                    color = PowerAmoledColors.TextMuted,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
 
-        Spacer(modifier = Modifier.height(7.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
-        // Clean 2x6 grid of 12 distinct non-red swatches (fits every phone screen without clipping)
-        val rows = PowerAmoledColors.Palette12.chunked(6)
-        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-            rows.forEach { rowItems ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    rowItems.forEach { swatch ->
-                        val isSelected = swatch.index == selectedOption.index
-                        Box(
-                            modifier = Modifier
-                                .size(30.dp)
-                                .clip(CircleShape)
-                                .background(swatch.color.copy(alpha = if (isSelected) 1f else 0.82f))
-                                .border(
-                                    width = if (isSelected) 2.5.dp else 1.dp,
-                                    color = if (isSelected) Color.White else Color.Black.copy(alpha = 0.35f),
-                                    shape = CircleShape
-                                )
-                                .clickable { onSelect(swatch.index) },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (isSelected) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(PowerAmoledColors.BgPitchBlack)
-                                )
-                            }
-                        }
+        // Horizontally swipeable 2-row strip of all 36 distinct non-red AMOLED colors
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rowScrollState),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            columns.forEach { (topSwatch, bottomSwatch) ->
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ColorSwatchCircle(
+                        color = topSwatch.color,
+                        isSelected = topSwatch.index == selectedOption.index,
+                        onClick = { onSelect(topSwatch.index) }
+                    )
+                    if (bottomSwatch != null) {
+                        ColorSwatchCircle(
+                            color = bottomSwatch.color,
+                            isSelected = bottomSwatch.index == selectedOption.index,
+                            onClick = { onSelect(bottomSwatch.index) }
+                        )
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ColorSwatchCircle(
+    color: Color,
+    isSelected: Boolean,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(32.dp)
+            .clip(CircleShape)
+            .background(color.copy(alpha = if (isSelected) 1f else 0.86f))
+            .border(
+                width = if (isSelected) 2.5.dp else 1.dp,
+                color = if (isSelected) Color.White else Color.Black.copy(alpha = 0.35f),
+                shape = CircleShape
+            )
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center
+    ) {
+        if (isSelected) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(PowerAmoledColors.BgPitchBlack)
+            )
         }
     }
 }
