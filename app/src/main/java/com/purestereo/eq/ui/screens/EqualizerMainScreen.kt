@@ -1,18 +1,22 @@
 package com.purestereo.eq.ui.screens
 
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -23,11 +27,15 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -38,10 +46,15 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -50,15 +63,25 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.zIndex
 import com.purestereo.eq.audio.EngineTelemetry
 import com.purestereo.eq.audio.LiveRtaSnapshot
 import com.purestereo.eq.data.TargetChannel
+import com.purestereo.eq.model.ChannelProfile
 import com.purestereo.eq.model.GraphicBandCount
 import com.purestereo.eq.model.StereoChannelMode
 import com.purestereo.eq.model.StereoEqState
@@ -72,7 +95,11 @@ import com.purestereo.eq.ui.components.PowerampVerticalFader
 import com.purestereo.eq.ui.components.SplitDualVerticalFader
 import com.purestereo.eq.ui.components.StereoCurveOverviewBox
 import com.purestereo.eq.ui.theme.PowerAmoledColors
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private data class PrecisionDbTarget(
@@ -87,15 +114,16 @@ private data class PrecisionDbTarget(
 fun EqualizerMainScreen(
     state: StereoEqState,
     telemetry: EngineTelemetry,
-    curveData: StereoCurveUiData,
-    rtaSnapshot: LiveRtaSnapshot,
+    curveDataFlow: StateFlow<StereoCurveUiData>,
+    rtaSnapshotFlow: StateFlow<LiveRtaSnapshot>,
     presets: List<StereoPreset>,
+    masterVolumePercent: Int,
+    faderScrollState: ScrollState,
     viewModel: EqViewModel,
     onJumpToSettings: () -> Unit,
     onRequestRtaPermission: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val faderScrollState = rememberScrollState()
     val coroutineScope = rememberCoroutineScope()
     var viewportPx by remember { mutableIntStateOf(1) }
 
@@ -103,6 +131,8 @@ fun EqualizerMainScreen(
     var showBandMenu by remember { mutableStateOf(false) }
     var showPresetSheet by remember { mutableStateOf(false) }
     var showSavePresetDialog by remember { mutableStateOf(false) }
+    var pendingReplacePresetName by remember { mutableStateOf<String?>(null) }
+    var showAudioInfoDialog by remember { mutableStateOf(false) }
     var precisionTarget by remember { mutableStateOf<PrecisionDbTarget?>(null) }
 
     // User's 5 independent 12-color non-red palette selections
@@ -112,14 +142,14 @@ fun EqualizerMainScreen(
     val curveMainColor = PowerAmoledColors.paletteColor(state.curveAndMainRtaColorIndex)
     val uiAccentColor = PowerAmoledColors.paletteColor(state.uiAccentColorIndex)
 
-    val viewportWidthFraction by remember(viewportPx) {
+    val viewportWidthFraction by remember(viewportPx, faderScrollState) {
         derivedStateOf {
             val total = (viewportPx + faderScrollState.maxValue).coerceAtLeast(1)
             (viewportPx.toFloat() / total.toFloat()).coerceIn(0.12f, 1f)
         }
     }
 
-    val viewportStartFraction by remember(viewportPx) {
+    val viewportStartFraction by remember(viewportPx, faderScrollState) {
         derivedStateOf {
             val total = (viewportPx + faderScrollState.maxValue).coerceAtLeast(1)
             (faderScrollState.value.toFloat() / total.toFloat()).coerceIn(0f, 1f)
@@ -337,6 +367,7 @@ fun EqualizerMainScreen(
             val rightBands = state.rightChannel.graphicBands
             val activeBands = activeChannelProfile.graphicBands
             val oppBands = oppositeChannelProfile?.graphicBands
+            val maxRange = state.maxGainRangeDb
 
             Row(
                 modifier = Modifier
@@ -348,48 +379,49 @@ fun EqualizerMainScreen(
             ) {
                 val count = activeBands.size
                 for (index in 0 until count) {
-                    val band = activeBands[index]
-                    val freqText = formatFrequencyCompact(band.frequencyHz)
-                    val maxRange = state.maxGainRangeDb
+                    key(index) {
+                        val band = activeBands[index]
+                        val freqText = formatFrequencyCompact(band.frequencyHz)
 
-                    if (state.channelMode == StereoChannelMode.SPLIT_VIEW) {
-                        val lDb = leftBands.getOrNull(index)?.gainDb ?: 0.0
-                        val rDb = rightBands.getOrNull(index)?.gainDb ?: 0.0
-                        SplitDualVerticalFader(
-                            label = freqText,
-                            leftDb = lDb,
-                            rightDb = rDb,
-                            minDb = -maxRange,
-                            maxDb = maxRange,
-                            leftColor = leftColor,
-                            rightColor = rightColor,
-                            locked = state.slidersLocked,
-                            onLeftChange = { viewModel.updateBandGain(index, it, TargetChannel.LEFT) },
-                            onRightChange = { viewModel.updateBandGain(index, it, TargetChannel.RIGHT) },
-                            onResetBoth = {
-                                viewModel.updateBandGain(index, 0.0, TargetChannel.LEFT)
-                                viewModel.updateBandGain(index, 0.0, TargetChannel.RIGHT)
-                            }
-                        )
-                    } else {
-                        PowerampVerticalFader(
-                            label = freqText,
-                            valueDb = band.gainDb,
-                            minDb = -maxRange,
-                            maxDb = maxRange,
-                            trackColor = faderColor,
-                            oppositeChannelDb = oppBands?.getOrNull(index)?.gainDb,
-                            oppositeAccentColor = if (state.channelMode == StereoChannelMode.LEFT_ONLY)
-                                rightColor else leftColor,
-                            accentOverride = channelAccent,
-                            locked = state.slidersLocked,
-                            columnWidth = 45.dp,
-                            onValueChange = { viewModel.updateBandGain(index, it) },
-                            onResetZero = { viewModel.updateBandGain(index, 0.0) },
-                            onValueLabelClick = {
-                                precisionTarget = PrecisionDbTarget("${freqText} Hz", index, -maxRange, maxRange)
-                            }
-                        )
+                        if (state.channelMode == StereoChannelMode.SPLIT_VIEW) {
+                            val lDb = leftBands.getOrNull(index)?.gainDb ?: 0.0
+                            val rDb = rightBands.getOrNull(index)?.gainDb ?: 0.0
+                            SplitDualVerticalFader(
+                                label = freqText,
+                                leftDb = lDb,
+                                rightDb = rDb,
+                                minDb = -maxRange,
+                                maxDb = maxRange,
+                                leftColor = leftColor,
+                                rightColor = rightColor,
+                                locked = state.slidersLocked,
+                                onLeftChange = { viewModel.updateBandGain(index, it, TargetChannel.LEFT) },
+                                onRightChange = { viewModel.updateBandGain(index, it, TargetChannel.RIGHT) },
+                                onResetBoth = {
+                                    viewModel.updateBandGain(index, 0.0, TargetChannel.LEFT)
+                                    viewModel.updateBandGain(index, 0.0, TargetChannel.RIGHT)
+                                }
+                            )
+                        } else {
+                            PowerampVerticalFader(
+                                label = freqText,
+                                valueDb = band.gainDb,
+                                minDb = -maxRange,
+                                maxDb = maxRange,
+                                trackColor = faderColor,
+                                oppositeChannelDb = oppBands?.getOrNull(index)?.gainDb,
+                                oppositeAccentColor = if (state.channelMode == StereoChannelMode.LEFT_ONLY)
+                                    rightColor else leftColor,
+                                accentOverride = channelAccent,
+                                locked = state.slidersLocked,
+                                columnWidth = 45.dp,
+                                onValueChange = { viewModel.updateBandGain(index, it) },
+                                onResetZero = { viewModel.updateBandGain(index, 0.0) },
+                                onValueLabelClick = {
+                                    precisionTarget = PrecisionDbTarget("${freqText} Hz", index, -maxRange, maxRange)
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -397,10 +429,10 @@ fun EqualizerMainScreen(
 
         Spacer(modifier = Modifier.height(5.dp))
 
-        // 3. EQ Curve + Combined L+R RTA (in wide box) + Side-by-Side RTA L & RTA R
+        // 3. EQ Curve + Isolated 60 FPS Combined L+R RTA + Side-by-Side RTA L & RTA R
         StereoCurveOverviewBox(
-            curveData = curveData,
-            rtaSnapshot = rtaSnapshot,
+            curveDataFlow = curveDataFlow,
+            rtaSnapshotFlow = rtaSnapshotFlow,
             combinedRtaEnabled = state.combinedRtaEnabled,
             splitRtaEnabled = state.liveSpectrumEnabled,
             curveMainColor = curveMainColor,
@@ -423,7 +455,7 @@ fun EqualizerMainScreen(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        // 4. Action Bar Row (Auto 0dB | Power | Lock | Sesi/kHz | Preset | 3-Dots)
+        // 4. Action Bar Row (Auto 0dB | Power | Lock | Sesi/kHz -> Audio Info | Preset | 3-Dots)
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -482,7 +514,7 @@ fun EqualizerMainScreen(
                     )
                 }
 
-                // Slider Lock Toggle (prevents accidental touches!)
+                // Slider Lock Toggle (prevents accidental EQ slider touches)
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(20.dp))
@@ -508,12 +540,13 @@ fun EqualizerMainScreen(
                     )
                 }
 
+                // Audio Info Pill (opens Poweramp-style Audio Info pipeline modal)
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(20.dp))
                         .background(PowerAmoledColors.SurfaceDark)
                         .border(1.dp, PowerAmoledColors.BorderSubtle, RoundedCornerShape(20.dp))
-                        .clickable { onJumpToSettings() }
+                        .clickable { showAudioInfoDialog = true }
                         .padding(horizontal = 7.dp, vertical = 5.dp)
                 ) {
                     Row(
@@ -522,13 +555,13 @@ fun EqualizerMainScreen(
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.VolumeUp,
-                            contentDescription = "Sesi Audio",
+                            contentDescription = "Audio Info",
                             tint = PowerAmoledColors.TextSecondary,
                             modifier = Modifier.size(11.dp)
                         )
-                        val srK = telemetry.sampleRateHz / 1000
+                        val srK = formatSampleRateCompact(telemetry.sampleRateHz)
                         Text(
-                            text = "${telemetry.attachedSessions.size}/${srK}K",
+                            text = "${telemetry.attachedSessions.size}/${srK}",
                             color = PowerAmoledColors.TextPrimary,
                             fontSize = 9.5.sp,
                             fontWeight = FontWeight.Bold
@@ -631,7 +664,7 @@ fun EqualizerMainScreen(
 
         Spacer(modifier = Modifier.height(7.dp))
 
-        // 5. Lower Tone & Stereo Balance Linear Bars (No rotary knobs!)
+        // 5. Lower Controls: Row 1 = Bass + Vol Master (HP %), Row 2 = Vol L + Vol R (0 dB .. MUTE)
         val toneAccent = when (state.channelMode) {
             StereoChannelMode.LEFT_ONLY -> leftColor
             StereoChannelMode.RIGHT_ONLY -> rightColor
@@ -659,42 +692,62 @@ fun EqualizerMainScreen(
                 modifier = Modifier.weight(1f)
             )
             LinearPrecisionBar(
-                title = "Treble$chSuffix",
-                valueDb = activeChannelProfile.trebleToneDb.coerceIn(0.0, 12.0),
+                title = "Vol Master",
+                valueDb = masterVolumePercent.toDouble(),
                 minDb = 0.0,
-                maxDb = 12.0,
-                accentColor = toneAccent,
-                locked = state.slidersLocked,
-                onValueChange = { viewModel.updateTrebleTone(it) },
-                onReset = { viewModel.updateTrebleTone(0.0) },
+                maxDb = 100.0,
+                accentColor = uiAccentColor,
+                locked = false,
+                valueTextOverride = "$masterVolumePercent%",
+                valueColorOverride = if (masterVolumePercent == 0) PowerAmoledColors.TextMuted else uiAccentColor,
+                enableDoubleTapReset = false,
+                onValueChange = { viewModel.setMasterVolumePercent(it.roundToInt()) },
+                onReset = {},
                 modifier = Modifier.weight(1f)
             )
         }
 
         Spacer(modifier = Modifier.height(5.dp))
 
+        val leftVolDb = state.leftChannel.trimDb.coerceIn(ChannelProfile.VOL_MIN_DB, 0.0)
+        val rightVolDb = state.rightChannel.trimDb.coerceIn(ChannelProfile.VOL_MIN_DB, 0.0)
+        val leftMuted = state.leftChannel.isChannelMuted
+        val rightMuted = state.rightChannel.isChannelMuted
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             LinearPrecisionBar(
-                title = "Trim L",
-                valueDb = state.leftChannel.trimDb.coerceIn(-12.0, 0.0),
-                minDb = -12.0,
+                title = "Vol L",
+                valueDb = leftVolDb,
+                minDb = ChannelProfile.VOL_MIN_DB,
                 maxDb = 0.0,
                 accentColor = leftColor,
                 locked = state.slidersLocked,
+                valueTextOverride = if (leftMuted) "MUTE" else "${formatDbOneDecimal(leftVolDb)} dB",
+                valueColorOverride = when {
+                    leftMuted -> PowerAmoledColors.TextMuted
+                    abs(leftVolDb) > 0.05 -> leftColor
+                    else -> PowerAmoledColors.TextPrimary
+                },
                 onValueChange = { viewModel.updateChannelTrims(it, state.rightChannel.trimDb) },
                 onReset = { viewModel.updateChannelTrims(0.0, state.rightChannel.trimDb) },
                 modifier = Modifier.weight(1f)
             )
             LinearPrecisionBar(
-                title = "Trim R",
-                valueDb = state.rightChannel.trimDb.coerceIn(-12.0, 0.0),
-                minDb = -12.0,
+                title = "Vol R",
+                valueDb = rightVolDb,
+                minDb = ChannelProfile.VOL_MIN_DB,
                 maxDb = 0.0,
                 accentColor = rightColor,
                 locked = state.slidersLocked,
+                valueTextOverride = if (rightMuted) "MUTE" else "${formatDbOneDecimal(rightVolDb)} dB",
+                valueColorOverride = when {
+                    rightMuted -> PowerAmoledColors.TextMuted
+                    abs(rightVolDb) > 0.05 -> rightColor
+                    else -> PowerAmoledColors.TextPrimary
+                },
                 onValueChange = { viewModel.updateChannelTrims(state.leftChannel.trimDb, it) },
                 onReset = { viewModel.updateChannelTrims(state.leftChannel.trimDb, 0.0) },
                 modifier = Modifier.weight(1f)
@@ -702,17 +755,55 @@ fun EqualizerMainScreen(
         }
     }
 
-    // Preset Picker Bottom Sheet (All presets deletable)
+    // Poweramp-Style Audio Info Modal Dialog (opened by clicking 1/48K pill)
+    if (showAudioInfoDialog) {
+        AudioInfoDialog(
+            state = state,
+            telemetry = telemetry,
+            masterVolumePercent = masterVolumePercent,
+            uiAccentColor = uiAccentColor,
+            onDismiss = { showAudioInfoDialog = false },
+            onOpenSettings = {
+                showAudioInfoDialog = false
+                onJumpToSettings()
+            }
+        )
+    }
+
+    // Draggable / Reorderable Preset Picker Bottom Sheet (newest at top, persistent drag order, all deletable)
     if (showPresetSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val sheetScrollState = rememberScrollState()
         val hasBuiltInPresets = presets.any { it.isBuiltIn }
+
+        var orderedPresets by remember { mutableStateOf(presets) }
+        var draggedPresetId by remember { mutableStateOf<String?>(null) }
+        var dragOffsetY by remember { mutableFloatStateOf(0f) }
+        val itemHeightsPx = remember { mutableStateMapOf<String, Int>() }
+        var showOrderSavedBadge by remember { mutableStateOf(false) }
+
+        LaunchedEffect(presets, draggedPresetId) {
+            if (draggedPresetId == null) {
+                orderedPresets = presets
+            }
+        }
+
+        LaunchedEffect(showOrderSavedBadge) {
+            if (showOrderSavedBadge) {
+                delay(1800L)
+                showOrderSavedBadge = false
+            }
+        }
+
         ModalBottomSheet(
             onDismissRequest = { showPresetSheet = false },
+            sheetState = sheetState,
             containerColor = PowerAmoledColors.SurfaceCard
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(sheetScrollState, enabled = draggedPresetId == null)
                     .padding(horizontal = 16.dp, vertical = 8.dp)
             ) {
                 Row(
@@ -720,12 +811,23 @@ fun EqualizerMainScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = if (state.slidersLocked) "Preset (Terkunci)" else "Preset",
-                        color = PowerAmoledColors.TextPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Column {
+                        Text(
+                            text = if (state.slidersLocked) "Preset (Terkunci)" else "Preset",
+                            color = PowerAmoledColors.TextPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        if (orderedPresets.size > 1) {
+                            Text(
+                                text = if (showOrderSavedBadge) "Urutan preset tersimpan ✓"
+                                else "Geser ikon ≡ di kiri untuk mengatur urutan",
+                                color = if (showOrderSavedBadge) curveMainColor else PowerAmoledColors.TextMuted,
+                                fontSize = 10.5.sp,
+                                fontWeight = if (showOrderSavedBadge) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                        }
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (hasBuiltInPresets) {
                             TextButton(onClick = { viewModel.deleteAllBuiltInPresets() }) {
@@ -748,13 +850,13 @@ fun EqualizerMainScreen(
                         text = "Buka ikon gembok terlebih dahulu untuk mengganti preset.",
                         color = PowerAmoledColors.HeadroomWarnYellow,
                         fontSize = 11.sp,
-                        modifier = Modifier.padding(bottom = 6.dp)
+                        modifier = Modifier.padding(top = 4.dp, bottom = 6.dp)
                     )
                 }
 
                 Spacer(modifier = Modifier.height(6.dp))
 
-                if (presets.isEmpty()) {
+                if (orderedPresets.isEmpty()) {
                     Text(
                         text = "Belum ada preset. Ketuk + Simpan untuk menyimpan setelan Anda.",
                         color = PowerAmoledColors.TextSecondary,
@@ -763,59 +865,146 @@ fun EqualizerMainScreen(
                     )
                 }
 
-                presets.forEach { preset ->
-                    val isCurrent = state.activePresetName.removeSuffix(" *") == preset.name
-                    val isDualAsymmetric = preset.leftChannel != preset.rightChannel
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 3.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(
-                                if (isCurrent) uiAccentColor.copy(alpha = 0.15f)
-                                else PowerAmoledColors.SurfaceDark
-                            )
-                            .border(
-                                1.dp,
-                                if (isCurrent) uiAccentColor.copy(alpha = 0.6f)
-                                else PowerAmoledColors.BorderSubtle,
-                                RoundedCornerShape(12.dp)
-                            )
-                            .clickable(enabled = !state.slidersLocked) {
-                                viewModel.applyPreset(preset)
-                                showPresetSheet = false
-                            }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = preset.name,
-                                color = if (state.slidersLocked) PowerAmoledColors.TextSecondary else PowerAmoledColors.TextPrimary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "${preset.category} • ${preset.graphicBandCount.label}" +
-                                    if (isDualAsymmetric) " • L≠R" else "",
-                                color = if (isDualAsymmetric) leftColor else PowerAmoledColors.TextSecondary,
-                                fontSize = 11.sp
-                            )
-                        }
-                        Box(
+                orderedPresets.forEach { preset ->
+                    key(preset.id) {
+                        val isCurrent = state.activePresetName.removeSuffix(" *") == preset.name
+                        val isDualAsymmetric = preset.leftChannel != preset.rightChannel
+                        val isDragging = draggedPresetId == preset.id
+
+                        Row(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { viewModel.deletePreset(preset.id) }
-                                .padding(6.dp),
-                            contentAlignment = Alignment.Center
+                                .fillMaxWidth()
+                                .zIndex(if (isDragging) 10f else 0f)
+                                .graphicsLayer {
+                                    translationY = if (isDragging) dragOffsetY else 0f
+                                    scaleX = if (isDragging) 1.02f else 1f
+                                    scaleY = if (isDragging) 1.02f else 1f
+                                    shadowElevation = if (isDragging) 14f else 0f
+                                }
+                                .onSizeChanged { sz ->
+                                    if (sz.height > 0) itemHeightsPx[preset.id] = sz.height
+                                }
+                                .padding(vertical = 3.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(
+                                    when {
+                                        isDragging -> uiAccentColor.copy(alpha = 0.24f)
+                                        isCurrent -> uiAccentColor.copy(alpha = 0.15f)
+                                        else -> PowerAmoledColors.SurfaceDark
+                                    }
+                                )
+                                .border(
+                                    width = if (isDragging) 1.5.dp else 1.dp,
+                                    color = when {
+                                        isDragging -> uiAccentColor
+                                        isCurrent -> uiAccentColor.copy(alpha = 0.6f)
+                                        else -> PowerAmoledColors.BorderSubtle
+                                    },
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                .clickable(enabled = !state.slidersLocked && draggedPresetId == null) {
+                                    viewModel.applyPreset(preset)
+                                    showPresetSheet = false
+                                }
+                                .padding(start = 4.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Delete,
-                                contentDescription = "Hapus Preset",
-                                tint = PowerAmoledColors.TextMuted,
-                                modifier = Modifier.size(20.dp)
-                            )
+                            // Dedicated drag handle for smooth vertical reordering without triggering sheet dismiss
+                            Box(
+                                modifier = Modifier
+                                    .size(width = 34.dp, height = 38.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .pointerInput(preset.id) {
+                                        detectVerticalDragGestures(
+                                            onDragStart = {
+                                                draggedPresetId = preset.id
+                                                dragOffsetY = 0f
+                                            },
+                                            onVerticalDrag = { change, dragAmount ->
+                                                change.consume()
+                                                dragOffsetY += dragAmount
+                                                val currentList = orderedPresets
+                                                val currentIndex = currentList.indexOfFirst { it.id == preset.id }
+                                                if (currentIndex < 0) return@detectVerticalDragGestures
+                                                val rowHeight = (itemHeightsPx[preset.id] ?: 140).toFloat()
+                                                val swapThreshold = rowHeight * 0.68f
+
+                                                if (dragOffsetY > swapThreshold && currentIndex < currentList.lastIndex) {
+                                                    val mutable = currentList.toMutableList()
+                                                    val moved = mutable.removeAt(currentIndex)
+                                                    mutable.add(currentIndex + 1, moved)
+                                                    orderedPresets = mutable
+                                                    dragOffsetY -= rowHeight
+                                                } else if (dragOffsetY < -swapThreshold && currentIndex > 0) {
+                                                    val mutable = currentList.toMutableList()
+                                                    val moved = mutable.removeAt(currentIndex)
+                                                    mutable.add(currentIndex - 1, moved)
+                                                    orderedPresets = mutable
+                                                    dragOffsetY += rowHeight
+                                                }
+                                            },
+                                            onDragEnd = {
+                                                val finalIds = orderedPresets.map { it.id }
+                                                draggedPresetId = null
+                                                dragOffsetY = 0f
+                                                viewModel.savePresetOrder(finalIds)
+                                                showOrderSavedBadge = true
+                                            },
+                                            onDragCancel = {
+                                                val finalIds = orderedPresets.map { it.id }
+                                                draggedPresetId = null
+                                                dragOffsetY = 0f
+                                                viewModel.savePresetOrder(finalIds)
+                                            }
+                                        )
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DragHandle,
+                                    contentDescription = "Geser Urutan",
+                                    tint = if (isDragging) uiAccentColor else PowerAmoledColors.TextMuted,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 4.dp)
+                            ) {
+                                Text(
+                                    text = preset.name,
+                                    color = if (state.slidersLocked) PowerAmoledColors.TextSecondary else PowerAmoledColors.TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${preset.category} • ${preset.graphicBandCount.label}" +
+                                        if (isDualAsymmetric) " • L≠R" else "",
+                                    color = if (isDualAsymmetric) leftColor else PowerAmoledColors.TextSecondary,
+                                    fontSize = 11.sp,
+                                    maxLines = 1
+                                )
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { viewModel.deletePreset(preset.id) }
+                                    .padding(6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Delete,
+                                    contentDescription = "Hapus Preset",
+                                    tint = PowerAmoledColors.TextMuted,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -824,6 +1013,7 @@ fun EqualizerMainScreen(
         }
     }
 
+    // Save Preset Dialog with Duplicate Name Detection
     if (showSavePresetDialog) {
         var presetNameInput by remember { mutableStateOf("") }
         AlertDialog(
@@ -841,8 +1031,14 @@ fun EqualizerMainScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        viewModel.saveCustomPreset(presetNameInput)
-                        showSavePresetDialog = false
+                        val cleanName = presetNameInput.trim().ifBlank { "Custom Stereo EQ" }
+                        if (viewModel.findPresetByName(cleanName) != null) {
+                            showSavePresetDialog = false
+                            pendingReplacePresetName = cleanName
+                        } else {
+                            viewModel.saveCustomPreset(cleanName, replaceExisting = false)
+                            showSavePresetDialog = false
+                        }
                     }
                 ) {
                     Text("Simpan", color = uiAccentColor, fontWeight = FontWeight.Bold)
@@ -850,6 +1046,43 @@ fun EqualizerMainScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showSavePresetDialog = false }) {
+                    Text("Batal", color = PowerAmoledColors.TextSecondary)
+                }
+            }
+        )
+    }
+
+    // Duplicate Preset Replace Confirmation Dialog
+    pendingReplacePresetName?.let { duplicateName ->
+        AlertDialog(
+            onDismissRequest = { pendingReplacePresetName = null },
+            containerColor = PowerAmoledColors.SurfaceCard,
+            title = {
+                Text(
+                    text = "Preset Sudah Tersedia",
+                    color = PowerAmoledColors.TextPrimary,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "Preset \"$duplicateName\" sudah tersedia, replace?",
+                    color = PowerAmoledColors.TextSecondary,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.saveCustomPreset(duplicateName, replaceExisting = true)
+                        pendingReplacePresetName = null
+                    }
+                ) {
+                    Text("Replace", color = uiAccentColor, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingReplacePresetName = null }) {
                     Text("Batal", color = PowerAmoledColors.TextSecondary)
                 }
             }
@@ -941,3 +1174,395 @@ fun EqualizerMainScreen(
         )
     }
 }
+
+private fun formatSampleRateCompact(sampleRateHz: Int): String {
+    return if (sampleRateHz % 1000 == 0) {
+        "${sampleRateHz / 1000}K"
+    } else {
+        String.format(Locale.US, "%.1fK", sampleRateHz / 1000.0)
+    }
+}
+
+/**
+ * Poweramp-inspired Audio Info pipeline modal showing live Global Equalization -> DSP telemetry:
+ * Sample Rate, Block Size, Equalizer stages/bands/Q/overlap, Tone & Volume, Preamp, Preset, and Sessions.
+ */
+@Composable
+private fun AudioInfoDialog(
+    state: StereoEqState,
+    telemetry: EngineTelemetry,
+    masterVolumePercent: Int,
+    uiAccentColor: Color,
+    onDismiss: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    val srKhzText = String.format(Locale.US, "%.1f kHz", telemetry.sampleRateHz / 1000.0)
+    val effectiveQ = String.format(
+        Locale.US,
+        "%.2f",
+        state.graphicBandCount.baseQ * state.smoothnessQMultiplier
+    )
+    val bassDbL = state.leftChannel.bassToneDb
+    val bassPct = ((bassDbL / 12.0) * 100.0).roundToInt().coerceIn(0, 100)
+    val volLText = if (state.leftChannel.isChannelMuted) "MUTE" else "${formatDbOneDecimal(state.leftChannel.trimDb)} dB"
+    val volRText = if (state.rightChannel.isChannelMuted) "MUTE" else "${formatDbOneDecimal(state.rightChannel.trimDb)} dB"
+    val preampText = if (abs(state.leftChannel.preampDb - state.rightChannel.preampDb) < 0.05) {
+        "${formatDbOneDecimal(state.leftChannel.preampDb)} dB"
+    } else {
+        "L ${formatDbOneDecimal(state.leftChannel.preampDb)} dB / R ${formatDbOneDecimal(state.rightChannel.preampDb)} dB"
+    }
+    val autoHeadroomInfo = if (state.autoPreampHeadroom) {
+        "Auto 0dB (${formatDbOneDecimal(telemetry.autoHeadroomDb.toDouble())} dB)"
+    } else {
+        "Manual"
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.90f)
+                .heightIn(max = 580.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(Color(0xFF17181B))
+                .border(1.dp, PowerAmoledColors.BorderSubtle.copy(alpha = 0.7f), RoundedCornerShape(24.dp))
+                .padding(horizontal = 20.dp, vertical = 18.dp)
+        ) {
+            // Top Header: Circular Speaker Icon + "Audio Info" + Top-Right Settings Gear
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .border(1.5.dp, Color.White, CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    Text(
+                        text = "Audio Info",
+                        color = Color.White,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .clickable { onOpenSettings() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Settings,
+                        contentDescription = "Buka Pengaturan",
+                        tint = Color.White,
+                        modifier = Modifier.size(21.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(18.dp))
+
+            // Scrollable Poweramp-style Vertical Audio Pipeline
+            Column(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                // Stage 1: Global Equalization
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Box(
+                        modifier = Modifier.width(30.dp),
+                        contentAlignment = Alignment.TopCenter
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Smartphone,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Global Equalization",
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            textDecoration = TextDecoration.Underline
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "${telemetry.outputDevice.displayName} • ${if (state.masterEnabled) "Aktif" else "Bypass"}",
+                            color = PowerAmoledColors.TextSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+
+                // Connector Arrow
+                Row(modifier = Modifier.padding(vertical = 4.dp)) {
+                    Box(
+                        modifier = Modifier.width(30.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ArrowDownward,
+                            contentDescription = null,
+                            tint = PowerAmoledColors.TextSecondary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+
+                // Stage 2: DSP Header
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier.width(30.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.GraphicEq,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = "DSP",
+                        color = Color.White,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        textDecoration = TextDecoration.Underline
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                // Vertical Pipeline Spine + Technical Details
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Min)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(30.dp)
+                            .fillMaxHeight(),
+                        contentAlignment = Alignment.TopCenter
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(1.6.dp)
+                                .fillMaxHeight()
+                                .background(Color(0xFF7B808A))
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(10.dp))
+
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        // Sample Rate
+                        AudioInfoSection(label = "Sample Rate") {
+                            Text(
+                                text = srKhzText,
+                                color = Color.White,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+
+                        // Block Size
+                        AudioInfoSection(label = "Block Size") {
+                            Text(
+                                text = "${telemetry.activeFftBlockSize}",
+                                color = Color.White,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textDecoration = TextDecoration.Underline
+                            )
+                        }
+
+                        // Equalizer Details
+                        AudioInfoSection(label = "Equalizer") {
+                            Text(
+                                text = "${telemetry.activeStageMode.label} (${telemetry.activeStageMode.steps}-Step Dual L/R)",
+                                color = Color.White,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textDecoration = TextDecoration.Underline
+                            )
+                            Text(
+                                text = "Equalizer Mode: Graphic (${state.channelMode.badge})",
+                                color = Color(0xFFE2E6EC),
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = "Bands: ${state.graphicBandCount.count} (20 - 20K, Q: $effectiveQ)",
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                textDecoration = TextDecoration.Underline
+                            )
+                            Text(
+                                text = buildAnnotatedString {
+                                    append("Graphic Bands Overlap: ")
+                                    withStyle(SpanStyle(textDecoration = TextDecoration.Underline, fontWeight = FontWeight.SemiBold)) {
+                                        append(state.eqTopology.label.lowercase(Locale.US))
+                                    }
+                                },
+                                color = Color.White,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = buildAnnotatedString {
+                                    append("Pipeline Mode: ")
+                                    withStyle(SpanStyle(textDecoration = TextDecoration.Underline, fontWeight = FontWeight.SemiBold)) {
+                                        append(if (state.safetyCeilingLimiter) "Safety Limiter" else "Pure Uncompressed")
+                                    }
+                                    if (state.eqScalePercent != 100) {
+                                        append(" • Scale ${state.eqScalePercent}%")
+                                    }
+                                },
+                                color = Color.White,
+                                fontSize = 13.sp
+                            )
+                        }
+
+                        // Tone & Volume
+                        AudioInfoSection(label = "Tone & Volume") {
+                            Text(
+                                text = buildAnnotatedString {
+                                    withStyle(SpanStyle(textDecoration = TextDecoration.Underline, fontWeight = FontWeight.SemiBold)) {
+                                        append("Bass")
+                                    }
+                                    append(" ${state.leftChannel.bassFreqHz.roundToInt()} Hz, Q: 0.70 (${formatDbOneDecimal(bassDbL)} dB / $bassPct%)")
+                                },
+                                color = Color.White,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = buildAnnotatedString {
+                                    withStyle(SpanStyle(textDecoration = TextDecoration.Underline, fontWeight = FontWeight.SemiBold)) {
+                                        append("Vol Master")
+                                    }
+                                    append(" $masterVolumePercent%")
+                                },
+                                color = Color.White,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = buildAnnotatedString {
+                                    withStyle(SpanStyle(textDecoration = TextDecoration.Underline, fontWeight = FontWeight.SemiBold)) {
+                                        append("Vol L / Vol R")
+                                    }
+                                    append(" $volLText / $volRText")
+                                },
+                                color = Color.White,
+                                fontSize = 13.sp
+                            )
+                        }
+
+                        // Preamp
+                        AudioInfoSection(label = "Preamp") {
+                            Text(
+                                text = "$preampText • $autoHeadroomInfo",
+                                color = Color.White,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+
+                        // Preset
+                        AudioInfoSection(label = "Preset") {
+                            Text(
+                                text = state.activePresetName,
+                                color = uiAccentColor,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+
+                        // Active Audio Sessions
+                        AudioInfoSection(label = "Sesi Audio (${telemetry.attachedSessions.size})") {
+                            if (telemetry.attachedSessions.isEmpty()) {
+                                Text(
+                                    text = if (state.globalMixFallback) "Siaga (Output Global)" else "Belum ada pemutar aktif",
+                                    color = PowerAmoledColors.TextSecondary,
+                                    fontSize = 12.5.sp
+                                )
+                            } else {
+                                telemetry.attachedSessions.forEach { s ->
+                                    val sSr = if (s.streamSampleRateHz > 0) {
+                                        String.format(Locale.US, "%.1f kHz", s.streamSampleRateHz / 1000.0)
+                                    } else {
+                                        srKhzText
+                                    }
+                                    Text(
+                                        text = "${s.appLabel} (#${s.sessionId} • $sSr)",
+                                        color = Color(0xFFE2E6EC),
+                                        fontSize = 12.5.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                TextButton(onClick = onDismiss) {
+                    Text("Tutup", color = uiAccentColor, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AudioInfoSection(
+    label: String,
+    content: @Composable () -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = label,
+            color = Color(0xFF9CA3AF),
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium
+        )
+        content()
+    }
+}
+

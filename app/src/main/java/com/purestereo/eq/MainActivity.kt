@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Equalizer
@@ -113,6 +114,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.refreshBatteryStatus()
+        viewModel.refreshMasterVolume()
         lifecycleScope.launch {
             viewModel.scanAudioSessions()
         }
@@ -195,19 +197,21 @@ private fun PureStereoRootApp(
 ) {
     val eqState by viewModel.eqState.collectAsState()
     val telemetry by viewModel.telemetry.collectAsState()
-    val curveData by viewModel.curveData.collectAsState()
-    val rtaSnapshot by viewModel.rtaSnapshot.collectAsState()
     val allPresets by viewModel.allPresets.collectAsState()
     val deviceBindings by viewModel.deviceBindings.collectAsState()
     val batteryUnrestricted by viewModel.batteryUnrestricted.collectAsState()
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    // Hoisted scroll states survive tab switches so Pengaturan & Equalizer faders never jump back to start!
+    val eqFaderScrollState = rememberScrollState()
+    val settingsScrollState = rememberScrollState()
+
     val uiAccent = PowerAmoledColors.paletteColor(eqState.uiAccentColorIndex)
     val curveAccent = PowerAmoledColors.paletteColor(eqState.curveAndMainRtaColorIndex)
     val rightAccent = PowerAmoledColors.paletteColor(eqState.rightChannelColorIndex)
 
-    LaunchedEffect(telemetry.primarySessionId, eqState.liveSpectrumEnabled, eqState.combinedRtaEnabled) {
-        viewModel.startRtaIfEnabled()
+    LaunchedEffect(selectedTab, telemetry.primarySessionId, eqState.liveSpectrumEnabled, eqState.combinedRtaEnabled) {
+        viewModel.setEqualizerTabVisible(selectedTab == 0)
     }
 
     PureStereoTheme(
@@ -223,22 +227,28 @@ private fun PureStereoRootApp(
         ) {
             Box(modifier = Modifier.weight(1f)) {
                 when (selectedTab) {
-                    0 -> EqualizerMainScreen(
-                        state = eqState,
-                        telemetry = telemetry,
-                        curveData = curveData,
-                        rtaSnapshot = rtaSnapshot,
-                        presets = allPresets,
-                        viewModel = viewModel,
-                        onJumpToSettings = { selectedTab = 1 },
-                        onRequestRtaPermission = onRequestRtaPermission
-                    )
+                    0 -> {
+                        val masterVolumePercent by viewModel.masterVolumePercent.collectAsState()
+                        EqualizerMainScreen(
+                            state = eqState,
+                            telemetry = telemetry,
+                            curveDataFlow = viewModel.curveData,
+                            rtaSnapshotFlow = viewModel.rtaSnapshot,
+                            presets = allPresets,
+                            masterVolumePercent = masterVolumePercent,
+                            faderScrollState = eqFaderScrollState,
+                            viewModel = viewModel,
+                            onJumpToSettings = { selectedTab = 1 },
+                            onRequestRtaPermission = onRequestRtaPermission
+                        )
+                    }
                     else -> PresetsAndSettingsScreen(
                         state = eqState,
                         telemetry = telemetry,
                         presets = allPresets,
                         deviceBindings = deviceBindings,
                         batteryUnrestricted = batteryUnrestricted,
+                        scrollState = settingsScrollState,
                         viewModel = viewModel,
                         onRequestBatteryUnrestricted = onRequestBatteryUnrestricted
                     )

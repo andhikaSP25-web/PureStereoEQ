@@ -652,21 +652,18 @@ object BiquadDspMath {
             }
         }
 
-        // Exact Peak Frequency (Hz) & Peak Gain (dB) detection for Left & Right channels
-        var peakIdxL = 0
-        var peakValL = Double.NEGATIVE_INFINITY
-        var peakIdxR = 0
-        var peakValR = Double.NEGATIVE_INFINITY
-        for (j in 0 until fineCount) {
-            if (fineL[j] > peakValL) { peakValL = fineL[j]; peakIdxL = j }
-            if (fineR[j] > peakValR) { peakValR = fineR[j]; peakIdxR = j }
-        }
+        // High-precision Peak Frequency (Hz) & Peak Gain (dB) detection (360 log points + all active band centers)
+        val (peakValL, peakFreqL) = findExactPeak(evalL, left.activeBands(mode))
+        val (peakValR, peakFreqR) = findExactPeak(evalR, right.activeBands(mode))
         val peakBoostL = peakValL.coerceAtLeast(0.0)
         val peakBoostR = peakValR.coerceAtLeast(0.0)
 
-        // Transparent 0.0 dB bypass when flat; engage Auto-0dB headroom ONLY when net peak is positive!
-        val rawNetPeakL = peakValL + left.preampDb + left.trimDb
-        val rawNetPeakR = peakValR + right.preampDb + right.trimDb
+        val muteL = left.isChannelMuted
+        val muteR = right.isChannelMuted
+
+        // Transparent 0.0 dB bypass when flat; engage Auto-0dB headroom ONLY on unmuted channels with positive peak!
+        val rawNetPeakL = if (muteL) -120.0 else peakValL + left.preampDb + left.trimDb
+        val rawNetPeakR = if (muteR) -120.0 else peakValR + right.preampDb + right.trimDb
         val worstStereoNetPeak = max(rawNetPeakL, rawNetPeakR)
         val hasPositiveExcursion = worstStereoNetPeak > 0.05
 
@@ -678,34 +675,77 @@ object BiquadDspMath {
             0.0
         }
 
-        val finalInputGainL = (left.preampDb + left.trimDb + autoAttenuationDb).coerceIn(-36.0, 12.0).toFloat()
-        val finalInputGainR = (right.preampDb + right.trimDb + autoAttenuationDb).coerceIn(-36.0, 12.0).toFloat()
+        // Full continuous per-channel volume attenuation down to -96 dB, and true digital mute (-120 dB input + -40 dB/stage = -240 dB)
+        val finalInputGainL = if (muteL) -120.0f else (left.preampDb + left.trimDb + autoAttenuationDb).coerceIn(-96.0, 12.0).toFloat()
+        val finalInputGainR = if (muteR) -120.0f else (right.preampDb + right.trimDb + autoAttenuationDb).coerceIn(-96.0, 12.0).toFloat()
+
+        val outPreL = if (muteL) preBandsL.map { it.copy(gainDb = -40.0f) } else preBandsL
+        val outMbcL = if (muteL) mbcBandsL.map { it.copy(gainDb = -40.0f) } else mbcBandsL
+        val outPostL = if (muteL) postBandsL.map { it.copy(gainDb = -40.0f) } else postBandsL
+
+        val outPreR = if (muteR) preBandsR.map { it.copy(gainDb = -40.0f) } else preBandsR
+        val outMbcR = if (muteR) mbcBandsR.map { it.copy(gainDb = -40.0f) } else mbcBandsR
+        val outPostR = if (muteR) postBandsR.map { it.copy(gainDb = -40.0f) } else postBandsR
 
         return Pair(
             EffectiveChannelComputation(
-                preEqBands = preBandsL,
-                linearMbcBands = mbcBandsL,
-                postEqBands = postBandsL,
+                preEqBands = outPreL,
+                linearMbcBands = outMbcL,
+                postEqBands = outPostL,
                 fineCompositeGainsDb = fineL,
                 fineCenterFreqsHz = centerFreqs,
                 peakBoostDb = peakBoostL,
-                peakFreqHz = centerFreqs[peakIdxL],
-                netPeakDb = peakValL + finalInputGainL,
+                peakFreqHz = peakFreqL,
+                netPeakDb = if (muteL) -120.0 else peakValL + finalInputGainL,
                 effectiveInputGainDb = finalInputGainL,
                 autoHeadroomAppliedDb = autoAttenuationDb
             ),
             EffectiveChannelComputation(
-                preEqBands = preBandsR,
-                linearMbcBands = mbcBandsR,
-                postEqBands = postBandsR,
+                preEqBands = outPreR,
+                linearMbcBands = outMbcR,
+                postEqBands = outPostR,
                 fineCompositeGainsDb = fineR,
                 fineCenterFreqsHz = centerFreqs,
                 peakBoostDb = peakBoostR,
-                peakFreqHz = centerFreqs[peakIdxR],
-                netPeakDb = peakValR + finalInputGainR,
+                peakFreqHz = peakFreqR,
+                netPeakDb = if (muteR) -120.0 else peakValR + finalInputGainR,
                 effectiveInputGainDb = finalInputGainR,
                 autoHeadroomAppliedDb = autoAttenuationDb
             )
         )
+    }
+
+    /**
+     * Exact high-density peak finder (360 log-spaced samples + exact center frequency of every active band).
+     * Guarantees Peak EQ readout, Auto 0dB, and 1-tap `→ 0dB` align within ±0.05 dB!
+     */
+    fun findExactPeak(
+        evaluator: (Double) -> Double,
+        bands: List<EqBand>
+    ): Pair<Double, Double> {
+        val logMin = ln(MIN_FREQ_HZ)
+        val logMax = ln(MAX_FREQ_HZ)
+        var bestVal = Double.NEGATIVE_INFINITY
+        var bestFreq = 1000.0
+        val steps = 360
+        for (i in 0 until steps) {
+            val f = exp(logMin + (i.toDouble() / (steps - 1)) * (logMax - logMin))
+            val v = evaluator(f)
+            if (v > bestVal) {
+                bestVal = v
+                bestFreq = f
+            }
+        }
+        for (b in bands) {
+            if (!b.enabled) continue
+            val f = b.frequencyHz.coerceIn(MIN_FREQ_HZ, MAX_FREQ_HZ)
+            val v = evaluator(f)
+            if (v > bestVal) {
+                bestVal = v
+                bestFreq = f
+            }
+        }
+        if (!bestVal.isFinite()) return 0.0 to 1000.0
+        return bestVal to bestFreq
     }
 }

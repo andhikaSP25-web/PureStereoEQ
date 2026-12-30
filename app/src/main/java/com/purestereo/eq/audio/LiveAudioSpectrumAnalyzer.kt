@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.media.audiofx.Visualizer
 import android.util.Log
+import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,38 +29,41 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.sqrt
 
+@Immutable
 data class LiveRtaSnapshot(
     val permissionGranted: Boolean = false,
     val isCapturing: Boolean = false,
     val attachedSessionId: Int = -1,
-    /** 64 log-spaced Combined L+R post-EQ spectrum bins (for the wide overview graph), 0.0 (-60 dB) .. 1.0 (0 dB) */
+    /** 64 log-spaced Combined L+R post-EQ spectrum bins, 0.0 (-66 dB) .. 1.0 (0 dB) */
     val combinedSpectrumNorm: FloatArray = FloatArray(LiveAudioSpectrumAnalyzer.COMBINED_BAR_COUNT),
     val combinedPeakHoldNorm: FloatArray = FloatArray(LiveAudioSpectrumAnalyzer.COMBINED_BAR_COUNT),
     val combinedClipMask: BooleanArray = BooleanArray(LiveAudioSpectrumAnalyzer.COMBINED_BAR_COUNT),
     val isCombinedClipping: Boolean = false,
-    /** 32 log-spaced Left post-EQ spectrum bins (RTA L), 0.0 (-60 dB) .. 1.0 (0 dB) */
+    /** 32 log-spaced Left post-EQ spectrum bins (RTA L), 0.0 (-66 dB) .. 1.0 (0 dB) */
     val leftSpectrumNorm: FloatArray = FloatArray(LiveAudioSpectrumAnalyzer.SPLIT_BAR_COUNT),
     val leftPeakHoldNorm: FloatArray = FloatArray(LiveAudioSpectrumAnalyzer.SPLIT_BAR_COUNT),
     val leftClipMask: BooleanArray = BooleanArray(LiveAudioSpectrumAnalyzer.SPLIT_BAR_COUNT),
     val leftPeakFreqHz: Double = 0.0,
     val leftPeakDbfs: Float = -96.0f,
     val isLeftClipping: Boolean = false,
-    /** 32 log-spaced Right post-EQ spectrum bins (RTA R), 0.0 (-60 dB) .. 1.0 (0 dB) */
+    val isLeftMuted: Boolean = false,
+    /** 32 log-spaced Right post-EQ spectrum bins (RTA R), 0.0 (-66 dB) .. 1.0 (0 dB) */
     val rightSpectrumNorm: FloatArray = FloatArray(LiveAudioSpectrumAnalyzer.SPLIT_BAR_COUNT),
     val rightPeakHoldNorm: FloatArray = FloatArray(LiveAudioSpectrumAnalyzer.SPLIT_BAR_COUNT),
     val rightClipMask: BooleanArray = BooleanArray(LiveAudioSpectrumAnalyzer.SPLIT_BAR_COUNT),
     val rightPeakFreqHz: Double = 0.0,
     val rightPeakDbfs: Float = -96.0f,
-    val isRightClipping: Boolean = false
+    val isRightClipping: Boolean = false,
+    val isRightMuted: Boolean = false
 )
 
 /**
- * Thread-safe Post-EQ Real-Time Audio Spectrum Analyzer for:
- * 1. Combined L+R 64-bar spectrum inside the wide frequency curve box
- * 2. Separate side-by-side 32-bar RTA L and RTA R cards
+ * Thread-safe, 60 FPS Calibrated Post-EQ Real-Time Audio Spectrum Analyzer:
+ * - Combined 64-bar L+R spectrum inside the wide frequency curve box
+ * - Separate 32-bar RTA L and RTA R cards
  *
- * Serializes all native [Visualizer] calls (`getFft`, `getMeasurementPeakRms`, `release`) behind
- * [visLock] to prevent native crashes across session switches or fast lifecycle transitions.
+ * Uses exact AOSP Visualizer 0 dBFS sine reference (128.0), hardware MeasurementPeakRms ceiling
+ * calibration, fractional sub-bass interpolation, and per-channel Vol L / Vol R mute tracking.
  */
 class LiveAudioSpectrumAnalyzer(
     private val appContext: Context
@@ -95,6 +99,12 @@ class LiveAudioSpectrumAnalyzer(
     @Volatile
     private var netGainRight64Db: FloatArray = FloatArray(COMBINED_BAR_COUNT)
 
+    @Volatile
+    private var leftChannelMuted: Boolean = false
+
+    @Volatile
+    private var rightChannelMuted: Boolean = false
+
     private val _snapshot = MutableStateFlow(LiveRtaSnapshot())
     val snapshot: StateFlow<LiveRtaSnapshot> = _snapshot.asStateFlow()
 
@@ -110,8 +120,13 @@ class LiveAudioSpectrumAnalyzer(
         rightNet32Db: FloatArray,
         leftNet64Db: FloatArray,
         rightNet64Db: FloatArray,
-        masterEnabled: Boolean
+        masterEnabled: Boolean,
+        leftMuted: Boolean = false,
+        rightMuted: Boolean = false
     ) {
+        leftChannelMuted = masterEnabled && leftMuted
+        rightChannelMuted = masterEnabled && rightMuted
+
         if (!masterEnabled) {
             netGainLeft32Db = FloatArray(SPLIT_BAR_COUNT)
             netGainRight32Db = FloatArray(SPLIT_BAR_COUNT)
@@ -168,8 +183,6 @@ class LiveAudioSpectrumAnalyzer(
             sampleRateHz = (activeVis.samplingRate / 1000.0).coerceIn(8000.0, 192000.0)
         }
 
-        // If Visualizer fell back to Global Mix (0) while DynamicsProcessing runs on a per-app session (>0),
-        // the tapped mix is already post-EQ so we avoid double-applying common Preamp attenuation.
         val alreadyPostEqFallback = (actualSid == 0 && sessionId > 0)
 
         val fftBytes = ByteArray(captureSize)
@@ -218,6 +231,8 @@ class LiveAudioSpectrumAnalyzer(
                     val curGainR32 = netGainRight32Db
                     val curGainL64 = netGainLeft64Db
                     val curGainR64 = netGainRight64Db
+                    val muteL = leftChannelMuted
+                    val muteR = rightChannelMuted
 
                     val clipMaskL = BooleanArray(SPLIT_BAR_COUNT)
                     val clipMaskR = BooleanArray(SPLIT_BAR_COUNT)
@@ -237,36 +252,38 @@ class LiveAudioSpectrumAnalyzer(
                         val binCount = captureSize / 2
                         val binWidthHz = sampleRateHz / captureSize.toDouble()
 
-                        var maxRawBinDb = -72.0f
+                        // Exact AOSP Visualizer full-scale reference (0 dBFS sine = 128.0)
+                        var maxRawBinDb = -74.0f
                         val dcMag = abs(fftBytes[0].toDouble()) * 0.65
-                        rawLinearBinsDb[0] = if (dcMag > 0.5) {
-                            (20.0 * log10(dcMag / 181.02)).toFloat().coerceIn(-72.0f, 0.0f)
+                        rawLinearBinsDb[0] = if (dcMag > 0.4) {
+                            (20.0 * log10(dcMag / AOSP_FFT_FULL_SCALE)).toFloat().coerceIn(-74.0f, 0.0f)
                         } else {
-                            -72.0f
+                            -74.0f
                         }
 
                         for (k in 1 until binCount) {
                             val re = fftBytes[2 * k].toDouble()
                             val im = if (2 * k + 1 < captureSize) fftBytes[2 * k + 1].toDouble() else 0.0
                             val mag = hypot(re, im)
-                            val db = if (mag > 0.4) {
-                                (20.0 * log10(mag / 181.02)).toFloat().coerceIn(-72.0f, 0.0f)
+                            val db = if (mag > 0.35) {
+                                (20.0 * log10(mag / AOSP_FFT_FULL_SCALE)).toFloat().coerceIn(-74.0f, 0.0f)
                             } else {
-                                -72.0f
+                                -74.0f
                             }
                             rawLinearBinsDb[k] = db
                             if (db > maxRawBinDb) maxRawBinDb = db
                         }
 
-                        val calOffsetDb = if (hasHwPeak && maxRawBinDb > -68.0f && maxRawBinDb > hwPeakDbfs) {
+                        // Calibrate raw FFT ceiling so no bin exceeds actual hardware time-domain peak (<= 0.0 dBFS)
+                        val calOffsetDb = if (hasHwPeak && maxRawBinDb > -70.0f && maxRawBinDb > hwPeakDbfs) {
                             hwPeakDbfs - maxRawBinDb
                         } else {
                             0.0f
                         }
                         if (calOffsetDb != 0.0f) {
                             for (k in 0 until binCount) {
-                                if (rawLinearBinsDb[k] > -71.5f) {
-                                    rawLinearBinsDb[k] = (rawLinearBinsDb[k] + calOffsetDb).coerceIn(-72.0f, 0.0f)
+                                if (rawLinearBinsDb[k] > -73.5f) {
+                                    rawLinearBinsDb[k] = (rawLinearBinsDb[k] + calOffsetDb).coerceIn(-74.0f, 0.0f)
                                 }
                             }
                         }
@@ -280,9 +297,9 @@ class LiveAudioSpectrumAnalyzer(
                             val effGainL: Float
                             val effGainR: Float
                             if (alreadyPostEqFallback) {
-                                val avg = (curGainL32[b] + curGainR32[b]) * 0.5f
-                                effGainL = (curGainL32[b] - avg).coerceIn(-24f, 12f)
-                                effGainR = (curGainR32[b] - avg).coerceIn(-24f, 12f)
+                                val (dL, dR) = computePostEqFallbackDeltaDb(curGainL32[b], curGainR32[b], muteL, muteR)
+                                effGainL = dL
+                                effGainR = dR
                             } else {
                                 effGainL = curGainL32[b]
                                 effGainR = curGainR32[b]
@@ -293,34 +310,41 @@ class LiveAudioSpectrumAnalyzer(
                                 netGainLeftDb = effGainL,
                                 netGainRightDb = effGainR,
                                 trueNetGainLeftDb = curGainL32[b],
-                                trueNetGainRightDb = curGainR32[b]
+                                trueNetGainRightDb = curGainR32[b],
+                                leftMuted = muteL,
+                                rightMuted = muteR
                             )
 
                             if (eval.hasSignal) {
-                                anySignalL = true
-                                anySignalR = true
-                                if (eval.unclampedLeftDb > maxUnclampedL) {
-                                    maxUnclampedL = eval.unclampedLeftDb
-                                    domFreqL = fCenter
+                                if (!muteL && eval.unclampedLeftDb > -72.0f) {
+                                    anySignalL = true
+                                    if (eval.unclampedLeftDb > maxUnclampedL) {
+                                        maxUnclampedL = eval.unclampedLeftDb
+                                        domFreqL = fCenter
+                                    }
                                 }
-                                if (eval.unclampedRightDb > maxUnclampedR) {
-                                    maxUnclampedR = eval.unclampedRightDb
-                                    domFreqR = fCenter
+                                if (!muteR && eval.unclampedRightDb > -72.0f) {
+                                    anySignalR = true
+                                    if (eval.unclampedRightDb > maxUnclampedR) {
+                                        maxUnclampedR = eval.unclampedRightDb
+                                        domFreqR = fCenter
+                                    }
                                 }
                             }
 
                             clipMaskL[b] = eval.isLeftClipping
                             clipMaskR[b] = eval.isRightClipping
 
+                            // Silky 60 FPS exponential ballistics
                             val prevL = smoothedLeft[b]
-                            smoothedLeft[b] = if (eval.normLeft >= prevL) prevL + (eval.normLeft - prevL) * 0.62f else max(0f, prevL - 0.045f)
+                            smoothedLeft[b] = if (eval.normLeft >= prevL) prevL + (eval.normLeft - prevL) * 0.45f else max(0f, prevL - 0.022f)
                             val prevHoldL = peakHoldLeft[b]
-                            peakHoldLeft[b] = if (smoothedLeft[b] >= prevHoldL) smoothedLeft[b] else max(smoothedLeft[b], prevHoldL - 0.012f)
+                            peakHoldLeft[b] = if (smoothedLeft[b] >= prevHoldL) smoothedLeft[b] else max(smoothedLeft[b], prevHoldL - 0.006f)
 
                             val prevR = smoothedRight[b]
-                            smoothedRight[b] = if (eval.normRight >= prevR) prevR + (eval.normRight - prevR) * 0.62f else max(0f, prevR - 0.045f)
+                            smoothedRight[b] = if (eval.normRight >= prevR) prevR + (eval.normRight - prevR) * 0.45f else max(0f, prevR - 0.022f)
                             val prevHoldR = peakHoldRight[b]
-                            peakHoldRight[b] = if (smoothedRight[b] >= prevHoldR) smoothedRight[b] else max(smoothedRight[b], prevHoldR - 0.012f)
+                            peakHoldRight[b] = if (smoothedRight[b] >= prevHoldR) smoothedRight[b] else max(smoothedRight[b], prevHoldR - 0.006f)
                         }
 
                         for (i in 0 until COMBINED_BAR_COUNT) {
@@ -332,9 +356,9 @@ class LiveAudioSpectrumAnalyzer(
                             val effGainL: Float
                             val effGainR: Float
                             if (alreadyPostEqFallback) {
-                                val avg = (curGainL64[i] + curGainR64[i]) * 0.5f
-                                effGainL = (curGainL64[i] - avg).coerceIn(-24f, 12f)
-                                effGainR = (curGainR64[i] - avg).coerceIn(-24f, 12f)
+                                val (dL, dR) = computePostEqFallbackDeltaDb(curGainL64[i], curGainR64[i], muteL, muteR)
+                                effGainL = dL
+                                effGainR = dR
                             } else {
                                 effGainL = curGainL64[i]
                                 effGainR = curGainR64[i]
@@ -345,7 +369,9 @@ class LiveAudioSpectrumAnalyzer(
                                 netGainLeftDb = effGainL,
                                 netGainRightDb = effGainR,
                                 trueNetGainLeftDb = curGainL64[i],
-                                trueNetGainRightDb = curGainR64[i]
+                                trueNetGainRightDb = curGainR64[i],
+                                leftMuted = muteL,
+                                rightMuted = muteR
                             )
 
                             val combinedClip = eval.isLeftClipping || eval.isRightClipping
@@ -353,9 +379,9 @@ class LiveAudioSpectrumAnalyzer(
                             if (combinedClip) anyCombinedClip = true
 
                             val prevC = smoothedCombined[i]
-                            smoothedCombined[i] = if (eval.normCombined >= prevC) prevC + (eval.normCombined - prevC) * 0.62f else max(0f, prevC - 0.045f)
+                            smoothedCombined[i] = if (eval.normCombined >= prevC) prevC + (eval.normCombined - prevC) * 0.45f else max(0f, prevC - 0.022f)
                             val prevHoldC = peakHoldCombined[i]
-                            peakHoldCombined[i] = if (smoothedCombined[i] >= prevHoldC) smoothedCombined[i] else max(smoothedCombined[i], prevHoldC - 0.012f)
+                            peakHoldCombined[i] = if (smoothedCombined[i] >= prevHoldC) smoothedCombined[i] else max(smoothedCombined[i], prevHoldC - 0.006f)
                         }
                     }
 
@@ -378,17 +404,19 @@ class LiveAudioSpectrumAnalyzer(
                         leftPeakFreqHz = if (anySignalL) domFreqL else 0.0,
                         leftPeakDbfs = dispPeakL,
                         isLeftClipping = isClipL,
+                        isLeftMuted = muteL,
                         rightSpectrumNorm = smoothedRight.copyOf(),
                         rightPeakHoldNorm = peakHoldRight.copyOf(),
                         rightClipMask = clipMaskR,
                         rightPeakFreqHz = if (anySignalR) domFreqR else 0.0,
                         rightPeakDbfs = dispPeakR,
-                        isRightClipping = isClipR
+                        isRightClipping = isClipR,
+                        isRightMuted = muteR
                     )
                 } catch (t: Throwable) {
                     Log.w(tag, "Visualizer poll tick error: ${t.message}")
                 }
-                delay(40L)
+                delay(16L) // Silky 60 FPS studio RTA refresh
             }
         }
 
@@ -456,6 +484,8 @@ class LiveAudioSpectrumAnalyzer(
     companion object {
         const val SPLIT_BAR_COUNT = 32
         const val COMBINED_BAR_COUNT = 64
+        const val AOSP_FFT_FULL_SCALE = 128.0
+        const val RTA_FLOOR_DB = 66.0f
 
         fun computeBarCentersHz(count: Int = SPLIT_BAR_COUNT, sampleRateHz: Double = 48000.0): DoubleArray {
             val safeCount = count.coerceAtLeast(2)
@@ -475,7 +505,7 @@ class LiveAudioSpectrumAnalyzer(
             fCenter: Double,
             fHigh: Double
         ): Float {
-            if (binCount <= 1 || binWidthHz <= 0.0) return -72.0f
+            if (binCount <= 1 || binWidthHz <= 0.0) return -74.0f
             val spanHz = fHigh - fLow
             if (spanHz <= binWidthHz * 1.15) {
                 val kf = (fCenter / binWidthHz).coerceIn(0.35, (binCount - 1).toDouble())
@@ -486,7 +516,7 @@ class LiveAudioSpectrumAnalyzer(
             } else {
                 val kStart = (fLow / binWidthHz).toInt().coerceIn(1, binCount - 1)
                 val kEnd = (fHigh / binWidthHz).toInt().coerceIn(kStart, binCount - 1)
-                var best = -72.0f
+                var best = -74.0f
                 for (k in kStart..kEnd) {
                     if (rawBinsDb[k] > best) best = rawBinsDb[k]
                 }
@@ -499,9 +529,11 @@ class LiveAudioSpectrumAnalyzer(
             netGainLeftDb: Float,
             netGainRightDb: Float,
             trueNetGainLeftDb: Float = netGainLeftDb,
-            trueNetGainRightDb: Float = netGainRightDb
+            trueNetGainRightDb: Float = netGainRightDb,
+            leftMuted: Boolean = false,
+            rightMuted: Boolean = false
         ): PostEqBinEval {
-            if (rawInputDbfs <= -68.0f) {
+            if (rawInputDbfs <= -70.0f) {
                 return PostEqBinEval(
                     hasSignal = false,
                     unclampedLeftDb = -96.0f,
@@ -516,19 +548,23 @@ class LiveAudioSpectrumAnalyzer(
             }
 
             val clampedRaw = rawInputDbfs.coerceAtMost(0.0f)
-            val postL = clampedRaw + netGainLeftDb
-            val postR = clampedRaw + netGainRightDb
+            val postL = if (leftMuted) -96.0f else clampedRaw + netGainLeftDb
+            val postR = if (rightMuted) -96.0f else clampedRaw + netGainRightDb
 
-            val pLinL = 10.0.pow(postL.toDouble().coerceIn(-96.0, 24.0) / 10.0)
-            val pLinR = 10.0.pow(postR.toDouble().coerceIn(-96.0, 24.0) / 10.0)
-            val postCombined = (10.0 * log10(max((pLinL + pLinR) * 0.5, 1e-10))).toFloat()
+            val pLinL = if (leftMuted) 0.0 else 10.0.pow(postL.toDouble().coerceIn(-96.0, 24.0) / 10.0)
+            val pLinR = if (rightMuted) 0.0 else 10.0.pow(postR.toDouble().coerceIn(-96.0, 24.0) / 10.0)
+            val postCombined = if (leftMuted && rightMuted) {
+                -96.0f
+            } else {
+                (10.0 * log10(max((pLinL + pLinR) * 0.5, 1e-10))).toFloat()
+            }
 
-            val normL = ((postL.coerceIn(-60.0f, 0.0f) + 60.0f) / 60.0f).coerceIn(0f, 1f)
-            val normR = ((postR.coerceIn(-60.0f, 0.0f) + 60.0f) / 60.0f).coerceIn(0f, 1f)
-            val normC = ((postCombined.coerceIn(-60.0f, 0.0f) + 60.0f) / 60.0f).coerceIn(0f, 1f)
+            val normL = if (leftMuted) 0f else ((postL.coerceIn(-RTA_FLOOR_DB, 0.0f) + RTA_FLOOR_DB) / RTA_FLOOR_DB).coerceIn(0f, 1f)
+            val normR = if (rightMuted) 0f else ((postR.coerceIn(-RTA_FLOOR_DB, 0.0f) + RTA_FLOOR_DB) / RTA_FLOOR_DB).coerceIn(0f, 1f)
+            val normC = if (leftMuted && rightMuted) 0f else ((postCombined.coerceIn(-RTA_FLOOR_DB, 0.0f) + RTA_FLOOR_DB) / RTA_FLOOR_DB).coerceIn(0f, 1f)
 
-            val clipL = trueNetGainLeftDb > 0.05f && postL > 0.05f
-            val clipR = trueNetGainRightDb > 0.05f && postR > 0.05f
+            val clipL = !leftMuted && trueNetGainLeftDb > 0.05f && postL > 0.05f
+            val clipR = !rightMuted && trueNetGainRightDb > 0.05f && postR > 0.05f
 
             return PostEqBinEval(
                 hasSignal = true,
@@ -541,6 +577,27 @@ class LiveAudioSpectrumAnalyzer(
                 isLeftClipping = clipL,
                 isRightClipping = clipR
             )
+        }
+
+        /**
+         * Exact linear-amplitude mono-mix delta for Session 0 (already post-EQ) fallback.
+         * Since AOSP mono mix is 0.5 * (L + R), linear mix gain = 20*log10(0.5*(10^(gL/20)+10^(gR/20))),
+         * bounding any single-channel compensation strictly to <= +6.02 dB even when the opposite channel is muted.
+         */
+        internal fun computePostEqFallbackDeltaDb(
+            gainLeftDb: Float,
+            gainRightDb: Float,
+            leftMuted: Boolean,
+            rightMuted: Boolean
+        ): Pair<Float, Float> {
+            if (leftMuted && rightMuted) return -120.0f to -120.0f
+            val linL = if (leftMuted) 0.0 else 10.0.pow(gainLeftDb.toDouble().coerceIn(-120.0, 24.0) / 20.0)
+            val linR = if (rightMuted) 0.0 else 10.0.pow(gainRightDb.toDouble().coerceIn(-120.0, 24.0) / 20.0)
+            val mixLin = max(0.5 * (linL + linR), 1e-6)
+            val mixDb = (20.0 * log10(mixLin)).toFloat()
+            val dL = if (leftMuted) -120.0f else (gainLeftDb - mixDb).coerceIn(-60.0f, 6.02f)
+            val dR = if (rightMuted) -120.0f else (gainRightDb - mixDb).coerceIn(-60.0f, 6.02f)
+            return dL to dR
         }
     }
 }

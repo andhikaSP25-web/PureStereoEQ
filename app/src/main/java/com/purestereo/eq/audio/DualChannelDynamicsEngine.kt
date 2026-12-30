@@ -8,6 +8,7 @@ import android.media.AudioManager
 import android.media.audiofx.DynamicsProcessing
 import android.os.Build
 import android.util.Log
+import androidx.compose.runtime.Immutable
 import com.purestereo.eq.model.ActiveAudioSessionInfo
 import com.purestereo.eq.model.FftBlockSize
 import com.purestereo.eq.model.OutputDeviceProfile
@@ -28,6 +29,7 @@ import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
+@Immutable
 data class EngineTelemetry(
     val sampleRateHz: Int = 48000,
     val framesPerBuffer: Int = 256,

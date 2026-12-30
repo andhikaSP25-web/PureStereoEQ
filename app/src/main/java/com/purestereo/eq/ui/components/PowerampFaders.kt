@@ -518,6 +518,9 @@ fun LinearPrecisionBar(
     accentColor: Color,
     locked: Boolean = false,
     unitSuffix: String = "dB",
+    valueTextOverride: String? = null,
+    valueColorOverride: Color? = null,
+    enableDoubleTapReset: Boolean = true,
     onValueChange: (Double) -> Unit,
     onReset: () -> Unit,
     modifier: Modifier = Modifier
@@ -546,8 +549,9 @@ fun LinearPrecisionBar(
                 fontWeight = FontWeight.SemiBold
             )
             Text(
-                text = "${if (valueDb > 0.04) "+" else ""}${formatDbOneDecimal(valueDb)} $unitSuffix",
-                color = if (kotlin.math.abs(valueDb) > 0.05) accentColor else PowerAmoledColors.TextPrimary,
+                text = valueTextOverride ?: "${if (valueDb > 0.04) "+" else ""}${formatDbOneDecimal(valueDb)} $unitSuffix",
+                color = valueColorOverride
+                    ?: if (kotlin.math.abs(valueDb) > 0.05) accentColor else PowerAmoledColors.TextPrimary,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold
             )
@@ -560,26 +564,30 @@ fun LinearPrecisionBar(
                 .fillMaxWidth()
                 .height(22.dp)
         } else {
-            Modifier
+            val baseMod = Modifier
                 .fillMaxWidth()
                 .height(22.dp)
-                .pointerInput(minDb, maxDb) {
+            val tapMod = if (enableDoubleTapReset) {
+                baseMod.pointerInput(minDb, maxDb) {
                     detectTapGestures(onDoubleTap = { if (!currentLocked) currentOnReset() })
                 }
-                .pointerInput(minDb, maxDb) {
-                    var dragVal = currentVal
-                    detectDragGestures(
-                        onDragStart = { dragVal = currentVal },
-                        onDrag = { change, dragAmount ->
-                            change.consume()
-                            if (currentLocked) return@detectDragGestures
-                            val usableW = (size.width - 24.dp.toPx()).coerceAtLeast(1f)
-                            val delta = (dragAmount.x / usableW) * (maxDb - minDb)
-                            dragVal = (dragVal + delta).coerceIn(minDb, maxDb)
-                            currentOnChange(dragVal)
-                        }
-                    )
-                }
+            } else {
+                baseMod
+            }
+            tapMod.pointerInput(minDb, maxDb) {
+                var dragVal = currentVal
+                detectDragGestures(
+                    onDragStart = { dragVal = currentVal },
+                    onDrag = { change, dragAmount ->
+                        change.consume()
+                        if (currentLocked) return@detectDragGestures
+                        val usableW = (size.width - 24.dp.toPx()).coerceAtLeast(1f)
+                        val delta = (dragAmount.x / usableW) * (maxDb - minDb)
+                        dragVal = (dragVal + delta).coerceIn(minDb, maxDb)
+                        currentOnChange(dragVal)
+                    }
+                )
+            }
         }
 
         Box(modifier = barMod) {

@@ -291,4 +291,100 @@ class BiquadDspAndAutoEqTest {
         assertEquals(5.0, half.graphicBands[0].gainDb, 0.001)
         assertEquals(-2.0, half.graphicBands[1].gainDb, 0.001)
     }
+
+    @Test
+    fun volChannelMuteProducesAbsoluteDigitalSilenceWithoutHurtingOppositeChannel() {
+        val leftMuted = ChannelProfile(
+            trimDb = ChannelProfile.VOL_MIN_DB,
+            graphicBands = GraphicBandCount.BANDS_31.frequencies().mapIndexed { i, f ->
+                EqBand(i, f, if (f == 63.0) 10.0 else 0.0, GraphicBandCount.BANDS_31.baseQ, FilterType.PEAKING, true)
+            }
+        )
+        val rightActive = ChannelProfile(
+            trimDb = 0.0,
+            graphicBands = GraphicBandCount.BANDS_31.frequencies().mapIndexed { i, f ->
+                EqBand(i, f, if (f == 100.0) 6.0 else 0.0, GraphicBandCount.BANDS_31.baseQ, FilterType.PEAKING, true)
+            }
+        )
+        assertTrue(leftMuted.isChannelMuted)
+        assertTrue(!rightActive.isChannelMuted)
+
+        val (specL, specR) = BiquadDspMath.computeStereoDynamicsSpecs(
+            left = leftMuted,
+            right = rightActive,
+            mode = EqMode.GRAPHIC,
+            topology = EqTopology.CASCADE,
+            smoothnessQMultiplier = 1.0,
+            autoPreampHeadroom = true,
+            headroomMarginDb = -0.5,
+            sampleRateHz = 48000.0,
+            stageMode = StageResolutionMode.TRIPLE_94
+        )
+
+        // Left channel must be completely silenced (-120 dB input + -40 dB x 3 stages = -240 dB)
+        assertEquals(-120.0f, specL.effectiveInputGainDb, 0.01f)
+        assertTrue(specL.preEqBands.all { it.gainDb <= -39.9f })
+        assertTrue(specL.linearMbcBands.all { it.gainDb <= -39.9f })
+        assertTrue(specL.postEqBands.all { it.gainDb <= -39.9f })
+
+        // Right channel keeps its exact independent Auto-0dB ceiling at -0.5 dB
+        assertEquals(-0.5, specR.netPeakDb, 0.08)
+        assertTrue("Right peak expected ~100 Hz, got ${specR.peakFreqHz}", specR.peakFreqHz in 92.0..108.0)
+
+        // Post-EQ RTA bin evaluation cleanly zeroes muted Left while preserving Right
+        val rtaEval = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.evaluatePostEqBin(
+            rawInputDbfs = -6.0f,
+            netGainLeftDb = -120.0f,
+            netGainRightDb = 0.0f,
+            leftMuted = true,
+            rightMuted = false
+        )
+        assertEquals(0f, rtaEval.normLeft, 0.0001f)
+        assertTrue(!rtaEval.isLeftClipping)
+        assertTrue("Expected Right bar active (> 0.8), got ${rtaEval.normRight}", rtaEval.normRight > 0.8f)
+    }
+
+    @Test
+    fun exactPeakFinderMatchesSharpBandCenterWithinPointZeroFiveDb() {
+        val sharp = ChannelProfile(
+            parametricBands = listOf(
+                EqBand(0, 1250.0, 11.5, 4.0, FilterType.PEAKING, true)
+            )
+        )
+        val eval = BiquadDspMath.createChannelEvaluator(
+            channel = sharp,
+            mode = EqMode.PARAMETRIC,
+            topology = EqTopology.CASCADE,
+            sampleRateHz = 48000.0,
+            smoothnessQMultiplier = 1.0
+        )
+        val (peakGain, peakFreq) = BiquadDspMath.findExactPeak(eval, sharp.parametricBands)
+        assertEquals(11.5, peakGain, 0.05)
+        assertTrue("Expected peak near 1250 Hz, got $peakFreq", peakFreq in 1235.0..1265.0)
+    }
+
+    @Test
+    fun calibratedAospFftReferenceAndSessionZeroFallbackDeltaAreAccurate() {
+        assertEquals(128.0, com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.AOSP_FFT_FULL_SCALE, 0.001)
+        assertEquals(66.0f, com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.RTA_FLOOR_DB, 0.001f)
+
+        // Low-level -62 dBFS signal remains visible above widened -66 dB floor
+        val quiet = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.evaluatePostEqBin(
+            rawInputDbfs = -38.0f,
+            netGainLeftDb = -24.0f,
+            netGainRightDb = -24.0f
+        )
+        assertTrue("Expected -62 dBFS signal visible above -66 dB floor, got ${quiet.normLeft}", quiet.normLeft > 0.04f)
+
+        // Session 0 fallback with Left muted and Right at 0 dB must never falsely boost Right beyond +6.02 dB
+        val (dL, dR) = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.computePostEqFallbackDeltaDb(
+            gainLeftDb = -120.0f,
+            gainRightDb = 0.0f,
+            leftMuted = true,
+            rightMuted = false
+        )
+        assertEquals(-120.0f, dL, 0.01f)
+        assertTrue("Expected exact mono-mix compensation <= 6.03 dB, got $dR", dR in 0.0f..6.03f)
+    }
 }
+

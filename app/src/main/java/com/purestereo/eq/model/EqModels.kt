@@ -1,5 +1,6 @@
 package com.purestereo.eq.model
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.Serializable
 import kotlin.math.roundToInt
 
@@ -98,6 +99,7 @@ enum class ThemeColorTarget(val label: String) {
     UI_ACCENT("Tombol & Aksen Menu")
 }
 
+@Immutable
 @Serializable
 data class EqBand(
     val id: Int,
@@ -108,6 +110,7 @@ data class EqBand(
     val enabled: Boolean = true
 )
 
+@Immutable
 @Serializable
 data class ChannelProfile(
     val preampDb: Double = 0.0,
@@ -119,6 +122,9 @@ data class ChannelProfile(
     val graphicBands: List<EqBand> = createDefaultGraphicBands(GraphicBandCount.BANDS_31),
     val parametricBands: List<EqBand> = createDefaultParametricBands()
 ) {
+    val isChannelMuted: Boolean
+        get() = trimDb <= MUTE_THRESHOLD_DB
+
     fun activeBands(mode: EqMode): List<EqBand> = when (mode) {
         EqMode.GRAPHIC -> graphicBands
         EqMode.PARAMETRIC -> parametricBands
@@ -141,6 +147,8 @@ data class ChannelProfile(
     }
 
     companion object {
+        const val VOL_MIN_DB = -60.0
+        const val MUTE_THRESHOLD_DB = -59.5
         fun createDefaultGraphicBands(bandCount: GraphicBandCount): List<EqBand> {
             return bandCount.frequencies().mapIndexed { index, freq ->
                 EqBand(
@@ -169,6 +177,7 @@ data class ChannelProfile(
     }
 }
 
+@Immutable
 @Serializable
 data class StereoEqState(
     val masterEnabled: Boolean = true,
@@ -184,7 +193,6 @@ data class StereoEqState(
     val fftBlockSize: FftBlockSize = FftBlockSize.MASTER_16384,
     val stageResolutionMode: StageResolutionMode = StageResolutionMode.TRIPLE_94,
     val dualStageStaggeredEq: Boolean = true,
-    // Separate RTA toggles: Combined L+R inside wide curve box, and Split RTA L & RTA R cards
     val combinedRtaEnabled: Boolean = true,
     val liveSpectrumEnabled: Boolean = true,
     val adbDumpTrackingEnabled: Boolean = true,
@@ -193,20 +201,19 @@ data class StereoEqState(
     val maxGainRangeDb: Double = 15.0,
     val startOnBoot: Boolean = true,
     val activePresetName: String = "Flat",
-    // Recommended Audiophile Features: Slider Lock & Proportional EQ Strength Scale (50..150%)
     val slidersLocked: Boolean = false,
     val eqScalePercent: Int = 100,
-    // Separate 12-color non-red palette indices (0..11)
-    val eqFaderColorIndex: Int = 6,        // Hijau Neon
-    val leftChannelColorIndex: Int = 0,    // Cyan
-    val rightChannelColorIndex: Int = 10,  // Amber (never clashes with ClipRed!)
-    val curveAndMainRtaColorIndex: Int = 5,// Zamrud
-    val uiAccentColorIndex: Int = 0        // Cyan
+    val eqFaderColorIndex: Int = 6,
+    val leftChannelColorIndex: Int = 0,
+    val rightChannelColorIndex: Int = 10,
+    val curveAndMainRtaColorIndex: Int = 5,
+    val uiAccentColorIndex: Int = 0
 ) {
     val isChannelsIdentical: Boolean
         get() = leftChannel == rightChannel
 }
 
+@Immutable
 @Serializable
 data class StereoPreset(
     val id: String,
@@ -220,6 +227,7 @@ data class StereoPreset(
     val smoothnessQMultiplier: Double = 1.00
 )
 
+@Immutable
 data class ActiveAudioSessionInfo(
     val sessionId: Int,
     val packageName: String,
@@ -230,6 +238,7 @@ data class ActiveAudioSessionInfo(
     val openedAtMillis: Long = System.currentTimeMillis()
 )
 
+@Immutable
 data class OutputDeviceProfile(
     val deviceKey: String,
     val displayName: String,

@@ -1,6 +1,14 @@
 package com.purestereo.eq.ui
 
 import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.media.AudioManager
+import android.os.SystemClock
+import androidx.compose.runtime.Immutable
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.purestereo.eq.AudioScanResult
@@ -21,16 +29,23 @@ import com.purestereo.eq.model.StereoPreset
 import com.purestereo.eq.model.ThemeColorTarget
 import com.purestereo.eq.service.EqualizerForegroundService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
+import kotlin.math.ln
+import kotlin.math.roundToInt
 
+@Immutable
 data class StereoCurveUiData(
     val leftCurveDb: FloatArray = FloatArray(0),
     val rightCurveDb: FloatArray = FloatArray(0),
     val isIdentical: Boolean = true,
+    val leftMuted: Boolean = false,
+    val rightMuted: Boolean = false,
     val leftPeakIndex: Int = 0,
     val leftPeakFreqHz: Double = 1000.0,
     val leftPeakNetDb: Float = 0f,
@@ -42,6 +57,7 @@ data class StereoCurveUiData(
 class EqViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = PureStereoApp.from(application)
+    private val audioManager = app.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     val repository = app.repository
     val engine = app.engine
     val rtaAnalyzer = app.rtaAnalyzer
@@ -53,11 +69,87 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     val serviceRunning: StateFlow<Boolean> = app.serviceRunning
     val batteryUnrestricted: StateFlow<Boolean> = app.batteryUnrestricted
 
+    private var lastSliderVolumeSetAtMs: Long = 0L
+    private val _masterVolumePercent = MutableStateFlow(readSystemMediaVolumePercent())
+    val masterVolumePercent: StateFlow<Int> = _masterVolumePercent.asStateFlow()
+
+    private val volumeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != VOLUME_CHANGED_ACTION) return
+            val streamType = intent.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, AudioManager.STREAM_MUSIC)
+            if (streamType != AudioManager.STREAM_MUSIC) return
+            if (SystemClock.elapsedRealtime() - lastSliderVolumeSetAtMs > 320L) {
+                _masterVolumePercent.value = readSystemMediaVolumePercent()
+            }
+        }
+    }
+
+    init {
+        try {
+            ContextCompat.registerReceiver(
+                app,
+                volumeReceiver,
+                IntentFilter(VOLUME_CHANGED_ACTION),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun readSystemMediaVolumePercent(): Int {
+        return try {
+            val minVol = audioManager.getStreamMinVolume(AudioManager.STREAM_MUSIC)
+            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            val span = (maxVol - minVol).coerceAtLeast(1)
+            val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            (((cur - minVol).toFloat() / span.toFloat()) * 100f).roundToInt().coerceIn(0, 100)
+        } catch (_: Throwable) {
+            100
+        }
+    }
+
+    fun refreshMasterVolume() {
+        _masterVolumePercent.value = readSystemMediaVolumePercent()
+    }
+
+    fun setMasterVolumePercent(percent: Int) {
+        val clamped = percent.coerceIn(0, 100)
+        lastSliderVolumeSetAtMs = SystemClock.elapsedRealtime()
+        _masterVolumePercent.value = clamped
+        try {
+            val minVol = audioManager.getStreamMinVolume(AudioManager.STREAM_MUSIC)
+            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            val span = (maxVol - minVol).coerceAtLeast(1)
+            val targetIdx = minVol + ((clamped / 100f) * span).roundToInt().coerceIn(0, span)
+            if (audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) != targetIdx) {
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetIdx, 0)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     val allPresets: StateFlow<List<StereoPreset>> = combine(
         repository.customPresets,
-        repository.deletedBuiltInIds
-    ) { custom, deletedBuiltInIds ->
-        BuiltInPresets.all.filterNot { it.id in deletedBuiltInIds } + custom
+        repository.deletedBuiltInIds,
+        repository.presetOrderIds
+    ) { custom, deletedBuiltInIds, orderIds ->
+        val visibleBuiltIns = BuiltInPresets.all.filterNot { it.id in deletedBuiltInIds }
+        val availableById = (custom + visibleBuiltIns).associateBy { it.id }
+        val ordered = ArrayList<StereoPreset>(availableById.size)
+        val seen = HashSet<String>(availableById.size * 2)
+        for (id in orderIds) {
+            val p = availableById[id]
+            if (p != null && seen.add(id)) {
+                ordered.add(p)
+            }
+        }
+        for (p in custom) {
+            if (seen.add(p.id)) ordered.add(p)
+        }
+        for (p in visibleBuiltIns) {
+            if (seen.add(p.id)) ordered.add(p)
+        }
+        ordered
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), BuiltInPresets.all)
 
     val curveData: StateFlow<StereoCurveUiData> = combine(
@@ -67,31 +159,31 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
         val sr = tel.sampleRateHz.toDouble()
         val points = 180
         val freqs = BiquadDspMath.generateLogFrequencies(points)
+        val logSpan = ln(20000.0 / 20.0)
 
         val scaledLeft = state.leftChannel.scaledForDsp(state.eqScalePercent)
         val scaledRight = state.rightChannel.scaledForDsp(state.eqScalePercent)
+        val identical = state.isChannelsIdentical
+        val leftMuted = state.leftChannel.isChannelMuted
+        val rightMuted = state.rightChannel.isChannelMuted
 
-        val rawLeft = BiquadDspMath.computeResponseCurveDb(
+        // Build each channel's biquad evaluator ONCE and reuse for curve + peak + Split RTA + Combined RTA
+        val evalL = BiquadDspMath.createChannelEvaluator(
             channel = scaledLeft,
             mode = state.eqMode,
             topology = state.eqTopology,
-            smoothnessQMultiplier = state.smoothnessQMultiplier,
             sampleRateHz = sr,
-            pointCount = points,
-            includePreamp = false
+            smoothnessQMultiplier = state.smoothnessQMultiplier
         )
-        val identical = state.isChannelsIdentical
-        val rawRight = if (identical) {
-            rawLeft
+        val evalR = if (identical) {
+            evalL
         } else {
-            BiquadDspMath.computeResponseCurveDb(
+            BiquadDspMath.createChannelEvaluator(
                 channel = scaledRight,
                 mode = state.eqMode,
                 topology = state.eqTopology,
-                smoothnessQMultiplier = state.smoothnessQMultiplier,
                 sampleRateHz = sr,
-                pointCount = points,
-                includePreamp = false
+                smoothnessQMultiplier = state.smoothnessQMultiplier
             )
         }
 
@@ -99,84 +191,56 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
         val offsetL = (state.leftChannel.preampDb + state.leftChannel.trimDb).toFloat() + autoOffset
         val offsetR = (state.rightChannel.preampDb + state.rightChannel.trimDb).toFloat() + autoOffset
 
-        var peakIdxL = 0
-        var peakValL = Float.NEGATIVE_INFINITY
         val netLeft = FloatArray(points) { i ->
-            val v = rawLeft[i] + offsetL
-            if (v > peakValL) {
-                peakValL = v
-                peakIdxL = i
-            }
-            v
+            if (leftMuted) -60f else (evalL(freqs[i]).toFloat() + offsetL)
         }
-
-        var peakIdxR = peakIdxL
-        var peakValR = peakValL
         val netRight = if (identical) {
             netLeft
         } else {
-            peakIdxR = 0
-            peakValR = Float.NEGATIVE_INFINITY
             FloatArray(points) { i ->
-                val v = rawRight[i] + offsetR
-                if (v > peakValR) {
-                    peakValR = v
-                    peakIdxR = i
-                }
-                v
+                if (rightMuted) -60f else (evalR(freqs[i]).toFloat() + offsetR)
             }
         }
 
-        // Feed exact post-EQ net transfer curves (32-bar Split RTA + 64-bar Combined L+R RTA)
-        val splitCount = LiveAudioSpectrumAnalyzer.SPLIT_BAR_COUNT
-        val combCount = LiveAudioSpectrumAnalyzer.COMBINED_BAR_COUNT
+        // Exact 360-point + band-center peak detection (100% aligned with DSP engine & -> 0dB button)
+        val (exactPeakGainL, exactPeakFreqL) = BiquadDspMath.findExactPeak(evalL, scaledLeft.activeBands(state.eqMode))
+        val (exactPeakGainR, exactPeakFreqR) = if (identical) {
+            exactPeakGainL to exactPeakFreqL
+        } else {
+            BiquadDspMath.findExactPeak(evalR, scaledRight.activeBands(state.eqMode))
+        }
 
-        val rtaLeft32 = BiquadDspMath.computeResponseCurveDb(
-            channel = scaledLeft,
-            mode = state.eqMode,
-            topology = state.eqTopology,
-            smoothnessQMultiplier = state.smoothnessQMultiplier,
-            sampleRateHz = sr,
-            pointCount = splitCount,
-            includePreamp = false
-        ).also { arr -> for (i in arr.indices) arr[i] += offsetL }
+        val peakNetL = if (leftMuted) -60f else (exactPeakGainL.toFloat() + offsetL)
+        val peakNetR = if (rightMuted) -60f else (exactPeakGainR.toFloat() + offsetR)
+        val peakIdxL = ((ln(exactPeakFreqL.coerceIn(20.0, 20000.0) / 20.0) / logSpan) * (points - 1))
+            .roundToInt().coerceIn(0, points - 1)
+        val peakIdxR = ((ln(exactPeakFreqR.coerceIn(20.0, 20000.0) / 20.0) / logSpan) * (points - 1))
+            .roundToInt().coerceIn(0, points - 1)
 
+        // Feed exact post-EQ net transfer curves aligned to actual RTA bar center frequencies
+        val splitCenters = LiveAudioSpectrumAnalyzer.computeBarCentersHz(LiveAudioSpectrumAnalyzer.SPLIT_BAR_COUNT, sr)
+        val combCenters = LiveAudioSpectrumAnalyzer.computeBarCentersHz(LiveAudioSpectrumAnalyzer.COMBINED_BAR_COUNT, sr)
+
+        val rtaLeft32 = FloatArray(splitCenters.size) { i ->
+            if (leftMuted) -120f else (evalL(splitCenters[i]).toFloat() + offsetL)
+        }
         val rtaRight32 = if (identical) {
             rtaLeft32
         } else {
-            BiquadDspMath.computeResponseCurveDb(
-                channel = scaledRight,
-                mode = state.eqMode,
-                topology = state.eqTopology,
-                smoothnessQMultiplier = state.smoothnessQMultiplier,
-                sampleRateHz = sr,
-                pointCount = splitCount,
-                includePreamp = false
-            ).also { arr -> for (i in arr.indices) arr[i] += offsetR }
+            FloatArray(splitCenters.size) { i ->
+                if (rightMuted) -120f else (evalR(splitCenters[i]).toFloat() + offsetR)
+            }
         }
 
-        val rtaLeft64 = BiquadDspMath.computeResponseCurveDb(
-            channel = scaledLeft,
-            mode = state.eqMode,
-            topology = state.eqTopology,
-            smoothnessQMultiplier = state.smoothnessQMultiplier,
-            sampleRateHz = sr,
-            pointCount = combCount,
-            includePreamp = false
-        ).also { arr -> for (i in arr.indices) arr[i] += offsetL }
-
+        val rtaLeft64 = FloatArray(combCenters.size) { i ->
+            if (leftMuted) -120f else (evalL(combCenters[i]).toFloat() + offsetL)
+        }
         val rtaRight64 = if (identical) {
             rtaLeft64
         } else {
-            BiquadDspMath.computeResponseCurveDb(
-                channel = scaledRight,
-                mode = state.eqMode,
-                topology = state.eqTopology,
-                smoothnessQMultiplier = state.smoothnessQMultiplier,
-                sampleRateHz = sr,
-                pointCount = combCount,
-                includePreamp = false
-            ).also { arr -> for (i in arr.indices) arr[i] += offsetR }
+            FloatArray(combCenters.size) { i ->
+                if (rightMuted) -120f else (evalR(combCenters[i]).toFloat() + offsetR)
+            }
         }
 
         rtaAnalyzer.updatePostEqTransferCurves(
@@ -184,19 +248,23 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
             rightNet32Db = rtaRight32,
             leftNet64Db = rtaLeft64,
             rightNet64Db = rtaRight64,
-            masterEnabled = state.masterEnabled
+            masterEnabled = state.masterEnabled,
+            leftMuted = leftMuted,
+            rightMuted = rightMuted
         )
 
         StereoCurveUiData(
             leftCurveDb = netLeft,
             rightCurveDb = netRight,
             isIdentical = identical,
+            leftMuted = leftMuted,
+            rightMuted = rightMuted,
             leftPeakIndex = peakIdxL,
-            leftPeakFreqHz = freqs[peakIdxL],
-            leftPeakNetDb = if (peakValL.isFinite()) peakValL else 0f,
+            leftPeakFreqHz = exactPeakFreqL,
+            leftPeakNetDb = if (peakNetL.isFinite()) peakNetL else 0f,
             rightPeakIndex = peakIdxR,
-            rightPeakFreqHz = freqs[peakIdxR],
-            rightPeakNetDb = if (peakValR.isFinite()) peakValR else 0f
+            rightPeakFreqHz = exactPeakFreqR,
+            rightPeakNetDb = if (peakNetR.isFinite()) peakNetR else 0f
         )
     }
         .flowOn(Dispatchers.Default)
@@ -212,9 +280,21 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun scanAudioSessions(): AudioScanResult = app.scanAudioFlingerSessionsNow()
 
+    @Volatile
+    private var equalizerTabVisible: Boolean = true
+
+    fun setEqualizerTabVisible(visible: Boolean) {
+        equalizerTabVisible = visible
+        if (visible) {
+            startRtaIfEnabled()
+        } else {
+            rtaAnalyzer.stop()
+        }
+    }
+
     fun startRtaIfEnabled() {
         val s = eqState.value
-        if (s.liveSpectrumEnabled || s.combinedRtaEnabled) {
+        if (equalizerTabVisible && (s.liveSpectrumEnabled || s.combinedRtaEnabled)) {
             val sid = telemetry.value.primarySessionId
             rtaAnalyzer.start(sid)
         } else {
@@ -290,7 +370,10 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     fun resetFlat(target: TargetChannel = TargetChannel.BOTH) = repository.resetFlat(target)
 
     fun applyPreset(preset: StereoPreset) = repository.applyPreset(preset)
-    fun saveCustomPreset(name: String) = repository.saveCustomPreset(name)
+    fun findPresetByName(name: String): StereoPreset? = repository.findPresetByNameIgnoreCase(name)
+    fun saveCustomPreset(name: String, replaceExisting: Boolean = false) =
+        repository.saveCustomPreset(name, replaceExisting)
+    fun savePresetOrder(orderedIds: List<String>) = repository.savePresetOrder(orderedIds)
     fun deletePreset(id: String) = repository.deletePreset(id)
     fun deleteAllBuiltInPresets() = repository.deleteAllBuiltInPresets()
 
@@ -300,7 +383,17 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        try {
+            app.unregisterReceiver(volumeReceiver)
+        } catch (_: Throwable) {
+        }
         rtaAnalyzer.stop()
         super.onCleared()
     }
+
+    companion object {
+        private const val VOLUME_CHANGED_ACTION = "android.media.VOLUME_CHANGED_ACTION"
+        private const val EXTRA_VOLUME_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE"
+    }
 }
+
