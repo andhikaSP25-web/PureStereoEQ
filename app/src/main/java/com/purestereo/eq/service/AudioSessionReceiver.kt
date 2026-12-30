@@ -7,8 +7,8 @@ import android.media.audiofx.AudioEffect
 import com.purestereo.eq.PureStereoApp
 
 /**
- * Intercepts global Android audio session open/close broadcasts from Spotify, YouTube Music,
- * VLC, Apple Music, Tidal, Musicolet, and system boot events.
+ * Intercepts global Android audio session open/close broadcasts, boot, app updates,
+ * and self-heal keep-alive wakeup broadcasts.
  */
 class AudioSessionReceiver : BroadcastReceiver() {
 
@@ -36,12 +36,31 @@ class AudioSessionReceiver : BroadcastReceiver() {
                 }
             }
 
-            Intent.ACTION_BOOT_COMPLETED -> {
+            Intent.ACTION_BOOT_COMPLETED,
+            Intent.ACTION_LOCKED_BOOT_COMPLETED,
+            "android.intent.action.QUICKBOOT_POWERON",
+            "com.htc.intent.action.QUICKBOOT_POWERON" -> {
                 val eqState = app.repository.state.value
                 if (eqState.startOnBoot && eqState.masterEnabled) {
+                    EngineKeepAliveJobService.schedulePeriodic(context)
+                    app.engine.updateState(eqState, immediate = true)
+                    EqualizerForegroundService.startOrSync(context)
+                }
+            }
+
+            Intent.ACTION_MY_PACKAGE_REPLACED,
+            ACTION_KEEPALIVE_RESTART -> {
+                val eqState = app.repository.state.value
+                if (eqState.masterEnabled) {
+                    EngineKeepAliveJobService.schedulePeriodic(context)
+                    app.engine.updateState(eqState, immediate = true)
                     EqualizerForegroundService.startOrSync(context)
                 }
             }
         }
+    }
+
+    companion object {
+        const val ACTION_KEEPALIVE_RESTART = "com.purestereo.eq.ACTION_KEEPALIVE_RESTART"
     }
 }

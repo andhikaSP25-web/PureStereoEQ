@@ -1,0 +1,101 @@
+package com.purestereo.eq.service
+
+import android.app.job.JobInfo
+import android.app.job.JobParameters
+import android.app.job.JobScheduler
+import android.app.job.JobService
+import android.content.ComponentName
+import android.content.Context
+import android.util.Log
+import com.purestereo.eq.PureStereoApp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+
+/**
+ * OS-persisted periodic watchdog that revives the audio DSP engine and foreground service
+ * if an aggressive OEM memory manager ever kills the background process.
+ */
+class EngineKeepAliveJobService : JobService() {
+
+    private val jobScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    override fun onStartJob(params: JobParameters?): Boolean {
+        val app = PureStereoApp.from(this)
+        val state = app.repository.state.value
+        if (!state.masterEnabled) {
+            jobFinished(params, false)
+            return false
+        }
+
+        jobScope.launch {
+            try {
+                app.engine.refreshHardwareAudioInfo()
+                val granted = app.adbTracker.isDumpPermissionGranted()
+                app.engine.setAdbDumpGranted(granted)
+                if (granted && state.adbDumpTrackingEnabled) {
+                    val sessions = app.adbTracker.pollActivePlaybackSessions()
+                    app.engine.syncAdbDumpedSessions(sessions)
+                }
+                app.engine.updateState(state, immediate = true)
+                if (!app.serviceRunning.value) {
+                    EqualizerForegroundService.startOrSync(applicationContext)
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Watchdog check warning: ${t.message}")
+            } finally {
+                jobFinished(params, false)
+            }
+        }
+        return true
+    }
+
+    override fun onStopJob(params: JobParameters?): Boolean = true
+
+    companion object {
+        private const val TAG = "EngineKeepAliveJob"
+        private const val JOB_ID_PERIODIC = 4810
+        private const val JOB_ID_IMMEDIATE_REVIVE = 4811
+
+        fun schedulePeriodic(context: Context) {
+            try {
+                val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+                val existing = scheduler.allPendingJobs.any { it.id == JOB_ID_PERIODIC }
+                if (existing) return
+
+                val component = ComponentName(context, EngineKeepAliveJobService::class.java)
+                val info = JobInfo.Builder(JOB_ID_PERIODIC, component)
+                    .setPeriodic(15L * 60L * 1000L)
+                    .setPersisted(true)
+                    .build()
+                scheduler.schedule(info)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Could not schedule periodic keep-alive: ${t.message}")
+            }
+        }
+
+        fun scheduleQuickRevive(context: Context, delayMs: Long = 1500L) {
+            try {
+                val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+                val component = ComponentName(context, EngineKeepAliveJobService::class.java)
+                val info = JobInfo.Builder(JOB_ID_IMMEDIATE_REVIVE, component)
+                    .setMinimumLatency(delayMs)
+                    .setOverrideDeadline(delayMs + 3500L)
+                    .build()
+                scheduler.schedule(info)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Could not schedule quick revive: ${t.message}")
+            }
+        }
+
+        fun cancelAll(context: Context) {
+            try {
+                val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+                scheduler.cancel(JOB_ID_PERIODIC)
+                scheduler.cancel(JOB_ID_IMMEDIATE_REVIVE)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+}

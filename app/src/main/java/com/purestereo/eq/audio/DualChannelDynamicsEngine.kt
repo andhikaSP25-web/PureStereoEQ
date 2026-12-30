@@ -257,41 +257,46 @@ class DualChannelDynamicsEngine(
 
     fun syncAdbDumpedSessions(dumped: List<DumpedAudioSession>) {
         scope.launch {
-            engineMutex.withLock {
-                val activeIds = dumped.map { it.sessionId }.toSet()
+            syncAdbDumpedSessionsAndAwait(dumped)
+        }
+    }
 
-                val toRemove = knownAppSessions.entries
-                    .filter { (sid, meta) -> meta.source == "ADB DUMP" && sid !in activeIds }
-                    .map { it.key }
-                for (sid in toRemove) {
-                    knownAppSessions.remove(sid)
-                    releaseSessionLocked(sid)
-                }
+    suspend fun syncAdbDumpedSessionsAndAwait(dumped: List<DumpedAudioSession>): List<ActiveAudioSessionInfo> {
+        return engineMutex.withLock {
+            val activeIds = dumped.map { it.sessionId }.toSet()
 
-                var changed = toRemove.isNotEmpty()
-                for (item in dumped) {
-                    val existing = sessions[item.sessionId]
-                    val srChanged = existing != null && item.sampleRateHz in 8000..384000 &&
-                        existing.streamSampleRateHz != item.sampleRateHz
-                    if (srChanged) releaseSessionLocked(item.sessionId)
+            val toRemove = knownAppSessions.entries
+                .filter { (sid, meta) -> meta.source == "ADB DUMP" && sid !in activeIds }
+                .map { it.key }
+            for (sid in toRemove) {
+                knownAppSessions.remove(sid)
+                releaseSessionLocked(sid)
+            }
 
-                    if (!sessions.containsKey(item.sessionId)) {
-                        knownAppSessions[item.sessionId] = KnownSessionMeta(
-                            packageName = item.packageName,
-                            source = "ADB DUMP",
-                            sampleRateHz = item.sampleRateHz
-                        )
-                        attachSessionLocked(item.sessionId, item.packageName, "ADB DUMP", item.sampleRateHz)
-                        applyLatestComputationToSessionLocked(item.sessionId, forceFullPush = true)
-                        changed = true
-                    }
-                }
+            var changed = toRemove.isNotEmpty()
+            for (item in dumped) {
+                val existing = sessions[item.sessionId]
+                val srChanged = existing != null && item.sampleRateHz in 8000..384000 &&
+                    existing.streamSampleRateHz != item.sampleRateHz
+                if (srChanged) releaseSessionLocked(item.sessionId)
 
-                if (changed) {
-                    reconcileGlobalMixExclusivityLocked()
-                    publishTelemetryLocked()
+                if (!sessions.containsKey(item.sessionId)) {
+                    knownAppSessions[item.sessionId] = KnownSessionMeta(
+                        packageName = item.packageName,
+                        source = "ADB DUMP",
+                        sampleRateHz = item.sampleRateHz
+                    )
+                    attachSessionLocked(item.sessionId, item.packageName, "ADB DUMP", item.sampleRateHz)
+                    applyLatestComputationToSessionLocked(item.sessionId, forceFullPush = true)
+                    changed = true
                 }
             }
+
+            if (changed) {
+                reconcileGlobalMixExclusivityLocked()
+                publishTelemetryLocked()
+            }
+            _telemetry.value.attachedSessions
         }
     }
 
@@ -822,9 +827,9 @@ class DualChannelDynamicsEngine(
     }
 
     private fun resolveAppLabel(sessionId: Int, packageName: String): String {
-        if (sessionId == 0) return "Global Output Mix (Session 0)"
-        if (packageName == appContext.packageName) return "PureStereo Built-in Test Signal"
-        if (packageName.isBlank()) return "Audio Session #$sessionId"
+        if (sessionId == 0) return "Output Global"
+        if (packageName == appContext.packageName) return "PureStereo EQ"
+        if (packageName.isBlank() || packageName.startsWith("uid.")) return "Sesi Audio #$sessionId"
         return try {
             val pm = appContext.packageManager
             val appInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

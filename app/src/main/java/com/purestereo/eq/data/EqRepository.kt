@@ -92,7 +92,14 @@ class EqRepository(
             val prefs = appContext.eqDataStore.data.first()
             prefs[keyEqState]?.let { raw ->
                 val decodedRaw = json.decodeFromString<StereoEqState>(raw)
+                val cleanName = if (decodedRaw.activePresetName.startsWith("Flat Reference")) {
+                    "Flat"
+                } else {
+                    decodedRaw.activePresetName
+                }
                 val decoded = decodedRaw.copy(
+                    eqMode = EqMode.GRAPHIC,
+                    activePresetName = cleanName,
                     leftChannel = sanitizeProfile(decodedRaw.leftChannel),
                     rightChannel = sanitizeProfile(decodedRaw.rightChannel)
                 )
@@ -570,14 +577,15 @@ class EqRepository(
                 parametricBands = ChannelProfile.createDefaultParametricBands()
             )
             current.copy(
+                eqMode = EqMode.GRAPHIC,
                 leftChannel = if (editL) clean else current.leftChannel,
                 rightChannel = if (editR) clean else current.rightChannel,
-                activePresetName = if (editL && editR) "Flat Reference (0 dB)" else markModifiedName(current.activePresetName)
+                activePresetName = if (editL && editR) "Flat" else markModifiedName(current.activePresetName)
             )
         }
     }
 
-    // --- Presets & AutoEQ Import / Export ---
+    // --- Presets ---
 
     fun applyPreset(preset: StereoPreset) {
         val safeLeft = sanitizeProfile(preset.leftChannel)
@@ -591,7 +599,7 @@ class EqRepository(
                 current.channelMode
             }
             current.copy(
-                eqMode = preset.eqMode,
+                eqMode = EqMode.GRAPHIC,
                 graphicBandCount = preset.graphicBandCount,
                 channelMode = autoMode,
                 leftChannel = safeLeft,

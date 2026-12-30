@@ -198,4 +198,15 @@ class BiquadDspAndAutoEqTest {
         assertEquals(EqMode.GRAPHIC, geqParsed!!.detectedMode)
         assertEquals(31, geqParsed.profile.graphicBands.size)
     }
+
+    @Test
+    fun dualRtaBarCentersSpan20HzTo20kHzLogarithmically() {
+        val centers = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.computeBarCentersHz(48000.0)
+        assertEquals(32, centers.size)
+        assertEquals(20.0, centers.first(), 0.05)
+        assertEquals(20000.0, centers.last(), 5.0)
+        for (i in 0 until centers.lastIndex) {
+            assertTrue(centers[i] < centers[i + 1])
+        }
+    }
 }

@@ -17,45 +17,75 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.purestereo.eq.data.TargetChannel
+import com.purestereo.eq.audio.EngineTelemetry
 import com.purestereo.eq.model.EqTopology
 import com.purestereo.eq.model.FftBlockSize
 import com.purestereo.eq.model.StageResolutionMode
 import com.purestereo.eq.model.StereoEqState
+import com.purestereo.eq.model.StereoPreset
 import com.purestereo.eq.model.formatDbOneDecimal
+import com.purestereo.eq.service.AdbAudioFlingerTracker
 import com.purestereo.eq.ui.EqViewModel
 import com.purestereo.eq.ui.theme.PowerAmoledColors
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @Composable
 fun PresetsAndSettingsScreen(
     state: StereoEqState,
+    telemetry: EngineTelemetry,
+    presets: List<StereoPreset>,
+    deviceBindings: Map<String, String>,
+    batteryUnrestricted: Boolean,
     viewModel: EqViewModel,
+    onRequestBatteryUnrestricted: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val clipboard = LocalClipboardManager.current
-    var autoEqInput by remember { mutableStateOf("") }
-    var importTarget by remember { mutableStateOf(TargetChannel.BOTH) }
-    var statusBanner by remember { mutableStateOf<String?>(null) }
-    var jsonTransferBox by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+
+    var showDevicePresetMenu by remember { mutableStateOf(false) }
+    var isScanning by remember { mutableStateOf(false) }
+    var scanFeedback by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    var copyFeedback by remember { mutableStateOf<String?>(null) }
+
+    // Auto-clear scan notification cleanly after 3.5 seconds (never gets stuck)
+    LaunchedEffect(scanFeedback) {
+        if (scanFeedback != null) {
+            delay(3500L)
+            scanFeedback = null
+        }
+    }
+
+    LaunchedEffect(copyFeedback) {
+        if (copyFeedback != null) {
+            delay(2500L)
+            copyFeedback = null
+        }
+    }
 
     Column(
         modifier = modifier
@@ -65,28 +95,232 @@ fun PresetsAndSettingsScreen(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        statusBanner?.let { msg ->
-            Box(
+        // 1. Background Protection & Active Audio Sessions
+        SectionCard(title = "Latar Belakang & Sesi Audio") {
+            // Crucial Anti-Kill Battery Unrestricted Status
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
-                    .background(PowerAmoledColors.PureEmerald.copy(alpha = 0.16f))
-                    .border(1.dp, PowerAmoledColors.PureEmerald, RoundedCornerShape(12.dp))
-                    .padding(10.dp)
+                    .background(
+                        if (batteryUnrestricted) PowerAmoledColors.PureEmerald.copy(alpha = 0.12f)
+                        else PowerAmoledColors.GainHighOrange.copy(alpha = 0.14f)
+                    )
+                    .border(
+                        1.dp,
+                        if (batteryUnrestricted) PowerAmoledColors.PureEmerald.copy(alpha = 0.55f)
+                        else PowerAmoledColors.GainHighOrange.copy(alpha = 0.7f),
+                        RoundedCornerShape(12.dp)
+                    )
+                    .clickable(enabled = !batteryUnrestricted) { onRequestBatteryUnrestricted() }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(text = msg, color = PowerAmoledColors.PureEmerald, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                    Text(
+                        text = if (batteryUnrestricted) "Proteksi Background: Aktif ✓" else "Cegah Aplikasi Mati di Background",
+                        color = if (batteryUnrestricted) PowerAmoledColors.PureEmerald else PowerAmoledColors.GainHighOrange,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (batteryUnrestricted)
+                            "Berjalan bebas di latar belakang tanpa dihentikan sistem."
+                        else
+                            "Ketuk Izinkan agar equalizer tidak dimatikan sistem saat layar mati.",
+                        color = PowerAmoledColors.TextSecondary,
+                        fontSize = 11.sp
+                    )
+                }
+                if (!batteryUnrestricted) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(PowerAmoledColors.GainHighOrange)
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "Izinkan",
+                            color = PowerAmoledColors.BgPitchBlack,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
             }
-        }
 
-        // 1. Band Overlap Topology (Cascade vs Envelope) & Real-Time RTA
-        SectionCard(title = "Mode Band Cascade & Live Peak RTA") {
-            Text(
-                text = "Mode Cascade (seperti Band Overlap: Cascade Poweramp) menjumlahkan filter Biquad 64-bit secara berurutan agar kenaikan frekuensi terasa signifikan, bertenaga, dan tetap halus.",
-                color = PowerAmoledColors.TextSecondary,
-                fontSize = 11.sp
+            Spacer(modifier = Modifier.height(10.dp))
+
+            SettingToggleRow(
+                title = "Output Global",
+                subtitle = "Proses suara otomatis saat pemutar musik tidak mengirim sesi khusus.",
+                checked = state.globalMixFallback,
+                onToggle = { viewModel.setGlobalMixFallback(it) }
             )
 
             Spacer(modifier = Modifier.height(8.dp))
+
+            // Active Audio Sessions List
+            Text(
+                text = "Perangkat: ${telemetry.outputDevice.displayName} (${telemetry.sampleRateHz / 1000} kHz)",
+                color = PowerAmoledColors.TextSecondary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+
+            if (telemetry.attachedSessions.isEmpty()) {
+                Text(
+                    text = "Belum ada pemutar musik aktif.",
+                    color = PowerAmoledColors.TextMuted,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            } else {
+                telemetry.attachedSessions.forEach { s ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(PowerAmoledColors.SurfaceCard)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = s.appLabel,
+                                color = PowerAmoledColors.TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            val srInfo = if (s.streamSampleRateHz > 0) "${s.streamSampleRateHz / 1000} kHz" else "Aktif"
+                            Text(
+                                text = "Sesi #${s.sessionId} • $srInfo",
+                                color = PowerAmoledColors.PureEmerald,
+                                fontSize = 10.sp
+                            )
+                        }
+                        Text(
+                            text = "L & R",
+                            color = PowerAmoledColors.LeftCyan,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // ADB DUMP Advanced Session Tracking + Fixed Scan Notification
+            SettingToggleRow(
+                title = if (telemetry.adbDumpGranted) "Deteksi Sesi ADB: Aktif ✓" else "Deteksi Sesi ADB: Belum Aktif",
+                subtitle = "Tangkap semua aplikasi musik & sample rate asli tanpa bentrok.",
+                checked = state.adbDumpTrackingEnabled,
+                onToggle = { viewModel.setAdbDumpTrackingEnabled(it) }
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            CommandCopyBox(
+                title = "Perintah Izin Sesi (Brevent / LADB):",
+                command = AdbAudioFlingerTracker.BREVENT_GRANT_DUMP_CMD,
+                onCopy = {
+                    clipboard.setText(AnnotatedString(AdbAudioFlingerTracker.BREVENT_GRANT_DUMP_CMD))
+                    copyFeedback = "Perintah izin DUMP disalin."
+                }
+            )
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            CommandCopyBox(
+                title = "Opsional Bluetooth (Matikan Absolute Volume):",
+                command = AdbAudioFlingerTracker.BREVENT_DISABLE_BT_ABS_VOL_CMD,
+                onCopy = {
+                    clipboard.setText(AnnotatedString(AdbAudioFlingerTracker.BREVENT_DISABLE_BT_ABS_VOL_CMD))
+                    copyFeedback = "Perintah Bluetooth disalin."
+                }
+            )
+
+            copyFeedback?.let { msg ->
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = msg,
+                    color = PowerAmoledColors.GainLowLime,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Button(
+                onClick = {
+                    if (isScanning) return@Button
+                    isScanning = true
+                    scope.launch {
+                        val res = viewModel.scanAudioSessions()
+                        isScanning = false
+                        scanFeedback = when {
+                            !res.dumpPermissionGranted ->
+                                "Izin DUMP belum aktif. Jalankan perintah di atas terlebih dahulu." to false
+                            res.appSessions.isNotEmpty() -> {
+                                val names = res.appSessions.joinToString(", ") { it.appLabel }
+                                "Terdeteksi ${res.appSessions.size} sesi aktif: $names" to true
+                            }
+                            res.globalMixActive ->
+                                "Izin aktif • Belum ada musik diputar (Output Global siap)." to true
+                            else ->
+                                "Izin aktif • Putar lagu untuk mendeteksi sesi." to true
+                        }
+                    }
+                },
+                enabled = !isScanning,
+                colors = ButtonDefaults.buttonColors(containerColor = PowerAmoledColors.LeftCyan),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = if (isScanning) "Memindai..." else "Scan Sesi Audio",
+                    color = PowerAmoledColors.BgPitchBlack,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp
+                )
+            }
+
+            // Inline, auto-clearing scan feedback right below the button
+            scanFeedback?.let { (message, ok) ->
+                Spacer(modifier = Modifier.height(6.dp))
+                val col = if (ok) PowerAmoledColors.PureEmerald else PowerAmoledColors.GainMidYellow
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(col.copy(alpha = 0.14f))
+                        .border(1.dp, col.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                ) {
+                    Text(
+                        text = message,
+                        color = col,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+
+        // 2. Sound Character, Dual RTA & Device Preset
+        SectionCard(title = "Suara & Tampilan") {
+            Text(
+                text = "Mode Band",
+                color = PowerAmoledColors.TextPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+
+            Spacer(modifier = Modifier.height(6.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -108,7 +342,7 @@ fun PresetsAndSettingsScreen(
                         Text(
                             text = topo.label,
                             color = if (sel) accent else PowerAmoledColors.TextSecondary,
-                            fontSize = 11.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -118,12 +352,12 @@ fun PresetsAndSettingsScreen(
             Spacer(modifier = Modifier.height(10.dp))
 
             val widthLabel = when {
-                state.smoothnessQMultiplier < 0.85 -> "Lebar & Tebal (${String.format(java.util.Locale.US, "%.2fx", state.smoothnessQMultiplier)})"
-                state.smoothnessQMultiplier <= 1.08 -> "Poweramp Cascade Standar (${String.format(java.util.Locale.US, "%.2fx", state.smoothnessQMultiplier)})"
-                else -> "Ketat & Presisi (${String.format(java.util.Locale.US, "%.2fx", state.smoothnessQMultiplier)})"
+                state.smoothnessQMultiplier < 0.85 -> "Lebar (${String.format(java.util.Locale.US, "%.2fx", state.smoothnessQMultiplier)})"
+                state.smoothnessQMultiplier <= 1.08 -> "Standar (${String.format(java.util.Locale.US, "%.2fx", state.smoothnessQMultiplier)})"
+                else -> "Sempit (${String.format(java.util.Locale.US, "%.2fx", state.smoothnessQMultiplier)})"
             }
             Text(
-                text = "Cascade Band Q / Lebar Filter: $widthLabel",
+                text = "Lebar Filter (Q): $widthLabel",
                 color = PowerAmoledColors.TextPrimary,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold
@@ -138,67 +372,100 @@ fun PresetsAndSettingsScreen(
                 )
             )
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(4.dp))
 
             SettingToggleRow(
-                title = "Real-Time Frequency Peak & RTA Analyzer",
-                subtitle = "Menampilkan spektrum audio langsung (20 Hz–20 kHz), Peak-Hold, dan indikator 0 dB di grafik utama.",
+                title = "Grafik RTA L & R",
+                subtitle = "Tampilkan spektrum frekuensi kiri & kanan secara langsung.",
                 checked = state.liveSpectrumEnabled,
                 onToggle = { viewModel.setLiveSpectrumEnabled(it) }
             )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            val boundPresetId = deviceBindings[telemetry.outputDevice.deviceKey]
+            val boundPresetName = presets.firstOrNull { it.id == boundPresetId }?.name ?: "Manual"
+            Box {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(PowerAmoledColors.SurfaceCard)
+                        .border(1.dp, PowerAmoledColors.BorderSubtle, RoundedCornerShape(10.dp))
+                        .clickable { showDevicePresetMenu = true }
+                        .padding(10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Preset Otomatis (${telemetry.outputDevice.routeType})",
+                            color = PowerAmoledColors.TextSecondary,
+                            fontSize = 11.sp
+                        )
+                        Text(
+                            text = boundPresetName,
+                            color = PowerAmoledColors.GainLowLime,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Text("Pilih", color = PowerAmoledColors.LeftCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+
+                DropdownMenu(
+                    expanded = showDevicePresetMenu,
+                    onDismissRequest = { showDevicePresetMenu = false },
+                    modifier = Modifier.background(PowerAmoledColors.SurfaceCard)
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Manual (Tidak otomatis)", color = PowerAmoledColors.TextSecondary) },
+                        onClick = {
+                            viewModel.bindPresetToCurrentDevice(null)
+                            showDevicePresetMenu = false
+                        }
+                    )
+                    presets.forEach { preset ->
+                        DropdownMenuItem(
+                            text = { Text(preset.name, color = PowerAmoledColors.TextPrimary) },
+                            onClick = {
+                                viewModel.bindPresetToCurrentDevice(preset.id)
+                                showDevicePresetMenu = false
+                            }
+                        )
+                    }
+                }
+            }
         }
 
-        // 2. Maximum Frequency Smoothness: 94-Step Triple-Stage + 16384 FFT
-        SectionCard(title = "Kehalusan Frekuensi Maksimal (94-Step + 16384 FFT)") {
+        // 3. Audio Smoothness & FFT Resolution
+        SectionCard(title = "Kualitas Audio") {
             Text(
-                text = "Triple-Stage 94-Step membagi kurva ke PreEQ(32) + Linear MBC(32, ratio 1.0 / 0% kompresi) + PostEQ(32) untuk resolusi 1/9 oktaf yang super halus dan aman di Android 14/15/16.",
-                color = PowerAmoledColors.TextSecondary,
-                fontSize = 11.sp
+                text = "Kehalusan Frekuensi",
+                color = PowerAmoledColors.TextPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold
             )
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 StageResolutionMode.entries.forEach { mode ->
                     val selected = state.stageResolutionMode == mode
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(
-                                if (selected) PowerAmoledColors.PureEmerald.copy(alpha = 0.14f)
-                                else PowerAmoledColors.SurfaceCard
-                            )
-                            .border(
-                                1.dp,
-                                if (selected) PowerAmoledColors.PureEmerald else PowerAmoledColors.BorderSubtle,
-                                RoundedCornerShape(12.dp)
-                            )
-                            .clickable { viewModel.setStageResolutionMode(mode) }
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = mode.label,
-                                color = if (selected) PowerAmoledColors.PureEmerald else PowerAmoledColors.TextPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(text = mode.detail, color = PowerAmoledColors.TextSecondary, fontSize = 10.sp)
-                        }
-                        if (selected) {
-                            Text("AKTIF", color = PowerAmoledColors.GainLowLime, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
+                    ChoiceOptionRow(
+                        title = mode.label,
+                        subtitle = mode.detail,
+                        selected = selected,
+                        accentColor = PowerAmoledColors.PureEmerald,
+                        onClick = { viewModel.setStageResolutionMode(mode) }
+                    )
                 }
             }
 
             Spacer(modifier = Modifier.height(10.dp))
 
             Text(
-                text = "Ukuran Blok FFT (Semakin besar = Bass 20–100 Hz makin halus):",
+                text = "Resolusi Bass (FFT)",
                 color = PowerAmoledColors.TextPrimary,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold
@@ -209,74 +476,50 @@ fun PresetsAndSettingsScreen(
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 FftBlockSize.entries.forEach { block ->
                     val selected = state.fftBlockSize == block
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(
-                                if (selected) PowerAmoledColors.LeftCyan.copy(alpha = 0.16f)
-                                else PowerAmoledColors.SurfaceCard
-                            )
-                            .border(
-                                1.dp,
-                                if (selected) PowerAmoledColors.LeftCyan else PowerAmoledColors.BorderSubtle,
-                                RoundedCornerShape(12.dp)
-                            )
-                            .clickable { viewModel.setFftBlockSize(block) }
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text(
-                                text = block.label,
-                                color = if (selected) PowerAmoledColors.LeftCyan else PowerAmoledColors.TextPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(text = block.detail, color = PowerAmoledColors.TextSecondary, fontSize = 10.sp)
-                        }
-                        if (selected) {
-                            Text("AKTIF", color = PowerAmoledColors.GainLowLime, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
+                    ChoiceOptionRow(
+                        title = block.label,
+                        subtitle = block.detail,
+                        selected = selected,
+                        accentColor = PowerAmoledColors.LeftCyan,
+                        onClick = { viewModel.setFftBlockSize(block) }
+                    )
                 }
             }
         }
 
-        // 3. Audio Purity & 0 dB Headroom Tuning
-        SectionCard(title = "Audio Purity & Batas 0 dB (0% Kompresi)") {
+        // 4. Output Limits & System Startup
+        SectionCard(title = "Output & Sistem") {
             SettingToggleRow(
-                title = "Auto-0dB Headroom Guard (0-Comp)",
-                subtitle = "Menjaga puncak Cascade tidak melewati batas 0 dB secara linear (matikan jika ingin atur Preamp manual sambil memantau peak 0 dB).",
+                title = "Auto 0 dB",
+                subtitle = "Turunkan gain otomatis jika kurva melewati batas 0 dB.",
                 checked = state.autoPreampHeadroom,
                 onToggle = { viewModel.toggleAutoPreamp() }
             )
 
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Text(
-                text = "Target Ceiling Auto-Headroom: ${formatDbOneDecimal(state.headroomMarginDb)} dB" +
-                    if (state.headroomMarginDb >= -0.8) " (Lantang & Signifikan)" else " (Extra Clean Margin)",
-                color = PowerAmoledColors.TextPrimary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-            Slider(
-                value = (-state.headroomMarginDb).toFloat().coerceIn(0.0f, 6.0f),
-                onValueChange = { viewModel.setHeadroomMarginDb(-it.toDouble()) },
-                valueRange = 0.0f..6.0f,
-                colors = SliderDefaults.colors(
-                    thumbColor = PowerAmoledColors.PureEmerald,
-                    activeTrackColor = PowerAmoledColors.PureEmerald
+            if (state.autoPreampHeadroom) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Batas Puncak: ${formatDbOneDecimal(state.headroomMarginDb)} dB",
+                    color = PowerAmoledColors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
                 )
-            )
+                Slider(
+                    value = (-state.headroomMarginDb).toFloat().coerceIn(0.0f, 6.0f),
+                    onValueChange = { viewModel.setHeadroomMarginDb(-it.toDouble()) },
+                    valueRange = 0.0f..6.0f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = PowerAmoledColors.PureEmerald,
+                        activeTrackColor = PowerAmoledColors.PureEmerald
+                    )
+                )
+            }
 
             Spacer(modifier = Modifier.height(6.dp))
 
             SettingToggleRow(
-                title = "Soft Mastering Safety Limiter (-0.8 dBFS)",
-                subtitle = "Biarkan OFF untuk suara 100% murni tanpa kompresi.",
+                title = "Limiter Pengaman",
+                subtitle = "Biarkan nonaktif untuk suara murni tanpa kompresi.",
                 checked = state.safetyCeilingLimiter,
                 onToggle = { viewModel.toggleSafetyLimiter() }
             )
@@ -284,166 +527,122 @@ fun PresetsAndSettingsScreen(
             Spacer(modifier = Modifier.height(6.dp))
 
             SettingToggleRow(
-                title = "Extended ±24 dB Fader Gain Range",
-                subtitle = "Default ±15 dB seperti Poweramp; aktifkan untuk rentang ±24 dB.",
+                title = "Rentang Gain ±24 dB",
+                subtitle = "Perluas batas slider frekuensi dari ±15 dB ke ±24 dB.",
                 checked = state.maxGainRangeDb > 18.0,
                 onToggle = { enabled -> viewModel.setMaxGainRange(if (enabled) 24.0 else 15.0) }
             )
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
             SettingToggleRow(
-                title = "Auto-Start Global EQ saat Booting",
-                subtitle = "Menjalankan engine stereo otomatis ketika HP dinyalakan ulang.",
+                title = "Mulai Otomatis saat HP Menyala",
+                subtitle = "Jalankan equalizer otomatis setelah restart perangkat.",
                 checked = state.startOnBoot,
                 onToggle = { viewModel.setStartOnBoot(it) }
             )
         }
+    }
+}
 
-        // 4. AutoEQ / Squig.link Per-Channel Importer
-        SectionCard(title = "Import AutoEQ / Squig.link (Per-Channel L / R)") {
+@Composable
+private fun SectionCard(
+    title: String,
+    content: @Composable () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(PowerAmoledColors.SurfaceDark)
+            .border(1.dp, PowerAmoledColors.BorderSubtle, RoundedCornerShape(16.dp))
+            .padding(14.dp)
+    ) {
+        Text(
+            text = title,
+            color = PowerAmoledColors.TextPrimary,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        content()
+    }
+}
+
+@Composable
+private fun ChoiceOptionRow(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    accentColor: Color,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (selected) accentColor.copy(alpha = 0.14f) else PowerAmoledColors.SurfaceCard)
+            .border(1.dp, if (selected) accentColor else PowerAmoledColors.BorderSubtle, RoundedCornerShape(12.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = "Tempel teks AutoEQ Parametric (Filter 1: ON PK/LSC/HSC...) atau GraphicEQ, lalu pilih target L+R, Kiri Saja (L), atau Kanan Saja (R).",
+                text = title,
+                color = if (selected) accentColor else PowerAmoledColors.TextPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Text(text = subtitle, color = PowerAmoledColors.TextSecondary, fontSize = 10.sp)
+        }
+        if (selected) {
+            Text("Aktif", color = PowerAmoledColors.GainLowLime, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
+private fun CommandCopyBox(
+    title: String,
+    command: String,
+    onCopy: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(PowerAmoledColors.SurfaceCard)
+            .border(1.dp, PowerAmoledColors.BorderSubtle, RoundedCornerShape(10.dp))
+            .clickable { onCopy() }
+            .padding(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = title,
                 color = PowerAmoledColors.TextSecondary,
-                fontSize = 11.sp
+                fontSize = 10.sp,
+                modifier = Modifier.weight(1f)
             )
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                listOf(
-                    TargetChannel.BOTH to "Both (L+R)",
-                    TargetChannel.LEFT to "Left Only (L)",
-                    TargetChannel.RIGHT to "Right Only (R)"
-                ).forEach { (target, label) ->
-                    val sel = importTarget == target
-                    val accent = when (target) {
-                        TargetChannel.LEFT -> PowerAmoledColors.LeftCyan
-                        TargetChannel.RIGHT -> PowerAmoledColors.RightOrange
-                        else -> PowerAmoledColors.GainLowLime
-                    }
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (sel) accent.copy(alpha = 0.18f) else PowerAmoledColors.SurfaceCard)
-                            .border(1.dp, if (sel) accent else PowerAmoledColors.BorderSubtle, RoundedCornerShape(12.dp))
-                            .clickable { importTarget = target }
-                            .padding(vertical = 7.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = label,
-                            color = if (sel) accent else PowerAmoledColors.TextSecondary,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            OutlinedTextField(
-                value = autoEqInput,
-                onValueChange = { autoEqInput = it },
-                placeholder = {
-                    Text(
-                        "Preamp: -5.8 dB\nFilter 1: ON LSC Fc 105 Hz Gain 5.5 dB Q 0.70\nFilter 2: ON PK Fc 3200 Hz Gain 2.4 dB Q 1.50",
-                        fontSize = 11.sp
-                    )
-                },
-                minLines = 4,
-                maxLines = 7,
-                modifier = Modifier.fillMaxWidth()
+            Text(
+                text = "SALIN",
+                color = PowerAmoledColors.GainLowLime,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold
             )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                TextButton(
-                    onClick = {
-                        autoEqInput = """
-                            Preamp: -6.2 dB
-                            Filter 1: ON LSC Fc 105 Hz Gain 6.0 dB Q 0.70
-                            Filter 2: ON PK Fc 215 Hz Gain -2.3 dB Q 1.40
-                            Filter 3: ON PK Fc 1650 Hz Gain 1.5 dB Q 1.25
-                            Filter 4: ON PK Fc 3150 Hz Gain 2.8 dB Q 1.60
-                            Filter 5: ON PK Fc 6800 Hz Gain -1.9 dB Q 2.50
-                            Filter 6: ON HSC Fc 12000 Hz Gain 3.2 dB Q 0.71
-                        """.trimIndent()
-                    }
-                ) {
-                    Text("Isi Contoh AutoEQ", color = PowerAmoledColors.LeftCyan, fontSize = 12.sp)
-                }
-
-                Button(
-                    onClick = {
-                        val summary = viewModel.importAutoEq(
-                            rawText = autoEqInput,
-                            target = importTarget,
-                            label = "AutoEQ (${importTarget.name})"
-                        )
-                        statusBanner = if (summary != null) {
-                            "Berhasil impor ke ${importTarget.name}: $summary"
-                        } else {
-                            "Format AutoEQ tidak dikenali. Pastikan berisi baris Filter atau GraphicEQ."
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = PowerAmoledColors.GainLowLime)
-                ) {
-                    Text("Terapkan AutoEQ", color = PowerAmoledColors.BgPitchBlack, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                }
-            }
         }
-
-        // 5. Full Dual-Channel JSON Backup / Share
-        SectionCard(title = "Backup & Share Dual-Channel Stereo JSON") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = {
-                        val exported = viewModel.exportJson()
-                        jsonTransferBox = exported
-                        clipboard.setText(AnnotatedString(exported))
-                        statusBanner = "Konfigurasi stereo L & R disalin ke Clipboard (JSON)."
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = PowerAmoledColors.SurfaceThumb),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Export & Copy JSON", color = PowerAmoledColors.TextPrimary, fontSize = 12.sp)
-                }
-
-                Button(
-                    onClick = {
-                        val raw = jsonTransferBox.ifBlank { clipboard.getText()?.text.orEmpty() }
-                        val ok = viewModel.importJson(raw)
-                        statusBanner = if (ok) "Preset Stereo JSON berhasil diimpor!" else "JSON tidak valid."
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = PowerAmoledColors.LeftCyan),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Import JSON", color = PowerAmoledColors.BgPitchBlack, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                }
-            }
-
-            if (jsonTransferBox.isNotBlank()) {
-                Spacer(modifier = Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = jsonTransferBox,
-                    onValueChange = { jsonTransferBox = it },
-                    maxLines = 5,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        }
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = command,
+            color = PowerAmoledColors.LeftCyan,
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace
+        )
     }
 }
 

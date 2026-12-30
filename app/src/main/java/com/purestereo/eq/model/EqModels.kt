@@ -16,34 +16,27 @@ enum class EqMode(val label: String) {
  */
 @Serializable
 enum class EqTopology(val label: String, val shortLabel: String) {
-    CASCADE("Cascade (Poweramp Bold)", "Cascade"),
-    ENVELOPE("Envelope (Flat Plateau)", "Envelope")
+    CASCADE("Cascade", "Cascade"),
+    ENVELOPE("Envelope", "Envelope")
 }
 
-/**
- * Multi-stage DynamicsProcessing resolution architecture (all stages <= 32 bands for Android 14/15/16 AIDL safety).
- * All stages multiply inside the SAME single FFT pass -> 0% extra latency and 0% dynamic compression (MBC ratio = 1.0).
- */
 @Serializable
 enum class StageResolutionMode(val label: String, val steps: Int, val detail: String) {
-    TRIPLE_94("94-Step Ultra-Max (Pre+LinMBC+Post)", 94, "1/9-oktaf • 3×32 band tergeser • Kehalusan Maksimal"),
-    DUAL_63("63-Step Dual-Stage (Pre+Post)", 63, "1/6-oktaf • 2×32 band tergeser • Tanpa tahap MBC"),
-    SINGLE_32("32-Step Classic (PreEQ)", 32, "1/3-oktaf • 1×32 band • Kompatibilitas dasar")
+    TRIPLE_94("Maksimal (94-Titik)", 94, "Paling halus • Presisi 1/9 oktaf"),
+    DUAL_63("Tinggi (63-Titik)", 63, "Halus • Presisi 1/6 oktaf"),
+    SINGLE_32("Standar (32-Titik)", 32, "Ringan • Presisi 1/3 oktaf")
 }
 
-/**
- * FFT Block Size for Android DynamicsProcessing (VARIANT_FAVOR_FREQUENCY_RESOLUTION).
- */
 @Serializable
 enum class FftBlockSize(
     val samples: Int,
     val label: String,
     val detail: String
 ) {
-    FAST_2048(2048, "2048 (Low Latency)", "~42 ms • 23.4 Hz/bin (Video/Game)"),
-    SMOOTH_4096(4096, "4096 (Hi-Fi Smooth)", "~85 ms • 11.7 Hz/bin (Balanced)"),
-    ULTRA_8192(8192, "8192 (Poweramp Ultra)", "~170 ms • 5.9 Hz/bin (Halus & Bersih)"),
-    MASTER_16384(16384, "16384 (Studio Max)", "~341 ms • 2.9 Hz/bin (Halus Maksimal 20 Hz)")
+    FAST_2048(2048, "2048 • Cepat", "Respon cepat untuk video & game"),
+    SMOOTH_4096(4096, "4096 • Seimbang", "Seimbang untuk harian"),
+    ULTRA_8192(8192, "8192 • Halus", "Bass & vokal sangat bersih"),
+    MASTER_16384(16384, "16384 • Maksimal", "Bass rendah paling halus")
 }
 
 @Serializable
@@ -191,7 +184,7 @@ data class StereoEqState(
     // Max fader range (+/- 15 dB default like Poweramp, expandable to +/- 24 dB)
     val maxGainRangeDb: Double = 15.0,
     val startOnBoot: Boolean = true,
-    val activePresetName: String = "Flat Reference (0 dB)"
+    val activePresetName: String = "Flat"
 ) {
     val isChannelsIdentical: Boolean
         get() = leftChannel == rightChannel

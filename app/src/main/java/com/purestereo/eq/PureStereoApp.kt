@@ -2,23 +2,33 @@ package com.purestereo.eq
 
 import android.app.Application
 import android.content.Context
+import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
+import android.os.PowerManager
 import com.purestereo.eq.audio.DualChannelDynamicsEngine
 import com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer
-import com.purestereo.eq.audio.StereoTestToneGenerator
 import com.purestereo.eq.data.EqRepository
+import com.purestereo.eq.model.ActiveAudioSessionInfo
 import com.purestereo.eq.service.AdbAudioFlingerTracker
+import com.purestereo.eq.service.EngineKeepAliveJobService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-data class DetectedMediaPlayer(
-    val packageName: String,
-    val appName: String,
-    val trackTitle: String,
-    val isPlaying: Boolean
+data class AudioScanResult(
+    val dumpPermissionGranted: Boolean,
+    val appSessions: List<ActiveAudioSessionInfo>,
+    val globalMixActive: Boolean
 )
 
 class PureStereoApp : Application() {
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     lateinit var engine: DualChannelDynamicsEngine
         private set
@@ -32,14 +42,29 @@ class PureStereoApp : Application() {
     lateinit var rtaAnalyzer: LiveAudioSpectrumAnalyzer
         private set
 
-    lateinit var testToneGenerator: StereoTestToneGenerator
-        private set
-
-    private val _detectedMediaPlayers = MutableStateFlow<List<DetectedMediaPlayer>>(emptyList())
-    val detectedMediaPlayers: StateFlow<List<DetectedMediaPlayer>> = _detectedMediaPlayers.asStateFlow()
-
     private val _serviceRunning = MutableStateFlow(false)
     val serviceRunning: StateFlow<Boolean> = _serviceRunning.asStateFlow()
+
+    private val _batteryUnrestricted = MutableStateFlow(false)
+    val batteryUnrestricted: StateFlow<Boolean> = _batteryUnrestricted.asStateFlow()
+
+    private val appPlaybackCallback = object : AudioManager.AudioPlaybackCallback() {
+        override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+            engine.refreshHardwareAudioInfo()
+            val eqState = repository.state.value
+            if (eqState.masterEnabled) {
+                if (adbTracker.isDumpPermissionGranted() && eqState.adbDumpTrackingEnabled) {
+                    appScope.launch {
+                        val active = adbTracker.pollActivePlaybackSessions()
+                        engine.syncAdbDumpedSessions(active)
+                    }
+                }
+                if (!configs.isNullOrEmpty()) {
+                    engine.updateState(eqState)
+                }
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -48,15 +73,49 @@ class PureStereoApp : Application() {
         adbTracker = AdbAudioFlingerTracker(applicationContext)
         rtaAnalyzer = LiveAudioSpectrumAnalyzer(applicationContext)
         engine.setAdbDumpGranted(adbTracker.isDumpPermissionGranted())
-        testToneGenerator = StereoTestToneGenerator(
-            packageName = packageName,
-            onSessionOpened = { sid, pkg -> engine.onAudioSessionOpened(sid, pkg, source = "Built-in Test", streamSampleRateHz = 48000) },
-            onSessionClosed = { sid, pkg -> engine.onAudioSessionClosed(sid, pkg) }
-        )
+        refreshBatteryOptimizationStatus()
+
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        audioManager.registerAudioPlaybackCallback(appPlaybackCallback, null)
+        EngineKeepAliveJobService.schedulePeriodic(applicationContext)
+
+        // Immediately sync any active audio sessions at process startup
+        appScope.launch {
+            val granted = adbTracker.isDumpPermissionGranted()
+            engine.setAdbDumpGranted(granted)
+            if (granted && repository.state.value.adbDumpTrackingEnabled) {
+                val active = adbTracker.pollActivePlaybackSessions()
+                engine.syncAdbDumpedSessions(active)
+            }
+        }
     }
 
-    fun updateDetectedMediaPlayers(players: List<DetectedMediaPlayer>) {
-        _detectedMediaPlayers.value = players
+    fun refreshBatteryOptimizationStatus(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val unrestricted = try {
+            pm.isIgnoringBatteryOptimizations(packageName)
+        } catch (_: Throwable) {
+            false
+        }
+        _batteryUnrestricted.value = unrestricted
+        return unrestricted
+    }
+
+    suspend fun scanAudioFlingerSessionsNow(): AudioScanResult = withContext(Dispatchers.IO) {
+        engine.refreshHardwareAudioInfo()
+        val granted = adbTracker.isDumpPermissionGranted()
+        engine.setAdbDumpGranted(granted)
+        val sessions = if (granted) {
+            val dumped = adbTracker.pollActivePlaybackSessions()
+            engine.syncAdbDumpedSessionsAndAwait(dumped)
+        } else {
+            engine.telemetry.value.attachedSessions
+        }
+        AudioScanResult(
+            dumpPermissionGranted = granted,
+            appSessions = sessions.filter { it.sessionId > 0 },
+            globalMixActive = sessions.any { it.sessionId == 0 }
+        )
     }
 
     fun setServiceRunning(running: Boolean) {

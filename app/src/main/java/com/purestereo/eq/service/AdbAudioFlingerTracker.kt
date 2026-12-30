@@ -18,14 +18,7 @@ data class DumpedAudioSession(
 )
 
 /**
- * Poweramp-style Advanced Player Session Tracker powered by ADB `android.permission.DUMP`.
- *
- * Granted once via ADB (PC or LADB / Shizuku / Brevent):
- *   adb shell pm grant com.purestereo.eq android.permission.DUMP
- *
- * Reads active playback AudioSessionIds and exact hardware stream sample rates directly
- * from `dumpsys media.audio_flinger` and `dumpsys media.audio_policy` — without requiring
- * sensitive NotificationListener or Accessibility permissions (100% Google Play Protect safe).
+ * AudioFlinger & AudioPolicy active playback session tracker powered by ADB `android.permission.DUMP`.
  */
 class AdbAudioFlingerTracker(
     private val appContext: Context
@@ -40,33 +33,47 @@ class AdbAudioFlingerTracker(
     }
 
     /**
-     * Queries AudioFlinger and AudioPolicy for currently active media playback sessions.
-     * Returns empty list gracefully if DUMP permission is not yet granted.
+     * Queries AudioPolicy, AudioFlinger, and AudioService for active media playback sessions.
      */
     fun pollActivePlaybackSessions(): List<DumpedAudioSession> {
         if (!isDumpPermissionGranted()) return emptyList()
 
         val found = LinkedHashMap<Int, DumpedAudioSession>()
 
-        // 1. Parse `dumpsys media.audio_flinger` (most accurate: live tracks + exact sample rates + UIDs)
-        runDumpsys("media.audio_flinger")?.let { text ->
-            for (s in parseAudioFlingerDump(text)) {
+        // 1. Parse `dumpsys media.audio_policy` (Android 11-16 structured active clients + exact UIDs & sample rates)
+        runDumpsys("media.audio_policy")?.let { text ->
+            for (s in parseAudioPolicyDump(text)) {
                 if (s.sessionId > 0 && s.packageName != appContext.packageName) {
                     found[s.sessionId] = s
                 }
             }
         }
 
-        // 2. Supplement with `dumpsys media.audio_policy` (Android 12-16 clean structured active clients)
-        runDumpsys("media.audio_policy")?.let { text ->
-            for (s in parseAudioPolicyDump(text)) {
+        // 2. Parse `dumpsys media.audio_flinger` (live mixer/offload/direct output tracks across Android 9-16)
+        runDumpsys("media.audio_flinger")?.let { text ->
+            for (s in parseAudioFlingerDump(text)) {
                 if (s.sessionId > 0 && s.packageName != appContext.packageName) {
                     val existing = found[s.sessionId]
                     if (existing == null) {
                         found[s.sessionId] = s
-                    } else if (existing.packageName.startsWith("uid.") && !s.packageName.startsWith("uid.")) {
-                        found[s.sessionId] = existing.copy(packageName = s.packageName)
+                    } else {
+                        val bestPkg = if (existing.packageName.isBlank() || existing.packageName.startsWith("uid.")) {
+                            s.packageName.ifBlank { existing.packageName }
+                        } else {
+                            existing.packageName
+                        }
+                        val bestSr = if (s.sampleRateHz in 8000..384000) s.sampleRateHz else existing.sampleRateHz
+                        found[s.sessionId] = existing.copy(packageName = bestPkg, sampleRateHz = bestSr)
                     }
+                }
+            }
+        }
+
+        // 3. Supplement with `dumpsys audio` AudioPlaybackConfiguration entries (catches OEM offload players)
+        runDumpsys("audio")?.let { text ->
+            for (s in parseAudioServiceDump(text)) {
+                if (s.sessionId > 0 && s.packageName != appContext.packageName && !found.containsKey(s.sessionId)) {
+                    found[s.sessionId] = s
                 }
             }
         }
@@ -79,16 +86,16 @@ class AdbAudioFlingerTracker(
             val process = ProcessBuilder("dumpsys", serviceName)
                 .redirectErrorStream(true)
                 .start()
-            val sb = StringBuilder(16384)
+            val sb = StringBuilder(32768)
             BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                 var line: String?
                 var linesRead = 0
-                while (reader.readLine().also { line = it } != null && linesRead < 4000) {
+                while (reader.readLine().also { line = it } != null && linesRead < 25000) {
                     sb.append(line).append('\n')
                     linesRead++
                 }
             }
-            process.waitFor(1200L, TimeUnit.MILLISECONDS)
+            process.waitFor(1500L, TimeUnit.MILLISECONDS)
             process.destroy()
             sb.toString()
         } catch (t: Throwable) {
@@ -99,40 +106,57 @@ class AdbAudioFlingerTracker(
 
     /**
      * Parses active tracks and session UID map from `dumpsys media.audio_flinger`.
-     * Pure parser helper (internal for JUnit testing across Android 11-16 dump outputs).
+     * Handles column variations across Android 9-16 (`SR`, `SRate`, `SmpRate`, `SampleRate`,
+     * dynamic `Global session refs:` column order, and PID vs UID in Tracks table).
      */
     internal fun parseAudioFlingerDump(dumpText: String): List<DumpedAudioSession> {
         val lines = dumpText.lines()
         val sessionToUid = HashMap<Int, Int>()
         val results = LinkedHashMap<Int, DumpedAudioSession>()
 
-        // Pass 1: Extract "Global session refs:" table (`session cnt pid uid name`)
+        // Pass 1: Extract "Global session refs:" table (e.g. `session pid uid` or `session cnt pid uid name`)
         var inSessionRefs = false
+        var refSessionCol = 0
+        var refUidCol = -1
         for (raw in lines) {
             val line = raw.trim()
-            if (line.startsWith("Global session refs", ignoreCase = true) ||
-                (line.contains("session") && line.contains("pid") && line.contains("uid"))
-            ) {
+            if (line.startsWith("Global session refs", ignoreCase = true)) {
                 inSessionRefs = true
+                refSessionCol = 0
+                refUidCol = -1
                 continue
             }
+            if (line.contains("session", ignoreCase = true) && line.contains("uid", ignoreCase = true)) {
+                val cols = line.split(Regex("""\s+"""))
+                val sIdx = cols.indexOfFirst { it.equals("session", ignoreCase = true) }
+                val uIdx = cols.indexOfFirst { it.equals("uid", ignoreCase = true) }
+                if (sIdx >= 0 && uIdx >= 0) {
+                    inSessionRefs = true
+                    refSessionCol = sIdx
+                    refUidCol = uIdx
+                    continue
+                }
+            }
             if (inSessionRefs) {
-                if (line.isEmpty() || line.startsWith("Output thread") || line.startsWith("Input thread")) {
+                if (line.isEmpty() || line.startsWith("Output thread") || line.startsWith("Input thread") || line.startsWith("Hardware")) {
                     inSessionRefs = false
                     continue
                 }
                 val parts = line.split(Regex("""\s+"""))
-                if (parts.size >= 4) {
-                    val sid = parts[0].toIntOrNull()
-                    val uid = parts[3].toIntOrNull()
-                    if (sid != null && sid > 0 && uid != null && uid >= 10000) {
-                        sessionToUid[sid] = uid
-                    }
+                val sid = parts.getOrNull(refSessionCol)?.toIntOrNull()
+                val uid = if (refUidCol in parts.indices) {
+                    parts[refUidCol].toIntOrNull()
+                } else {
+                    // Fallback: pick first integer >= 10000 after session column
+                    parts.drop(1).firstNotNullOfOrNull { tok -> tok.toIntOrNull()?.takeIf { it >= 10000 } }
+                }
+                if (sid != null && sid > 0 && uid != null && uid > 0) {
+                    sessionToUid[sid] = uid
                 }
             }
         }
 
-        // Pass 2: Parse dynamic Output Thread Tracks tables (handles column variations across Android 10-16)
+        // Pass 2: Parse Output Thread Tracks tables across Android 9-16
         var colActive = -1
         var colClient = -1
         var colSession = -1
@@ -142,21 +166,27 @@ class AdbAudioFlingerTracker(
 
         for (raw in lines) {
             val line = raw.trim()
-            if (line.contains("Active") && line.contains("Session") &&
-                (line.contains("SR") || line.contains("SmpRate") || line.contains("SampleRate"))
+            if (line.contains("Active", ignoreCase = true) &&
+                line.contains("Session", ignoreCase = true) &&
+                (line.contains("SR", ignoreCase = true) || line.contains("SmpRate", ignoreCase = true) || line.contains("SampleRate", ignoreCase = true))
             ) {
-                // Tokenize header (normalize multi-word headers like "Port Id", "Chn mask", "Active Client")
                 val normalized = line
                     .replace("Port Id", "PortId", ignoreCase = true)
                     .replace("Chn mask", "ChnMask", ignoreCase = true)
                     .replace("Frame Cnt", "FrameCnt", ignoreCase = true)
                     .replace("Loop count", "LoopCount", ignoreCase = true)
+                    .replace("L dB", "LdB", ignoreCase = true)
+                    .replace("R dB", "RdB", ignoreCase = true)
+                    .replace("VS dB", "VSdB", ignoreCase = true)
+                    .replace("Main buf", "MainBuf", ignoreCase = true)
+                    .replace("Aux buf", "AuxBuf", ignoreCase = true)
                 val headers = normalized.split(Regex("""\s+"""))
                 colActive = headers.indexOfFirst { it.equals("Active", ignoreCase = true) }
                 colClient = headers.indexOfFirst { it.equals("Client", ignoreCase = true) || it.equals("Uid", ignoreCase = true) }
                 colSession = headers.indexOfFirst { it.equals("Session", ignoreCase = true) }
                 colSampleRate = headers.indexOfFirst {
                     it.equals("SR", ignoreCase = true) ||
+                        it.equals("SRate", ignoreCase = true) ||
                         it.equals("SmpRate", ignoreCase = true) ||
                         it.equals("SampleRate", ignoreCase = true)
                 }
@@ -166,13 +196,13 @@ class AdbAudioFlingerTracker(
             }
 
             if (!inTracksTable) continue
-            if (line.isEmpty() || line.startsWith("Output thread") || line.startsWith("Effect Chains") || line.startsWith("Normal mixer")) {
+            if (line.isEmpty() || line.startsWith("Output thread") || line.startsWith("Effect Chains") || line.startsWith("Normal mixer") || line.startsWith("Fast mixer")) {
                 inTracksTable = false
                 continue
             }
 
             val tokens = line.split(Regex("""\s+"""))
-            val neededMax = maxOf(colActive, colSession, colClient, colSampleRate)
+            val neededMax = maxOf(colActive, colSession)
             if (tokens.size <= neededMax) continue
 
             val activeToken = tokens[colActive]
@@ -182,25 +212,28 @@ class AdbAudioFlingerTracker(
             val sessionId = tokens[colSession].toIntOrNull() ?: continue
             if (sessionId <= 0) continue
 
-            // Filter out non-media streams (e.g., system clicks/ringtones) when Type column is present
             if (colStreamType in tokens.indices) {
                 val t = tokens[colStreamType]
-                val isMediaLike = t.equals("MUSIC", ignoreCase = true) ||
-                    t.equals("3", ignoreCase = true) ||
-                    t.equals("A", ignoreCase = true) ||
-                    t.equals("F", ignoreCase = true) ||
-                    t.equals("T", ignoreCase = true) ||
-                    t.equals("M", ignoreCase = true) ||
-                    t.equals("O", ignoreCase = true) ||
-                    t.equals("D", ignoreCase = true)
-                if (!isMediaLike) continue
+                val isNonMediaSystem = t.equals("1", ignoreCase = true) || // SYSTEM
+                    t.equals("2", ignoreCase = true) || // RING
+                    t.equals("4", ignoreCase = true) || // ALARM
+                    t.equals("5", ignoreCase = true) || // NOTIFICATION
+                    t.equals("0", ignoreCase = true)    // VOICE_CALL
+                if (isNonMediaSystem) continue
             }
 
+            // Map sessionId -> UID first (in AudioFlinger Tracks table, `Client` is PID, not UID!)
+            val mappedUid = sessionToUid[sessionId]
             val clientRaw = if (colClient in tokens.indices) tokens[colClient] else ""
-            val parsedUid = clientRaw.substringAfter('/').toIntOrNull()
-                ?: clientRaw.toIntOrNull()
-                ?: sessionToUid[sessionId]
-                ?: 0
+            val clientNum = clientRaw.substringAfter('/').toIntOrNull() ?: clientRaw.toIntOrNull()
+            val resolvedUid = when {
+                mappedUid != null -> mappedUid
+                clientNum != null && clientNum >= 10000 -> clientNum
+                else -> 0
+            }
+
+            // Skip known system UIDs (1..9999) ONLY when sessionToUid explicitly identified a system UID
+            if (mappedUid != null && mappedUid in 1..9999) continue
 
             val sampleRate = if (colSampleRate in tokens.indices) {
                 tokens[colSampleRate].toIntOrNull()?.takeIf { it in 8000..384000 } ?: 48000
@@ -208,13 +241,10 @@ class AdbAudioFlingerTracker(
                 48000
             }
 
-            // Skip system UI / audioserver internal sounds (UID < 10000) unless mapped
-            if (parsedUid in 1..9999) continue
-
-            val pkg = resolvePackageFromUid(parsedUid)
+            val pkg = resolvePackageFromUid(resolvedUid)
             results[sessionId] = DumpedAudioSession(
                 sessionId = sessionId,
-                uid = parsedUid,
+                uid = resolvedUid,
                 packageName = pkg,
                 sampleRateHz = sampleRate,
                 isActive = true
@@ -225,23 +255,21 @@ class AdbAudioFlingerTracker(
     }
 
     /**
-     * Parses structured active clients from `dumpsys media.audio_policy` (Android 12-16):
-     * e.g. `Port ID: 1050; Session ID: 1481; uid 10114; State: Active AUDIO_FORMAT_PCM_16_BIT; 48000; ...`
+     * Parses active clients from `dumpsys media.audio_policy` (Android 11-16).
      */
     internal fun parseAudioPolicyDump(dumpText: String): List<DumpedAudioSession> {
         val results = LinkedHashMap<Int, DumpedAudioSession>()
         val clientRegex = Regex(
-            """Session ID:\s*(\d+);\s*uid\s+(\d+);\s*State:\s*Active[^;\n]*;\s*(\d+)""",
+            """Session ID:\s*(\d+);\s*uid\s+(\d+);\s*State:\s*Active(?:[^;\n]*;\s*(\d+))?""",
             RegexOption.IGNORE_CASE
         )
 
         for (match in clientRegex.findAll(dumpText)) {
             val sid = match.groupValues[1].toIntOrNull() ?: continue
             val uid = match.groupValues[2].toIntOrNull() ?: continue
-            val sr = match.groupValues[3].toIntOrNull()?.takeIf { it in 8000..384000 } ?: 48000
+            val sr = match.groupValues.getOrNull(3)?.toIntOrNull()?.takeIf { it in 8000..384000 } ?: 48000
             if (sid <= 0 || uid < 10000) continue
 
-            // Check nearby context for media/game usage (skip notification/system sounds if clearly marked)
             val startIdx = (match.range.first - 220).coerceAtLeast(0)
             val endIdx = (match.range.last + 220).coerceAtMost(dumpText.length)
             val ctx = dumpText.substring(startIdx, endIdx)
@@ -261,6 +289,37 @@ class AdbAudioFlingerTracker(
         return results.values.toList()
     }
 
+    /**
+     * Parses active `AudioPlaybackConfiguration` lines from `dumpsys audio` (`state:started` + `sessionId:` + `u/pid:`).
+     */
+    internal fun parseAudioServiceDump(dumpText: String): List<DumpedAudioSession> {
+        val results = LinkedHashMap<Int, DumpedAudioSession>()
+        for (raw in dumpText.lines()) {
+            if (!raw.contains("state:started", ignoreCase = true)) continue
+            if (raw.contains("USAGE_NOTIFICATION", ignoreCase = true) ||
+                raw.contains("USAGE_VOICE_COMMUNICATION", ignoreCase = true)
+            ) continue
+
+            val sidMatch = Regex("""sessionId:\s*(\d+)""", RegexOption.IGNORE_CASE).find(raw) ?: continue
+            val sid = sidMatch.groupValues[1].toIntOrNull() ?: continue
+            if (sid <= 0) continue
+
+            val uidMatch = Regex("""u/pid:\s*(\d+)/\d+""", RegexOption.IGNORE_CASE).find(raw)
+                ?: Regex("""uid:\s*(\d+)""", RegexOption.IGNORE_CASE).find(raw)
+            val uid = uidMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            if (uid in 1..9999) continue
+
+            results[sid] = DumpedAudioSession(
+                sessionId = sid,
+                uid = uid,
+                packageName = resolvePackageFromUid(uid),
+                sampleRateHz = 48000,
+                isActive = true
+            )
+        }
+        return results.values.toList()
+    }
+
     private fun resolvePackageFromUid(uid: Int): String {
         if (uid < 10000) return ""
         return try {
@@ -274,7 +333,5 @@ class AdbAudioFlingerTracker(
     companion object {
         const val BREVENT_GRANT_DUMP_CMD = "pm grant com.purestereo.eq android.permission.DUMP"
         const val BREVENT_DISABLE_BT_ABS_VOL_CMD = "settings put secure bluetooth_disable_absolute_volume 1"
-        const val ADB_GRANT_DUMP_CMD = "adb shell pm grant com.purestereo.eq android.permission.DUMP"
-        const val ADB_DISABLE_BT_ABS_VOL_CMD = "adb shell settings put secure bluetooth_disable_absolute_volume 1"
     }
 }

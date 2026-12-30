@@ -3,18 +3,14 @@ package com.purestereo.eq.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.purestereo.eq.DetectedMediaPlayer
+import com.purestereo.eq.AudioScanResult
 import com.purestereo.eq.PureStereoApp
 import com.purestereo.eq.audio.BiquadDspMath
 import com.purestereo.eq.audio.EngineTelemetry
+import com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer
 import com.purestereo.eq.audio.LiveRtaSnapshot
-import com.purestereo.eq.audio.TestRoutingMode
-import com.purestereo.eq.audio.TestSignalState
-import com.purestereo.eq.audio.TestSignalType
 import com.purestereo.eq.data.BuiltInPresets
 import com.purestereo.eq.data.TargetChannel
-import com.purestereo.eq.model.EqBand
-import com.purestereo.eq.model.EqMode
 import com.purestereo.eq.model.EqTopology
 import com.purestereo.eq.model.FftBlockSize
 import com.purestereo.eq.model.GraphicBandCount
@@ -31,9 +27,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 
 data class StereoCurveUiData(
-    /** Net Left curve in dB (EQ + Preamp + Trim + Auto-Headroom) relative to 0 dB ceiling */
     val leftCurveDb: FloatArray = FloatArray(0),
-    /** Net Right curve in dB (EQ + Preamp + Trim + Auto-Headroom) relative to 0 dB ceiling */
     val rightCurveDb: FloatArray = FloatArray(0),
     val isIdentical: Boolean = true,
     val leftPeakIndex: Int = 0,
@@ -50,16 +44,13 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     val repository = app.repository
     val engine = app.engine
     val rtaAnalyzer = app.rtaAnalyzer
-    private val testGenerator = app.testToneGenerator
 
     val eqState: StateFlow<StereoEqState> = repository.state
     val telemetry: StateFlow<EngineTelemetry> = engine.telemetry
     val rtaSnapshot: StateFlow<LiveRtaSnapshot> = rtaAnalyzer.snapshot
-    val customPresets: StateFlow<List<StereoPreset>> = repository.customPresets
     val deviceBindings: StateFlow<Map<String, String>> = repository.deviceBindings
-    val testSignalState: StateFlow<TestSignalState> = testGenerator.state
-    val detectedPlayers: StateFlow<List<DetectedMediaPlayer>> = app.detectedMediaPlayers
     val serviceRunning: StateFlow<Boolean> = app.serviceRunning
+    val batteryUnrestricted: StateFlow<Boolean> = app.batteryUnrestricted
 
     val allPresets: StateFlow<List<StereoPreset>> = combine(
         repository.customPresets,
@@ -76,8 +67,6 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
         val points = 180
         val freqs = BiquadDspMath.generateLogFrequencies(points)
 
-        // Compute raw EQ curves then shift by effective InputGain (Preamp + Trim + Auto-Headroom)
-        // so the graph shows TRUE Net Level relative to the 0.0 dB reference ceiling!
         val rawLeft = BiquadDspMath.computeResponseCurveDb(
             channel = state.leftChannel,
             mode = state.eqMode,
@@ -102,7 +91,6 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
-        // Apply effective input gain offset (uses autoHeadroom if enabled)
         val autoOffset = if (state.autoPreampHeadroom) tel.autoHeadroomDb else 0f
         val offsetL = (state.leftChannel.preampDb + state.leftChannel.trimDb).toFloat() + autoOffset
         val offsetR = (state.rightChannel.preampDb + state.rightChannel.trimDb).toFloat() + autoOffset
@@ -111,7 +99,10 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
         var peakValL = Float.NEGATIVE_INFINITY
         val netLeft = FloatArray(points) { i ->
             val v = rawLeft[i] + offsetL
-            if (v > peakValL) { peakValL = v; peakIdxL = i }
+            if (v > peakValL) {
+                peakValL = v
+                peakIdxL = i
+            }
             v
         }
 
@@ -124,9 +115,39 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
             peakValR = Float.NEGATIVE_INFINITY
             FloatArray(points) { i ->
                 val v = rawRight[i] + offsetR
-                if (v > peakValR) { peakValR = v; peakIdxR = i }
+                if (v > peakValR) {
+                    peakValR = v
+                    peakIdxR = i
+                }
                 v
             }
+        }
+
+        // Feed exact 32-band Left & Right transfer curves to Dual RTA (RTA L & RTA R)
+        val rtaCount = LiveAudioSpectrumAnalyzer.BAR_COUNT
+        if (identical) {
+            val zeros = FloatArray(rtaCount)
+            rtaAnalyzer.updateStereoTransferCurve(zeros, zeros, state.masterEnabled)
+        } else {
+            val rtaLeft = BiquadDspMath.computeResponseCurveDb(
+                channel = state.leftChannel,
+                mode = state.eqMode,
+                topology = state.eqTopology,
+                smoothnessQMultiplier = state.smoothnessQMultiplier,
+                sampleRateHz = sr,
+                pointCount = rtaCount,
+                includePreamp = false
+            ).also { arr -> for (i in arr.indices) arr[i] += offsetL }
+            val rtaRight = BiquadDspMath.computeResponseCurveDb(
+                channel = state.rightChannel,
+                mode = state.eqMode,
+                topology = state.eqTopology,
+                smoothnessQMultiplier = state.smoothnessQMultiplier,
+                sampleRateHz = sr,
+                pointCount = rtaCount,
+                includePreamp = false
+            ).also { arr -> for (i in arr.indices) arr[i] += offsetR }
+            rtaAnalyzer.updateStereoTransferCurve(rtaLeft, rtaRight, state.masterEnabled)
         }
 
         StereoCurveUiData(
@@ -150,6 +171,10 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun refreshBatteryStatus(): Boolean = app.refreshBatteryOptimizationStatus()
+
+    suspend fun scanAudioSessions(): AudioScanResult = app.scanAudioFlingerSessionsNow()
+
     fun startRtaIfEnabled() {
         if (eqState.value.liveSpectrumEnabled) {
             val sid = telemetry.value.primarySessionId
@@ -170,7 +195,6 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setChannelMode(mode: StereoChannelMode) = repository.setChannelMode(mode)
-    fun setEqMode(mode: EqMode) = repository.setEqMode(mode)
     fun setEqTopology(topology: EqTopology) = repository.setEqTopology(topology)
     fun setGraphicBandCount(count: GraphicBandCount) = repository.setGraphicBandCount(count)
 
@@ -181,12 +205,6 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateBandGain(index: Int, gainDb: Double, target: TargetChannel = TargetChannel.FOLLOW_MODE) =
         repository.updateBandGain(index, gainDb, target)
-
-    fun updateParametricBand(index: Int, band: EqBand, target: TargetChannel = TargetChannel.FOLLOW_MODE) =
-        repository.updateParametricBand(index, band, target)
-
-    fun addParametricBand() = repository.addParametricBand()
-    fun removeParametricBand(index: Int) = repository.removeParametricBand(index)
 
     fun updateBassTone(db: Double, target: TargetChannel = TargetChannel.FOLLOW_MODE) =
         repository.updateBassTone(db, null, target)
@@ -212,43 +230,23 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
         if (enabled) startRtaIfEnabled() else stopRta()
     }
 
-    fun refreshAdbDumpStatusAndScan() {
-        val granted = app.adbTracker.isDumpPermissionGranted()
-        engine.setAdbDumpGranted(granted)
-        if (granted) EqualizerForegroundService.triggerAdbScan(app)
-    }
-
     fun copyLeftToRight() = repository.copyLeftToRight()
     fun copyRightToLeft() = repository.copyRightToLeft()
     fun swapLeftAndRight() = repository.swapLeftAndRight()
-    fun smoothCurve() = repository.smoothActiveChannelCurve()
-    fun invertGains() = repository.invertActiveChannelGains()
     fun resetFlat(target: TargetChannel = TargetChannel.BOTH) = repository.resetFlat(target)
 
     fun applyPreset(preset: StereoPreset) = repository.applyPreset(preset)
     fun saveCustomPreset(name: String) = repository.saveCustomPreset(name)
     fun deletePreset(id: String) = repository.deletePreset(id)
     fun deleteAllBuiltInPresets() = repository.deleteAllBuiltInPresets()
-    fun deleteCustomPreset(id: String) = repository.deletePreset(id)
+
     fun bindPresetToCurrentDevice(presetId: String?) {
         val key = telemetry.value.outputDevice.deviceKey
         repository.bindPresetToDevice(key, presetId)
     }
 
-    fun importAutoEq(rawText: String, target: TargetChannel, label: String): String? =
-        repository.importAutoEq(rawText, target, label)
-
-    fun exportJson(): String = repository.exportCurrentPresetJson()
-    fun importJson(raw: String): Boolean = repository.importStereoPresetJson(raw)
-
-    fun toggleTestSignal() = testGenerator.togglePlayback()
-    fun stopTestSignal() = testGenerator.stop()
-    fun setTestSignalType(type: TestSignalType) = testGenerator.setSignalType(type)
-    fun setTestRoutingMode(mode: TestRoutingMode) = testGenerator.setRoutingMode(mode)
-
     override fun onCleared() {
         rtaAnalyzer.stop()
-        testGenerator.stop()
         super.onCleared()
     }
 }

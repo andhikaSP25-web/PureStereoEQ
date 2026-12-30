@@ -1,11 +1,14 @@
 package com.purestereo.eq
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.audiofx.AudioEffect
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -18,6 +21,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -25,13 +29,14 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Equalizer
-import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -44,14 +49,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import com.purestereo.eq.ui.EqViewModel
 import com.purestereo.eq.ui.screens.EqualizerMainScreen
 import com.purestereo.eq.ui.screens.PresetsAndSettingsScreen
-import com.purestereo.eq.ui.screens.SessionsAndStereoTestScreen
 import com.purestereo.eq.ui.theme.PowerAmoledColors
 import com.purestereo.eq.ui.theme.PureStereoTheme
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -90,6 +98,9 @@ class MainActivity : ComponentActivity() {
                     viewModel = viewModel,
                     onRequestRtaPermission = {
                         rtaPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    },
+                    onRequestBatteryUnrestricted = {
+                        requestIgnoreBatteryOptimizations()
                     }
                 )
             }
@@ -98,12 +109,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        viewModel.ensureEngineServiceStarted()
         viewModel.startRtaIfEnabled()
     }
 
     override fun onResume() {
         super.onResume()
-        viewModel.refreshAdbDumpStatusAndScan()
+        viewModel.refreshBatteryStatus()
+        lifecycleScope.launch {
+            viewModel.scanAudioSessions()
+        }
         viewModel.startRtaIfEnabled()
     }
 
@@ -115,6 +130,23 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         captureControlPanelAudioSession(intent)
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun requestIgnoreBatteryOptimizations() {
+        if (viewModel.refreshBatteryStatus()) return
+        try {
+            val directIntent = Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(directIntent)
+        } catch (_: Throwable) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private fun captureControlPanelAudioSession(intent: Intent?) {
@@ -161,7 +193,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun PureStereoRootApp(
     viewModel: EqViewModel,
-    onRequestRtaPermission: () -> Unit
+    onRequestRtaPermission: () -> Unit,
+    onRequestBatteryUnrestricted: () -> Unit
 ) {
     val eqState by viewModel.eqState.collectAsState()
     val telemetry by viewModel.telemetry.collectAsState()
@@ -169,13 +202,10 @@ private fun PureStereoRootApp(
     val rtaSnapshot by viewModel.rtaSnapshot.collectAsState()
     val allPresets by viewModel.allPresets.collectAsState()
     val deviceBindings by viewModel.deviceBindings.collectAsState()
-    val testSignalState by viewModel.testSignalState.collectAsState()
-    val detectedPlayers by viewModel.detectedPlayers.collectAsState()
-    val serviceRunning by viewModel.serviceRunning.collectAsState()
+    val batteryUnrestricted by viewModel.batteryUnrestricted.collectAsState()
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
 
-    // Re-attach Live RTA Visualizer cleanly whenever primary active session changes
     LaunchedEffect(telemetry.primarySessionId, eqState.liveSpectrumEnabled) {
         viewModel.startRtaIfEnabled()
     }
@@ -195,28 +225,23 @@ private fun PureStereoRootApp(
                     rtaSnapshot = rtaSnapshot,
                     presets = allPresets,
                     viewModel = viewModel,
-                    onJumpToSessions = { selectedTab = 1 },
+                    onJumpToSettings = { selectedTab = 1 },
                     onRequestRtaPermission = onRequestRtaPermission
-                )
-                1 -> SessionsAndStereoTestScreen(
-                    state = eqState,
-                    telemetry = telemetry,
-                    testState = testSignalState,
-                    detectedPlayers = detectedPlayers,
-                    serviceRunning = serviceRunning,
-                    presets = allPresets,
-                    deviceBindings = deviceBindings,
-                    viewModel = viewModel
                 )
                 else -> PresetsAndSettingsScreen(
                     state = eqState,
-                    viewModel = viewModel
+                    telemetry = telemetry,
+                    presets = allPresets,
+                    deviceBindings = deviceBindings,
+                    batteryUnrestricted = batteryUnrestricted,
+                    viewModel = viewModel,
+                    onRequestBatteryUnrestricted = onRequestBatteryUnrestricted
                 )
             }
         }
 
         PowerampBottomNavDock(
-            selectedTab = selectedTab,
+            selectedTab = selectedTab.coerceIn(0, 1),
             onSelectTab = { selectedTab = it }
         )
     }
@@ -229,16 +254,15 @@ private fun PowerampBottomNavDock(
 ) {
     val items: List<Pair<ImageVector, String>> = listOf(
         Icons.Default.Equalizer to "Equalizer",
-        Icons.Default.Tune to "Stereo & Sessions",
-        Icons.Default.Menu to "Presets & DSP"
+        Icons.Default.Tune to "Pengaturan"
     )
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 6.dp)
-            .height(48.dp)
-            .clip(RoundedCornerShape(24.dp))
+            .height(46.dp)
+            .clip(RoundedCornerShape(23.dp))
             .background(PowerAmoledColors.SurfaceCard)
     ) {
         Row(
@@ -246,23 +270,31 @@ private fun PowerampBottomNavDock(
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            items.forEachIndexed { index, (icon, desc) ->
+            items.forEachIndexed { index, (icon, label) ->
                 val active = selectedTab == index
-                Box(
+                Row(
                     modifier = Modifier
                         .weight(1f)
-                        .height(40.dp)
-                        .padding(horizontal = 8.dp)
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(if (active) Color.White.copy(alpha = 0.08f) else Color.Transparent)
+                        .height(38.dp)
+                        .padding(horizontal = 6.dp)
+                        .clip(RoundedCornerShape(19.dp))
+                        .background(if (active) Color.White.copy(alpha = 0.09f) else Color.Transparent)
                         .clickable { onSelectTab(index) },
-                    contentAlignment = Alignment.Center
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         imageVector = icon,
-                        contentDescription = desc,
+                        contentDescription = label,
                         tint = if (active) Color.White else PowerAmoledColors.TextMuted,
-                        modifier = Modifier.size(24.dp)
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = label,
+                        color = if (active) Color.White else PowerAmoledColors.TextMuted,
+                        fontSize = 12.sp,
+                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
                     )
                 }
             }

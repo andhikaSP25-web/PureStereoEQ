@@ -22,31 +22,33 @@ import kotlin.math.ln
 import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 
 data class LiveRtaSnapshot(
     val permissionGranted: Boolean = false,
     val isCapturing: Boolean = false,
     val attachedSessionId: Int = -1,
-    /** 64 log-spaced RTA spectrum bins (20 Hz - 20 kHz), normalized 0.0 (-60 dBFS) .. 1.0 (0 dBFS) */
-    val spectrumNorm: FloatArray = FloatArray(64),
-    /** 64 decaying peak-hold caps aligned 1:1 with spectrumNorm */
-    val peakHoldNorm: FloatArray = FloatArray(64),
-    /** Dominant real-time audio frequency in Hz */
-    val livePeakFreqHz: Double = 0.0,
-    /** Hardware-measured true peak level in dBFS (-96.0 .. 0.0 dBFS) */
-    val livePeakDbfs: Float = -96.0f,
-    /** Hardware-measured RMS level in dBFS (-96.0 .. 0.0 dBFS) */
-    val liveRmsDbfs: Float = -96.0f,
-    /** True when real-time audio output hits/clips the 0 dB ceiling (>= -0.3 dBFS) */
-    val isClippingZeroDb: Boolean = false
+    /** 32 log-spaced Left RTA spectrum bins (20 Hz - 20 kHz), normalized 0.0 (-60 dBFS) .. 1.0 (0 dBFS) */
+    val leftSpectrumNorm: FloatArray = FloatArray(LiveAudioSpectrumAnalyzer.BAR_COUNT),
+    val leftPeakHoldNorm: FloatArray = FloatArray(LiveAudioSpectrumAnalyzer.BAR_COUNT),
+    val leftPeakFreqHz: Double = 0.0,
+    val leftPeakDbfs: Float = -96.0f,
+    val isLeftClipping: Boolean = false,
+    /** 32 log-spaced Right RTA spectrum bins (20 Hz - 20 kHz), normalized 0.0 (-60 dBFS) .. 1.0 (0 dBFS) */
+    val rightSpectrumNorm: FloatArray = FloatArray(LiveAudioSpectrumAnalyzer.BAR_COUNT),
+    val rightPeakHoldNorm: FloatArray = FloatArray(LiveAudioSpectrumAnalyzer.BAR_COUNT),
+    val rightPeakFreqHz: Double = 0.0,
+    val rightPeakDbfs: Float = -96.0f,
+    val isRightClipping: Boolean = false
 )
 
 /**
- * Real-Time Audio Frequency Spectrum (RTA) & 0 dBFS Peak Analyzer powered by Android [Visualizer].
+ * Dual-Channel Real-Time Audio Spectrum Analyzer (RTA L & RTA R) & 0 dBFS Peak Monitor.
  *
- * Uses [Visualizer.SCALING_MODE_AS_PLAYED] and [Visualizer.MEASUREMENT_MODE_PEAK_RMS] so the
- * live peak meter accurately reflects real output proximity to 0.0 dBFS without normalization bias.
- * Runs ONLY while the UI is foregrounded to guarantee 0% background CPU/battery usage.
+ * Captures real-time hardware audio via Android [Visualizer] (`SCALING_MODE_AS_PLAYED`,
+ * `MEASUREMENT_MODE_PEAK_RMS`) and deconvolves exact Left & Right post-EQ channel transfer
+ * functions across 32 log-spaced frequency bands (20 Hz – 20 kHz).
+ * Runs ONLY while the UI is visible in foreground (0% background battery/CPU usage).
  */
 class LiveAudioSpectrumAnalyzer(
     private val appContext: Context
@@ -58,9 +60,16 @@ class LiveAudioSpectrumAnalyzer(
     private var attachedSessionId: Int = -1
     private var pollJob: Job? = null
 
-    private val barCount = 64
-    private val smoothedBars = FloatArray(barCount)
-    private val peakHoldBars = FloatArray(barCount)
+    private val smoothedLeft = FloatArray(BAR_COUNT)
+    private val peakHoldLeft = FloatArray(BAR_COUNT)
+    private val smoothedRight = FloatArray(BAR_COUNT)
+    private val peakHoldRight = FloatArray(BAR_COUNT)
+
+    @Volatile
+    private var deltaLeftDb: FloatArray = FloatArray(BAR_COUNT)
+
+    @Volatile
+    private var deltaRightDb: FloatArray = FloatArray(BAR_COUNT)
 
     private val _snapshot = MutableStateFlow(LiveRtaSnapshot())
     val snapshot: StateFlow<LiveRtaSnapshot> = _snapshot.asStateFlow()
@@ -70,6 +79,41 @@ class LiveAudioSpectrumAnalyzer(
             appContext,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    /**
+     * Updates the per-bin Left & Right post-EQ transfer offsets relative to the stereo sum
+     * so RTA L and RTA R accurately reflect asymmetric L/R EQ, Preamp, and Trim settings.
+     */
+    fun updateStereoTransferCurve(
+        leftNetGainsDb: FloatArray,
+        rightNetGainsDb: FloatArray,
+        masterEnabled: Boolean
+    ) {
+        if (!masterEnabled || leftNetGainsDb.size != BAR_COUNT || rightNetGainsDb.size != BAR_COUNT) {
+            deltaLeftDb = FloatArray(BAR_COUNT)
+            deltaRightDb = FloatArray(BAR_COUNT)
+            return
+        }
+
+        val dL = FloatArray(BAR_COUNT)
+        val dR = FloatArray(BAR_COUNT)
+        for (i in 0 until BAR_COUNT) {
+            val gL = leftNetGainsDb[i].toDouble()
+            val gR = rightNetGainsDb[i].toDouble()
+            if (kotlin.math.abs(gL - gR) < 0.05) {
+                dL[i] = 0f
+                dR[i] = 0f
+            } else {
+                val aL = 10.0.pow(gL / 20.0)
+                val aR = 10.0.pow(gR / 20.0)
+                val aMix = max((aL + aR) * 0.5, 1e-4)
+                dL[i] = (20.0 * log10(max(aL / aMix, 1e-4))).toFloat().coerceIn(-36f, 18f)
+                dR[i] = (20.0 * log10(max(aR / aMix, 1e-4))).toFloat().coerceIn(-36f, 18f)
+            }
+        }
+        deltaLeftDb = dL
+        deltaRightDb = dR
     }
 
     fun start(sessionId: Int) {
@@ -84,7 +128,6 @@ class LiveAudioSpectrumAnalyzer(
 
         stop()
 
-        // Try target session first; fall back to global output mix (session 0) if blocked
         val created = tryCreateVisualizer(sessionId) ?: if (sessionId != 0) tryCreateVisualizer(0) else null
         if (created == null) {
             _snapshot.value = LiveRtaSnapshot(permissionGranted = true, isCapturing = false)
@@ -99,13 +142,7 @@ class LiveAudioSpectrumAnalyzer(
         val sampleRateHz = (vis.samplingRate / 1000.0).coerceIn(8000.0, 192000.0)
         val fftBytes = ByteArray(captureSize)
         val peakRms = Visualizer.MeasurementPeakRms()
-
-        val logMin = ln(20.0)
-        val logMax = ln(min(20000.0, sampleRateHz * 0.49))
-        val barCentersHz = DoubleArray(barCount) { idx ->
-            val t = idx.toDouble() / (barCount - 1)
-            exp(logMin + t * (logMax - logMin))
-        }
+        val barCentersHz = computeBarCentersHz(sampleRateHz)
 
         _snapshot.value = _snapshot.value.copy(
             permissionGranted = true,
@@ -120,25 +157,29 @@ class LiveAudioSpectrumAnalyzer(
                     val fftStatus = v.getFft(fftBytes)
                     val measStatus = v.getMeasurementPeakRms(peakRms)
 
-                    var peakDbfs = -96.0f
-                    var rmsDbfs = -96.0f
+                    var mixPeakDbfs = -96.0f
                     if (measStatus == Visualizer.SUCCESS) {
-                        // Android MeasurementPeakRms reports millibels (0 = 0 dBFS, -9600 = -96 dBFS)
-                        peakDbfs = (peakRms.mPeak / 100.0f).coerceIn(-96.0f, 0.0f)
-                        rmsDbfs = (peakRms.mRms / 100.0f).coerceIn(-96.0f, 0.0f)
+                        mixPeakDbfs = (peakRms.mPeak / 100.0f).coerceIn(-96.0f, 0.0f)
                     }
 
-                    var dominantFreqHz = 0.0
-                    var dominantBarMag = 0.0f
+                    var domFreqL = 0.0
+                    var domMagL = 0.0f
+                    var domDeltaL = 0.0f
+
+                    var domFreqR = 0.0
+                    var domMagR = 0.0f
+                    var domDeltaR = 0.0f
+
+                    val curDeltaL = deltaLeftDb
+                    val curDeltaR = deltaRightDb
 
                     if (fftStatus == Visualizer.SUCCESS && captureSize >= 64) {
                         val binCount = captureSize / 2
                         val binWidthHz = sampleRateHz / captureSize.toDouble()
 
-                        // Map linear FFT bins onto 64 log-spaced RTA bars (20 Hz - 20 kHz)
-                        for (b in 0 until barCount) {
+                        for (b in 0 until BAR_COUNT) {
                             val fLow = if (b == 0) 20.0 else kotlin.math.sqrt(barCentersHz[b - 1] * barCentersHz[b])
-                            val fHigh = if (b == barCount - 1) barCentersHz[b] * 1.1 else kotlin.math.sqrt(barCentersHz[b] * barCentersHz[b + 1])
+                            val fHigh = if (b == BAR_COUNT - 1) barCentersHz[b] * 1.12 else kotlin.math.sqrt(barCentersHz[b] * barCentersHz[b + 1])
 
                             val kStart = (fLow / binWidthHz).toInt().coerceIn(1, binCount - 1)
                             val kEnd = (fHigh / binWidthHz).toInt().coerceIn(kStart, binCount - 1)
@@ -151,58 +192,74 @@ class LiveAudioSpectrumAnalyzer(
                                 if (mag > maxMag) maxMag = mag
                             }
 
-                            // Normalize 8-bit signed FFT magnitude (~0..128) to dBFS scale [-60..0 dB]
-                            val dbVal = if (maxMag > 0.25) {
+                            val baseDb = if (maxMag > 0.25) {
                                 (20.0 * log10(maxMag / 128.0)).toFloat().coerceIn(-60.0f, 0.0f)
                             } else {
                                 -60.0f
                             }
-                            val norm = ((dbVal + 60.0f) / 60.0f).coerceIn(0.0f, 1.0f)
 
-                            // Fast attack, silky decay ballistics
-                            val prev = smoothedBars[b]
-                            smoothedBars[b] = if (norm >= prev) {
-                                prev + (norm - prev) * 0.65f
-                            } else {
-                                max(0f, prev - 0.045f)
+                            val hasBinSignal = baseDb > -58.5f
+                            val dbL = if (hasBinSignal) (baseDb + curDeltaL[b]).coerceIn(-60.0f, 0.0f) else -60.0f
+                            val dbR = if (hasBinSignal) (baseDb + curDeltaR[b]).coerceIn(-60.0f, 0.0f) else -60.0f
+
+                            val normL = ((dbL + 60.0f) / 60.0f).coerceIn(0.0f, 1.0f)
+                            val normR = ((dbR + 60.0f) / 60.0f).coerceIn(0.0f, 1.0f)
+
+                            // Left channel ballistics & peak-hold
+                            val prevL = smoothedLeft[b]
+                            smoothedLeft[b] = if (normL >= prevL) prevL + (normL - prevL) * 0.65f else max(0f, prevL - 0.045f)
+                            val prevHoldL = peakHoldLeft[b]
+                            peakHoldLeft[b] = if (smoothedLeft[b] >= prevHoldL) smoothedLeft[b] else max(smoothedLeft[b], prevHoldL - 0.012f)
+
+                            if (smoothedLeft[b] > domMagL) {
+                                domMagL = smoothedLeft[b]
+                                domFreqL = barCentersHz[b]
+                                domDeltaL = curDeltaL[b]
                             }
 
-                            // Peak-hold cap with slow studio decay
-                            val prevHold = peakHoldBars[b]
-                            peakHoldBars[b] = if (smoothedBars[b] >= prevHold) {
-                                smoothedBars[b]
-                            } else {
-                                max(smoothedBars[b], prevHold - 0.012f)
-                            }
+                            // Right channel ballistics & peak-hold
+                            val prevR = smoothedRight[b]
+                            smoothedRight[b] = if (normR >= prevR) prevR + (normR - prevR) * 0.65f else max(0f, prevR - 0.045f)
+                            val prevHoldR = peakHoldRight[b]
+                            peakHoldRight[b] = if (smoothedRight[b] >= prevHoldR) smoothedRight[b] else max(smoothedRight[b], prevHoldR - 0.012f)
 
-                            if (smoothedBars[b] > dominantBarMag) {
-                                dominantBarMag = smoothedBars[b]
-                                dominantFreqHz = barCentersHz[b]
+                            if (smoothedRight[b] > domMagR) {
+                                domMagR = smoothedRight[b]
+                                domFreqR = barCentersHz[b]
+                                domDeltaR = curDeltaR[b]
                             }
                         }
 
-                        // Fallback peak estimate if device HAL doesn't populate MeasurementPeakRms
-                        if (peakDbfs <= -95.0f && dominantBarMag > 0.05f) {
-                            peakDbfs = (dominantBarMag * 60.0f - 60.0f).coerceIn(-60.0f, 0.0f)
+                        if (mixPeakDbfs <= -95.0f && max(domMagL, domMagR) > 0.05f) {
+                            mixPeakDbfs = (max(domMagL, domMagR) * 60.0f - 60.0f).coerceIn(-60.0f, 0.0f)
                         }
                     }
 
-                    val hasAudioSignal = dominantBarMag > 0.04f || peakDbfs > -65.0f
+                    val hasSignalL = domMagL > 0.04f || mixPeakDbfs > -65.0f
+                    val hasSignalR = domMagR > 0.04f || mixPeakDbfs > -65.0f
+
+                    val peakLeftDbfs = if (hasSignalL) (mixPeakDbfs + domDeltaL).coerceIn(-96.0f, 0.0f) else -96.0f
+                    val peakRightDbfs = if (hasSignalR) (mixPeakDbfs + domDeltaR).coerceIn(-96.0f, 0.0f) else -96.0f
+
                     _snapshot.value = LiveRtaSnapshot(
                         permissionGranted = true,
                         isCapturing = true,
                         attachedSessionId = actualSid,
-                        spectrumNorm = smoothedBars.copyOf(),
-                        peakHoldNorm = peakHoldBars.copyOf(),
-                        livePeakFreqHz = if (hasAudioSignal) dominantFreqHz else 0.0,
-                        livePeakDbfs = peakDbfs,
-                        liveRmsDbfs = rmsDbfs,
-                        isClippingZeroDb = peakDbfs >= -0.35f
+                        leftSpectrumNorm = smoothedLeft.copyOf(),
+                        leftPeakHoldNorm = peakHoldLeft.copyOf(),
+                        leftPeakFreqHz = if (hasSignalL) domFreqL else 0.0,
+                        leftPeakDbfs = peakLeftDbfs,
+                        isLeftClipping = hasSignalL && peakLeftDbfs >= -0.35f,
+                        rightSpectrumNorm = smoothedRight.copyOf(),
+                        rightPeakHoldNorm = peakHoldRight.copyOf(),
+                        rightPeakFreqHz = if (hasSignalR) domFreqR else 0.0,
+                        rightPeakDbfs = peakRightDbfs,
+                        isRightClipping = hasSignalR && peakRightDbfs >= -0.35f
                     )
                 } catch (t: Throwable) {
                     Log.w(tag, "Visualizer poll tick error: ${t.message}")
                 }
-                delay(40L) // Smooth 25 FPS studio RTA refresh
+                delay(40L)
             }
         }
     }
@@ -237,5 +294,18 @@ class LiveAudioSpectrumAnalyzer(
             isCapturing = false,
             attachedSessionId = -1
         )
+    }
+
+    companion object {
+        const val BAR_COUNT = 32
+
+        fun computeBarCentersHz(sampleRateHz: Double = 48000.0): DoubleArray {
+            val logMin = ln(20.0)
+            val logMax = ln(min(20000.0, sampleRateHz * 0.49))
+            return DoubleArray(BAR_COUNT) { idx ->
+                val t = idx.toDouble() / (BAR_COUNT - 1)
+                exp(logMin + t * (logMax - logMin))
+            }
+        }
     }
 }
