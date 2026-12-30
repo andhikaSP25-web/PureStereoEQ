@@ -41,9 +41,9 @@ enum class GraphicBandCount(
     val label: String,
     val baseQ: Double
 ) {
-    BANDS_10(10, "10 Band", 1.414),
-    BANDS_15(15, "15 Band", 2.145),
-    BANDS_31(31, "31 Band", 4.318);
+    BANDS_10(10, "10 Band", 0.90),
+    BANDS_15(15, "15 Band", 1.40),
+    BANDS_31(31, "31 Band", 2.80);
 
     fun frequencies(): List<Double> = when (this) {
         BANDS_10 -> ISO_10_FREQS

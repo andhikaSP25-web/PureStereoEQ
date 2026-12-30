@@ -94,10 +94,22 @@ class EqRepository(
     }
 
     private fun sanitizeProfile(profile: ChannelProfile): ChannelProfile {
+        val canonicalQ = when (profile.graphicBands.size) {
+            GraphicBandCount.BANDS_10.count -> GraphicBandCount.BANDS_10.baseQ
+            GraphicBandCount.BANDS_15.count -> GraphicBandCount.BANDS_15.baseQ
+            GraphicBandCount.BANDS_31.count -> GraphicBandCount.BANDS_31.baseQ
+            else -> null
+        }
+        val upgradedBands = if (canonicalQ != null) {
+            profile.graphicBands.map { b -> if (b.q == canonicalQ) b else b.copy(q = canonicalQ) }
+        } else {
+            profile.graphicBands
+        }
         return profile.copy(
             trimDb = (kotlin.math.round(profile.trimDb * 10.0) / 10.0).coerceIn(ChannelProfile.VOL_MIN_DB, 0.0),
             bassToneDb = (kotlin.math.round(profile.bassToneDb * 10.0) / 10.0).coerceIn(0.0, 12.0),
-            trebleToneDb = 0.0
+            trebleToneDb = 0.0,
+            graphicBands = upgradedBands
         )
     }
 

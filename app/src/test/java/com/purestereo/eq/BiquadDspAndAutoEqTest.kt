@@ -254,23 +254,134 @@ class BiquadDspAndAutoEqTest {
     }
 
     @Test
-    fun palette36HasThirtySixDistinctNonRedColorsAndClampsSafely() {
+    fun palette36HasThirtySixStandardRecognizableColorsAndClampsSafely() {
         val palette = com.purestereo.eq.ui.theme.PowerAmoledColors.Palette36
-        val clipRed = com.purestereo.eq.ui.theme.PowerAmoledColors.ClipRed
         assertEquals(36, palette.size)
         assertEquals(36, palette.map { it.name }.distinct().size)
         // Verify safe index clamping
         assertEquals(palette.first().color, com.purestereo.eq.ui.theme.PowerAmoledColors.paletteColor(-5))
         assertEquals(palette.last().color, com.purestereo.eq.ui.theme.PowerAmoledColors.paletteColor(99))
 
-        // Verify none of the 36 colors is visually close to ClipRed (#FF1744: R=1.0, G=0.09, B=0.27)
-        for (swatch in palette) {
-            val dr = swatch.color.red - clipRed.red
-            val dg = swatch.color.green - clipRed.green
-            val db = swatch.color.blue - clipRed.blue
-            val dist = kotlin.math.sqrt((dr * dr + dg * dg + db * db).toDouble())
-            assertTrue("Swatch ${swatch.name} too close to ClipRed (dist=$dist)", dist > 0.35)
+        // Verify essential everyday Indonesian standard colors are present
+        val names = palette.map { it.name }.toSet()
+        val requiredStandard = listOf("Merah", "Kuning", "Hijau", "Biru", "Coklat", "Oranye", "Ungu", "Pink", "Putih", "Abu-Abu")
+        for (req in requiredStandard) {
+            assertTrue("Expected standard color '$req' in Palette36", req in names)
         }
+    }
+
+    @Test
+    fun upgradedStandardBandModesDeliverStrongCascadePunchWithLowRipple() {
+        // 31-band (Q=2.80): 3 adjacent sub-bass bands at +10 dB must sum boldly > +17.0 dB
+        val bands31 = GraphicBandCount.BANDS_31.frequencies().mapIndexed { idx, f ->
+            val g = if (f in listOf(25.0, 31.5, 40.0)) 10.0 else 0.0
+            EqBand(idx, f, g, GraphicBandCount.BANDS_31.baseQ, FilterType.PEAKING, true)
+        }
+        val eval31 = BiquadDspMath.createChannelEvaluator(
+            ChannelProfile(graphicBands = bands31),
+            EqMode.GRAPHIC,
+            EqTopology.CASCADE,
+            48000.0,
+            1.0
+        )
+        assertTrue("Expected strong 31-band cascade sum > 17.0 dB, got ${eval31(31.5)}", eval31(31.5) > 17.0)
+
+        // 15-band (Q=1.40): 2 adjacent bands (40, 63 Hz) at +10 dB sum > +13.5 dB smoothly across midpoint
+        val bands15 = GraphicBandCount.BANDS_15.frequencies().mapIndexed { idx, f ->
+            val g = if (f in listOf(40.0, 63.0)) 10.0 else 0.0
+            EqBand(idx, f, g, GraphicBandCount.BANDS_15.baseQ, FilterType.PEAKING, true)
+        }
+        val eval15 = BiquadDspMath.createChannelEvaluator(
+            ChannelProfile(graphicBands = bands15),
+            EqMode.GRAPHIC,
+            EqTopology.CASCADE,
+            48000.0,
+            1.0
+        )
+        assertTrue("Expected strong 15-band cascade midpoint > 13.5 dB, got ${eval15(50.0)}", eval15(50.0) > 13.5)
+
+        // 10-band (Q=0.90): 2 adjacent bands (31.5, 63 Hz) at +10 dB sum > +13.5 dB smoothly
+        val bands10 = GraphicBandCount.BANDS_10.frequencies().mapIndexed { idx, f ->
+            val g = if (f in listOf(31.5, 63.0)) 10.0 else 0.0
+            EqBand(idx, f, g, GraphicBandCount.BANDS_10.baseQ, FilterType.PEAKING, true)
+        }
+        val eval10 = BiquadDspMath.createChannelEvaluator(
+            ChannelProfile(graphicBands = bands10),
+            EqMode.GRAPHIC,
+            EqTopology.CASCADE,
+            48000.0,
+            1.0
+        )
+        assertTrue("Expected strong 10-band cascade midpoint > 13.5 dB, got ${eval10(44.5)}", eval10(44.5) > 13.5)
+
+        // Steep cliff (-24 dB @ 25 Hz next to +15 dB @ 31.5 Hz) reconstructed cleanly by 94-step solver (< 0.12 dB)
+        val cliffBands = GraphicBandCount.BANDS_31.frequencies().mapIndexed { idx, f ->
+            val g = when (f) {
+                25.0 -> -24.0
+                31.5 -> 15.0
+                40.0 -> 12.0
+                else -> 0.0
+            }
+            EqBand(idx, f, g, GraphicBandCount.BANDS_31.baseQ, FilterType.PEAKING, true)
+        }
+        val cliffProfile = ChannelProfile(graphicBands = cliffBands)
+        val (spec94, _) = BiquadDspMath.computeStereoDynamicsSpecs(
+            left = cliffProfile,
+            right = cliffProfile,
+            mode = EqMode.GRAPHIC,
+            topology = EqTopology.CASCADE,
+            smoothnessQMultiplier = 1.0,
+            autoPreampHeadroom = true,
+            headroomMarginDb = -0.5,
+            sampleRateHz = 48000.0,
+            stageMode = StageResolutionMode.TRIPLE_94
+        )
+        var maxErr94 = 0.0
+        for (j in 0 until BiquadDspMath.TRIPLE_FINE_COUNT) {
+            val combined = spec94.preEqBands[j / 3].gainDb +
+                spec94.linearMbcBands[(j + 1) / 3].gainDb +
+                spec94.postEqBands[(j + 2) / 3].gainDb
+            val err = abs(combined - spec94.fineCompositeGainsDb[j])
+            if (err > maxErr94) maxErr94 = err
+        }
+        assertTrue("Expected steep cliff 94-step error < 0.12 dB, got $maxErr94 dB", maxErr94 < 0.12)
+    }
+
+    @Test
+    fun sessionZeroPostEqRtaClipDetectionIsAccurateWithoutFalsePositives() {
+        // Global Session 0 already post-EQ: EQ net gain <= 0 dB MUST NEVER clip even at 0.0 dBFS input
+        val safeGlobal = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.evaluatePostEqBin(
+            rawInputDbfs = 0.0f,
+            netGainLeftDb = 0.0f,
+            netGainRightDb = 0.0f,
+            trueNetGainLeftDb = -1.8f,
+            trueNetGainRightDb = -6.0f,
+            isAlreadyPostEq = true
+        )
+        assertTrue(!safeGlobal.isLeftClipping && !safeGlobal.isRightClipping)
+
+        // Global Session 0 with +6 dB EQ pushing mixer into 0 dBFS ceiling (-0.2 dBFS) -> TRUE CLIP!
+        val hotGlobal = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.evaluatePostEqBin(
+            rawInputDbfs = -0.2f,
+            netGainLeftDb = 0.0f,
+            netGainRightDb = 0.0f,
+            trueNetGainLeftDb = 6.0f,
+            trueNetGainRightDb = -2.0f,
+            isAlreadyPostEq = true
+        )
+        assertTrue("Expected Left clip on Session 0 ceiling hit with +6 dB EQ", hotGlobal.isLeftClipping)
+        assertTrue("Expected Right NOT to clip when Right EQ is -2 dB", !hotGlobal.isRightClipping)
+
+        // Global Session 0 with +6 dB EQ during quiet passage (-18 dBFS) -> NO CLIP!
+        val quietGlobal = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.evaluatePostEqBin(
+            rawInputDbfs = -18.0f,
+            netGainLeftDb = 0.0f,
+            netGainRightDb = 0.0f,
+            trueNetGainLeftDb = 6.0f,
+            trueNetGainRightDb = 6.0f,
+            isAlreadyPostEq = true
+        )
+        assertTrue(!quietGlobal.isLeftClipping && !quietGlobal.isRightClipping)
     }
 
     @Test

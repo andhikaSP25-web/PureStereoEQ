@@ -77,10 +77,10 @@ class EqualizerForegroundService : Service() {
         override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
             app.engine.refreshHardwareAudioInfo()
             syncWakeLockState()
-            triggerSingleAdbScan()
-            if (!configs.isNullOrEmpty() && app.repository.state.value.masterEnabled) {
-                app.engine.updateState(app.repository.state.value)
+            if (app.repository.state.value.masterEnabled) {
+                app.engine.reinforceActiveSessions(minIntervalMs = 120L)
             }
+            triggerSingleAdbScan()
         }
     }
 
@@ -165,10 +165,15 @@ class EqualizerForegroundService : Service() {
                 val granted = app.adbTracker.isDumpPermissionGranted()
                 app.engine.setAdbDumpGranted(granted)
                 val eqState = app.repository.state.value
+                if (eqState.masterEnabled) {
+                    app.engine.reinforceActiveSessions(minIntervalMs = 2000L)
+                }
                 if (granted && eqState.masterEnabled && eqState.adbDumpTrackingEnabled) {
                     val hasAdbSession = app.engine.telemetry.value.attachedSessions.any { it.source == "ADB DUMP" }
                     if (audioManager.isMusicActive || hasAdbSession) {
-                        val active = app.adbTracker.pollActivePlaybackSessions()
+                        val active = app.adbTracker.pollActivePlaybackSessions(
+                            includeNonCallSystemApps = eqState.globalMixFallback
+                        )
                         app.engine.syncAdbDumpedSessions(active)
                     }
                 }
@@ -183,7 +188,9 @@ class EqualizerForegroundService : Service() {
             app.engine.setAdbDumpGranted(granted)
             val eqState = app.repository.state.value
             if (granted && eqState.masterEnabled && eqState.adbDumpTrackingEnabled) {
-                val active = app.adbTracker.pollActivePlaybackSessions()
+                val active = app.adbTracker.pollActivePlaybackSessions(
+                    includeNonCallSystemApps = eqState.globalMixFallback
+                )
                 app.engine.syncAdbDumpedSessions(active)
             }
         }

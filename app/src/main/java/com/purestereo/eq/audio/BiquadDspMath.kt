@@ -24,8 +24,8 @@ import kotlin.math.sqrt
  * Key audiophile guarantees:
  * 1. TRUE CASCADE TOPOLOGY (default for both Graphic ISO & Parametric PEQ):
  *    All enabled bands run as series 64-bit RBJ Biquad filters (`Σ 10·log10(|H_i(f)|^2)`) with
- *    exact ISO fractional-octave Q (10-band=1.414, 15-band=2.145, 31-band=4.318) and Nyquist
- *    high-frequency Q de-cramping — delivering bold, significant, silky Poweramp Cascade sound!
+ *    full-strength low-ripple musical Q (10-band=0.90, 15-band=1.40, 31-band=2.80) and Nyquist
+ *    high-frequency Q de-cramping — delivering bold, mature, silky Cascade sound!
  * 2. 94-STEP TRIPLE-STAGE STAGGERED SOLVER (`PreEQ 32 + Static-Linear MBC 32 + PostEQ 32`):
  *    Splits 94 fine 1/9-octave sub-bands across 3 staggered 32-band stages inside a SINGLE FFT pass
  *    (MBC ratio = 1.0 -> 0% dynamic compression!) — 100% Android 14/15/16 AIDL 32-band safe,
@@ -298,6 +298,8 @@ object BiquadDspMath {
 
     /**
      * Builds the true series 64-bit Biquad Cascade for a single channel (used for BOTH Graphic Cascade & Parametric PEQ).
+     * For Graphic mode, always applies the canonical full-strength low-ripple musical Q for the active band count
+     * (10-band=0.90, 15-band=1.40, 31-band=2.80) so saved presets and live edits have bold, mature response.
      */
     fun buildChannelCascade(
         channel: ChannelProfile,
@@ -307,9 +309,20 @@ object BiquadDspMath {
     ): List<BiquadCoeffs> {
         val bands = channel.activeBands(mode)
         val qMult = if (mode == EqMode.GRAPHIC) smoothnessQMultiplier else 1.0
+        val canonicalGraphicQ = if (mode == EqMode.GRAPHIC) {
+            when (bands.size) {
+                10 -> 0.90
+                15 -> 1.40
+                31 -> 2.80
+                else -> null
+            }
+        } else {
+            null
+        }
         val filters = ArrayList<BiquadCoeffs>(bands.size + 2)
         for (band in bands) {
-            val coeffs = designBiquad(band, sampleRateHz, qMult)
+            val effectiveBand = if (canonicalGraphicQ != null) band.copy(q = canonicalGraphicQ) else band
+            val coeffs = designBiquad(effectiveBand, sampleRateHz, qMult)
             if (coeffs !== BiquadCoeffs.IDENTITY) {
                 filters.add(coeffs)
             }
@@ -328,7 +341,7 @@ object BiquadDspMath {
         for (i in cascade.indices) {
             productMagSq *= cascade[i].magnitudeSquaredAt(freqHz, sampleRateHz)
         }
-        return (10.0 * log10(max(productMagSq, 1e-12))).coerceIn(-36.0, 32.0)
+        return (10.0 * log10(max(productMagSq, 1e-12))).coerceIn(-48.0, 42.0)
     }
 
     /**
@@ -348,7 +361,7 @@ object BiquadDspMath {
             val spline = MonotoneLogSpline.build(channel.graphicBands)
             val shelves = buildToneShelves(channel, fs)
             val evaluator: (Double) -> Double = { freqHz ->
-                (spline.evaluateAt(freqHz) + evaluateCascadeDb(shelves, freqHz, fs)).coerceIn(-36.0, 32.0)
+                (spline.evaluateAt(freqHz) + evaluateCascadeDb(shelves, freqHz, fs)).coerceIn(-48.0, 42.0)
             }
             evaluator
         } else {
@@ -426,10 +439,10 @@ object BiquadDspMath {
         val p = p0.copyOf()
         val b = b0.copyOf()
         val q = q0.copyOf()
-        val lambda = 0.001
+        val lambda = 0.0004
         val omega = 1.45
 
-        repeat(180) {
+        repeat(240) {
             // Update PreEQ[k] covering fine indices where j/3 == k
             for (k in 0 until n) {
                 var sum = lambda * p0[k]
@@ -492,17 +505,22 @@ object BiquadDspMath {
 
         val p = p0.copyOf()
         val q = q0.copyOf()
-        val lambda = 0.004
+        val lambda = 0.0005
+        val omega = 1.35
 
-        repeat(48) {
+        repeat(120) {
             for (k in 0 until n - 1) {
-                p[k] = ((targetFine[2 * k] - q[k]) + (targetFine[2 * k + 1] - q[k + 1]) + lambda * p0[k]) / (2.0 + lambda)
+                val gs = ((targetFine[2 * k] - q[k]) + (targetFine[2 * k + 1] - q[k + 1]) + lambda * p0[k]) / (2.0 + lambda)
+                p[k] = p[k] + omega * (gs - p[k])
             }
-            p[n - 1] = ((targetFine[DUAL_FINE_COUNT - 1] - q[n - 1]) + lambda * p0[n - 1]) / (1.0 + lambda)
+            val gsLastP = ((targetFine[DUAL_FINE_COUNT - 1] - q[n - 1]) + lambda * p0[n - 1]) / (1.0 + lambda)
+            p[n - 1] = p[n - 1] + omega * (gsLastP - p[n - 1])
 
-            q[0] = ((targetFine[0] - p[0]) + lambda * q0[0]) / (1.0 + lambda)
+            val gsQ0 = ((targetFine[0] - p[0]) + lambda * q0[0]) / (1.0 + lambda)
+            q[0] = q[0] + omega * (gsQ0 - q[0])
             for (k in 1 until n) {
-                q[k] = ((targetFine[2 * k - 1] - p[k - 1]) + (targetFine[2 * k] - p[k]) + lambda * q0[k]) / (2.0 + lambda)
+                val gs = ((targetFine[2 * k - 1] - p[k - 1]) + (targetFine[2 * k] - p[k]) + lambda * q0[k]) / (2.0 + lambda)
+                q[k] = q[k] + omega * (gs - q[k])
             }
         }
 

@@ -25,8 +25,7 @@ object PowerAmoledColors {
     val TextMuted = Color(0xFF686873)
 
     /**
-     * Strictly reserved ONLY for Clipping (> 0 dBFS) and Over-0dB curve warnings.
-     * None of the 12 user-selectable palette colors use red or red-orange.
+     * Dedicated highlight color for Clipping (> 0 dBFS) and Over-0dB curve warnings.
      */
     val ClipRed = Color(0xFFFF1744)
     val HeadroomWarnYellow = Color(0xFFFFEA00)
@@ -42,49 +41,49 @@ object PowerAmoledColors {
     val GainHighOrange = Color(0xFFFFAB00)
 
     /**
-     * 36 distinct, high-contrast AMOLED colors (common + aesthetic) — deliberately zero red hues
-     * so [ClipRed] (> 0 dB / CLIP!) never clashes. Indices 0..11 match v3.2.x defaults identically.
+     * 36 standard, universally recognized colors (Merah, Kuning, Hijau, Biru, Coklat, Oranye,
+     * Ungu, Pink, Putih, Abu-Abu, dll.) with clean light/medium/dark variations for AMOLED displays.
      */
     val Palette36: List<SwatchColorOption> = listOf(
-        // 0..11: Classic v3.2 palette (preserved identically for existing users)
-        SwatchColorOption(0, "Cyan", Color(0xFF00E5FF)),
+        // 0..11: Warna Standar Utama (terlihat langsung di baris awal & serasi dengan default)
+        SwatchColorOption(0, "Biru Muda", Color(0xFF00E5FF)),
         SwatchColorOption(1, "Biru", Color(0xFF2979FF)),
-        SwatchColorOption(2, "Indigo", Color(0xFF651FFF)),
-        SwatchColorOption(3, "Ungu", Color(0xFFD500F9)),
-        SwatchColorOption(4, "Magenta", Color(0xFFF500A3)),
-        SwatchColorOption(5, "Zamrud", Color(0xFF00E676)),
-        SwatchColorOption(6, "Hijau Neon", Color(0xFF76FF03)),
-        SwatchColorOption(7, "Toska", Color(0xFF1DE9B6)),
-        SwatchColorOption(8, "Akuamarin", Color(0xFF00B8D4)),
+        SwatchColorOption(2, "Biru Tua", Color(0xFF1E40AF)),
+        SwatchColorOption(3, "Ungu", Color(0xFF9C27B0)),
+        SwatchColorOption(4, "Pink", Color(0xFFFF4081)),
+        SwatchColorOption(5, "Hijau", Color(0xFF00E676)),
+        SwatchColorOption(6, "Hijau Terang", Color(0xFF76FF03)),
+        SwatchColorOption(7, "Hijau Toska", Color(0xFF1DE9B6)),
+        SwatchColorOption(8, "Merah", Color(0xFFFF3B30)),
         SwatchColorOption(9, "Kuning", Color(0xFFFFD600)),
-        SwatchColorOption(10, "Amber", Color(0xFFFFAB00)),
-        SwatchColorOption(11, "Perak", Color(0xFFECEFF1)),
-        // 12..23: Warna Umum Populer
-        SwatchColorOption(12, "Putih", Color(0xFFFFFFFF)),
-        SwatchColorOption(13, "Abu Terang", Color(0xFFB0BEC5)),
-        SwatchColorOption(14, "Biru Langit", Color(0xFF40C4FF)),
-        SwatchColorOption(15, "Biru Laut", Color(0xFF0288D1)),
-        SwatchColorOption(16, "Kobalt", Color(0xFF3D5AFE)),
-        SwatchColorOption(17, "Hijau Daun", Color(0xFF4CAF50)),
-        SwatchColorOption(18, "Hijau Limau", Color(0xFFAEEA00)),
-        SwatchColorOption(19, "Kuning Lemon", Color(0xFFFFEE58)),
-        SwatchColorOption(20, "Emas", Color(0xFFFFC107)),
-        SwatchColorOption(21, "Oranye", Color(0xFFFF9100)),
-        SwatchColorOption(22, "Pink Pastel", Color(0xFFF48FB1)),
-        SwatchColorOption(23, "Ungu Tua", Color(0xFF7C4DFF)),
-        // 24..35: Warna Menarik / Estetik AMOLED
-        SwatchColorOption(24, "Es Biru", Color(0xFF80D8FF)),
-        SwatchColorOption(25, "Mint", Color(0xFF69F0AE)),
-        SwatchColorOption(26, "Jade", Color(0xFF00C853)),
-        SwatchColorOption(27, "Teal", Color(0xFF009688)),
-        SwatchColorOption(28, "Safir", Color(0xFF304FFE)),
-        SwatchColorOption(29, "Periwinkle", Color(0xFF8C9EFF)),
-        SwatchColorOption(30, "Lavender", Color(0xFFB388FF)),
-        SwatchColorOption(31, "Lilac", Color(0xFFEA80FC)),
-        SwatchColorOption(32, "Orkid", Color(0xFFCE93D8)),
-        SwatchColorOption(33, "Pistachio", Color(0xFFC6FF00)),
-        SwatchColorOption(34, "Champagne", Color(0xFFFFE082)),
-        SwatchColorOption(35, "Aprikot", Color(0xFFFFB74D))
+        SwatchColorOption(10, "Oranye", Color(0xFFFF9800)),
+        SwatchColorOption(11, "Putih", Color(0xFFFFFFFF)),
+        // 12..23: Warna Standar Populer (Merah, Oranye, Kuning, Emas, Coklat, Krem, Abu-Abu)
+        SwatchColorOption(12, "Merah Muda", Color(0xFFFF80AB)),
+        SwatchColorOption(13, "Merah Tua", Color(0xFFC62828)),
+        SwatchColorOption(14, "Oranye Muda", Color(0xFFFFB74D)),
+        SwatchColorOption(15, "Oranye Tua", Color(0xFFE65100)),
+        SwatchColorOption(16, "Kuning Muda", Color(0xFFFFF176)),
+        SwatchColorOption(17, "Kuning Emas", Color(0xFFFFC107)),
+        SwatchColorOption(18, "Coklat Muda", Color(0xFFBCAAA4)),
+        SwatchColorOption(19, "Coklat", Color(0xFF8D6E63)),
+        SwatchColorOption(20, "Coklat Tua", Color(0xFF5D4037)),
+        SwatchColorOption(21, "Krem", Color(0xFFFFE0B2)),
+        SwatchColorOption(22, "Abu Muda", Color(0xFFCFD8DC)),
+        SwatchColorOption(23, "Abu-Abu", Color(0xFF90A4AE)),
+        // 24..35: Variasi Biru, Hijau, Ungu, Pink & Perak yang Umum Dikenal
+        SwatchColorOption(24, "Biru Langit", Color(0xFF40C4FF)),
+        SwatchColorOption(25, "Biru Laut", Color(0xFF0288D1)),
+        SwatchColorOption(26, "Biru Dongker", Color(0xFF303F9F)),
+        SwatchColorOption(27, "Hijau Muda", Color(0xFFAEEA00)),
+        SwatchColorOption(28, "Hijau Daun", Color(0xFF4CAF50)),
+        SwatchColorOption(29, "Hijau Tua", Color(0xFF2E7D32)),
+        SwatchColorOption(30, "Ungu Muda", Color(0xFFCE93D8)),
+        SwatchColorOption(31, "Ungu Terang", Color(0xFFD500F9)),
+        SwatchColorOption(32, "Ungu Tua", Color(0xFF6A1B9A)),
+        SwatchColorOption(33, "Pink Muda", Color(0xFFF8BBD0)),
+        SwatchColorOption(34, "Pink Tua", Color(0xFFC2185B)),
+        SwatchColorOption(35, "Perak", Color(0xFFECEFF1))
     )
 
     val PALETTE_LAST_INDEX: Int get() = Palette36.lastIndex

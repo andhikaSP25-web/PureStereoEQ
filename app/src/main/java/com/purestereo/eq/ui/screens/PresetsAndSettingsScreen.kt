@@ -167,7 +167,7 @@ fun PresetsAndSettingsScreen(
 
             SettingToggleRow(
                 title = "Output Global",
-                subtitle = "Proses suara otomatis saat pemutar musik tidak mengirim sesi khusus.",
+                subtitle = "Proses seluruh suara HP (semua aplikasi, game & notifikasi) agar volume stabil tanpa lonjakan.",
                 checked = state.globalMixFallback,
                 accentColor = uiAccent,
                 onToggle = { viewModel.setGlobalMixFallback(it) }
@@ -279,14 +279,20 @@ fun PresetsAndSettingsScreen(
                         val res = viewModel.scanAudioSessions()
                         isScanning = false
                         scanFeedback = when {
+                            res.globalMixActive && res.appSessions.isNotEmpty() -> {
+                                val names = res.appSessions.joinToString(", ") { it.appLabel }
+                                "Output Global aktif (semua suara & notifikasi) • Terdeteksi: $names" to true
+                            }
+                            res.globalMixActive && res.dumpPermissionGranted ->
+                                "Output Global aktif • Seluruh aplikasi & notifikasi diproses stabil." to true
+                            res.globalMixActive ->
+                                "Output Global aktif (semua suara & notifikasi HP). Izin ADB opsional untuk nama aplikasi." to true
                             !res.dumpPermissionGranted ->
-                                "Izin DUMP belum aktif. Jalankan perintah di atas terlebih dahulu." to false
+                                "Izin DUMP belum aktif. Jalankan perintah di atas atau aktifkan Output Global." to false
                             res.appSessions.isNotEmpty() -> {
                                 val names = res.appSessions.joinToString(", ") { it.appLabel }
                                 "Terdeteksi ${res.appSessions.size} sesi aktif: $names" to true
                             }
-                            res.globalMixActive ->
-                                "Izin aktif • Belum ada musik diputar (Output Global siap)." to true
                             else ->
                                 "Izin aktif • Putar lagu untuk mendeteksi sesi." to true
                         }
@@ -325,7 +331,7 @@ fun PresetsAndSettingsScreen(
             }
         }
 
-        // 2. Separate 36-Color Theme Customization (Horizontally Swipeable, Zero Red Clash!)
+        // 2. Separate 36-Color Standard Theme Customization (Horizontally Swipeable)
         SectionCard(title = "Warna Tampilan (36 Pilihan)") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -333,7 +339,7 @@ fun PresetsAndSettingsScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Geser warna ke kiri • Merah khusus peringatan Clip (> 0 dB).",
+                    text = "Geser warna ke kiri • 36 warna standar yang mudah dikenali.",
                     color = PowerAmoledColors.TextSecondary,
                     fontSize = 11.sp,
                     modifier = Modifier.weight(1f)

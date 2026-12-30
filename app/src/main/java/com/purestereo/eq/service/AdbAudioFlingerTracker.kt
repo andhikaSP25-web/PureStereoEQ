@@ -33,16 +33,18 @@ class AdbAudioFlingerTracker(
     }
 
     /**
-     * Queries AudioPolicy, AudioFlinger, and AudioService for active media playback sessions.
+     * Queries AudioPolicy, AudioFlinger, and AudioService for active playback sessions.
+     * When [includeNonCallSystemApps] is true (Output Global fallback if Session 0 is OEM-blocked),
+     * captures all non-voice-call app & notification streams while always excluding phone calls.
      */
-    fun pollActivePlaybackSessions(): List<DumpedAudioSession> {
+    fun pollActivePlaybackSessions(includeNonCallSystemApps: Boolean = false): List<DumpedAudioSession> {
         if (!isDumpPermissionGranted()) return emptyList()
 
         val found = LinkedHashMap<Int, DumpedAudioSession>()
 
         // 1. Parse `dumpsys media.audio_policy` (Android 11-16 structured active clients + exact UIDs & sample rates)
         runDumpsys("media.audio_policy")?.let { text ->
-            for (s in parseAudioPolicyDump(text)) {
+            for (s in parseAudioPolicyDump(text, includeNonCallSystemApps)) {
                 if (s.sessionId > 0 && s.packageName != appContext.packageName) {
                     found[s.sessionId] = s
                 }
@@ -51,7 +53,7 @@ class AdbAudioFlingerTracker(
 
         // 2. Parse `dumpsys media.audio_flinger` (live mixer/offload/direct output tracks across Android 9-16)
         runDumpsys("media.audio_flinger")?.let { text ->
-            for (s in parseAudioFlingerDump(text)) {
+            for (s in parseAudioFlingerDump(text, includeNonCallSystemApps)) {
                 if (s.sessionId > 0 && s.packageName != appContext.packageName) {
                     val existing = found[s.sessionId]
                     if (existing == null) {
@@ -71,7 +73,7 @@ class AdbAudioFlingerTracker(
 
         // 3. Supplement with `dumpsys audio` AudioPlaybackConfiguration entries (catches OEM offload players)
         runDumpsys("audio")?.let { text ->
-            for (s in parseAudioServiceDump(text)) {
+            for (s in parseAudioServiceDump(text, includeNonCallSystemApps)) {
                 if (s.sessionId > 0 && s.packageName != appContext.packageName && !found.containsKey(s.sessionId)) {
                     found[s.sessionId] = s
                 }
@@ -136,7 +138,10 @@ class AdbAudioFlingerTracker(
      * Handles column variations across Android 9-16 (`SR`, `SRate`, `SmpRate`, `SampleRate`,
      * dynamic `Global session refs:` column order, and PID vs UID in Tracks table).
      */
-    internal fun parseAudioFlingerDump(dumpText: String): List<DumpedAudioSession> {
+    internal fun parseAudioFlingerDump(
+        dumpText: String,
+        includeNonCallSystemApps: Boolean = false
+    ): List<DumpedAudioSession> {
         val lines = dumpText.lines()
         val sessionToUid = HashMap<Int, Int>()
         val results = LinkedHashMap<Int, DumpedAudioSession>()
@@ -241,12 +246,12 @@ class AdbAudioFlingerTracker(
 
             if (colStreamType in tokens.indices) {
                 val t = tokens[colStreamType]
+                val isVoiceCall = t.equals("0", ignoreCase = true) // VOICE_CALL: never disturb phone calls
                 val isNonMediaSystem = t.equals("1", ignoreCase = true) || // SYSTEM
                     t.equals("2", ignoreCase = true) || // RING
                     t.equals("4", ignoreCase = true) || // ALARM
-                    t.equals("5", ignoreCase = true) || // NOTIFICATION
-                    t.equals("0", ignoreCase = true)    // VOICE_CALL
-                if (isNonMediaSystem) continue
+                    t.equals("5", ignoreCase = true)    // NOTIFICATION
+                if (isVoiceCall || (!includeNonCallSystemApps && isNonMediaSystem)) continue
             }
 
             // Map sessionId -> UID first (in AudioFlinger Tracks table, `Client` is PID, not UID!)
@@ -284,7 +289,10 @@ class AdbAudioFlingerTracker(
     /**
      * Parses active clients from `dumpsys media.audio_policy` (Android 11-16).
      */
-    internal fun parseAudioPolicyDump(dumpText: String): List<DumpedAudioSession> {
+    internal fun parseAudioPolicyDump(
+        dumpText: String,
+        includeNonCallSystemApps: Boolean = false
+    ): List<DumpedAudioSession> {
         val results = LinkedHashMap<Int, DumpedAudioSession>()
         val clientRegex = Regex(
             """Session ID:\s*(\d+);\s*uid\s+(\d+);\s*State:\s*Active(?:[^;\n]*;\s*(\d+))?""",
@@ -300,10 +308,10 @@ class AdbAudioFlingerTracker(
             val startIdx = (match.range.first - 220).coerceAtLeast(0)
             val endIdx = (match.range.last + 220).coerceAtMost(dumpText.length)
             val ctx = dumpText.substring(startIdx, endIdx)
+            val isVoiceCall = ctx.contains("USAGE_VOICE_COMMUNICATION", ignoreCase = true)
             val isNonMediaUsage = ctx.contains("USAGE_NOTIFICATION", ignoreCase = true) ||
-                ctx.contains("USAGE_ASSISTANCE_SONIFICATION", ignoreCase = true) ||
-                ctx.contains("USAGE_VOICE_COMMUNICATION", ignoreCase = true)
-            if (isNonMediaUsage) continue
+                ctx.contains("USAGE_ASSISTANCE_SONIFICATION", ignoreCase = true)
+            if (isVoiceCall || (!includeNonCallSystemApps && isNonMediaUsage)) continue
 
             results[sid] = DumpedAudioSession(
                 sessionId = sid,
@@ -319,13 +327,15 @@ class AdbAudioFlingerTracker(
     /**
      * Parses active `AudioPlaybackConfiguration` lines from `dumpsys audio` (`state:started` + `sessionId:` + `u/pid:`).
      */
-    internal fun parseAudioServiceDump(dumpText: String): List<DumpedAudioSession> {
+    internal fun parseAudioServiceDump(
+        dumpText: String,
+        includeNonCallSystemApps: Boolean = false
+    ): List<DumpedAudioSession> {
         val results = LinkedHashMap<Int, DumpedAudioSession>()
         for (raw in dumpText.lines()) {
             if (!raw.contains("state:started", ignoreCase = true)) continue
-            if (raw.contains("USAGE_NOTIFICATION", ignoreCase = true) ||
-                raw.contains("USAGE_VOICE_COMMUNICATION", ignoreCase = true)
-            ) continue
+            if (raw.contains("USAGE_VOICE_COMMUNICATION", ignoreCase = true)) continue
+            if (!includeNonCallSystemApps && raw.contains("USAGE_NOTIFICATION", ignoreCase = true)) continue
 
             val sidMatch = Regex("""sessionId:\s*(\d+)""", RegexOption.IGNORE_CASE).find(raw) ?: continue
             val sid = sidMatch.groupValues[1].toIntOrNull() ?: continue
