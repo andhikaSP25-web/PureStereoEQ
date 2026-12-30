@@ -4,7 +4,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.lerp
+
+data class SwatchColorOption(
+    val index: Int,
+    val name: String,
+    val color: Color
+)
 
 object PowerAmoledColors {
     val BgPitchBlack = Color(0xFF000000)
@@ -19,55 +24,71 @@ object PowerAmoledColors {
     val TextSecondary = Color(0xFF9E9EA8)
     val TextMuted = Color(0xFF686873)
 
-    // Channel identity accents
-    val LeftCyan = Color(0xFF00D2FF)
-    val RightOrange = Color(0xFFFF7A29)
-    val PureEmerald = Color(0xFF00E676)
+    /**
+     * Strictly reserved ONLY for Clipping (> 0 dBFS) and Over-0dB curve warnings.
+     * None of the 12 user-selectable palette colors use red or red-orange.
+     */
+    val ClipRed = Color(0xFFFF1744)
+    val HeadroomWarnYellow = Color(0xFFFFEA00)
 
-    // Poweramp gain-mapped thermal spectrum colors (matches reference screenshot!)
-    val GainCutBlue = Color(0xFF00AEEF)      // Negative dB (e.g. -16.0, -9.0)
-    val GainZeroBlue = Color(0xFF2979FF)     // 0.0 dB flat
-    val GainLowLime = Color(0xFF9CFF00)      // +1 to +6 dB (50..100 Hz @ 6.0)
-    val GainMidYellow = Color(0xFFFFD600)    // +7 to +9.5 dB (40 Hz @ 9.0)
-    val GainHighOrange = Color(0xFFFF5500)   // +10 to +15 dB (25, 32 Hz @ 12.0)
+    // Default semantic accents
+    val LeftCyan = Color(0xFF00E5FF)
+    val RightOrange = Color(0xFFFFAB00)
+    val PureEmerald = Color(0xFF00E676)
+    val GainCutBlue = Color(0xFF00B8D4)
+    val GainZeroBlue = Color(0xFF2979FF)
+    val GainLowLime = Color(0xFF76FF03)
+    val GainMidYellow = Color(0xFFFFD600)
+    val GainHighOrange = Color(0xFFFFAB00)
 
     /**
-     * Maps dB gain (-15..+15 dB) to Poweramp's signature glowing track/curve color.
+     * 12 distinct, high-contrast AMOLED colors — deliberately zero red hues so ClipRed never clashes.
      */
-    fun colorForGainDb(gainDb: Float, maxRangeDb: Float = 15f): Color {
-        if (gainDb < -0.15f) {
-            val t = (-gainDb / maxRangeDb).coerceIn(0f, 1f)
-            return lerp(Color(0xFF1E88E5), GainCutBlue, t)
-        }
-        if (gainDb <= 0.15f) {
-            return GainZeroBlue
-        }
-        val norm = (gainDb / maxRangeDb).coerceIn(0f, 1f)
-        return when {
-            norm <= 0.45f -> lerp(Color(0xFF00E676), GainLowLime, norm / 0.45f)
-            norm <= 0.68f -> lerp(GainLowLime, GainMidYellow, (norm - 0.45f) / 0.23f)
-            else -> lerp(GainMidYellow, GainHighOrange, (norm - 0.68f) / 0.32f)
-        }
+    val Palette12: List<SwatchColorOption> = listOf(
+        SwatchColorOption(0, "Cyan", Color(0xFF00E5FF)),
+        SwatchColorOption(1, "Biru", Color(0xFF2979FF)),
+        SwatchColorOption(2, "Indigo", Color(0xFF651FFF)),
+        SwatchColorOption(3, "Ungu", Color(0xFFD500F9)),
+        SwatchColorOption(4, "Magenta", Color(0xFFF500A3)),
+        SwatchColorOption(5, "Zamrud", Color(0xFF00E676)),
+        SwatchColorOption(6, "Hijau Neon", Color(0xFF76FF03)),
+        SwatchColorOption(7, "Toska", Color(0xFF1DE9B6)),
+        SwatchColorOption(8, "Akuamarin", Color(0xFF00B8D4)),
+        SwatchColorOption(9, "Kuning", Color(0xFFFFD600)),
+        SwatchColorOption(10, "Amber", Color(0xFFFFAB00)),
+        SwatchColorOption(11, "Perak", Color(0xFFECEFF1))
+    )
+
+    fun paletteColor(index: Int): Color {
+        return Palette12[index.coerceIn(0, Palette12.lastIndex)].color
+    }
+
+    fun paletteName(index: Int): String {
+        return Palette12[index.coerceIn(0, Palette12.lastIndex)].name
     }
 }
 
-private val AmoledColorScheme = darkColorScheme(
-    primary = PowerAmoledColors.LeftCyan,
-    secondary = PowerAmoledColors.GainLowLime,
-    tertiary = PowerAmoledColors.RightOrange,
-    background = PowerAmoledColors.BgPitchBlack,
-    surface = PowerAmoledColors.SurfaceDark,
-    surfaceVariant = PowerAmoledColors.SurfaceCard,
-    onBackground = PowerAmoledColors.TextPrimary,
-    onSurface = PowerAmoledColors.TextPrimary,
-    onSurfaceVariant = PowerAmoledColors.TextSecondary,
-    outline = PowerAmoledColors.BorderSubtle
-)
-
 @Composable
-fun PureStereoTheme(content: @Composable () -> Unit) {
+fun PureStereoTheme(
+    primaryAccent: Color = PowerAmoledColors.LeftCyan,
+    secondaryAccent: Color = PowerAmoledColors.PureEmerald,
+    tertiaryAccent: Color = PowerAmoledColors.RightOrange,
+    content: @Composable () -> Unit
+) {
+    val scheme = darkColorScheme(
+        primary = primaryAccent,
+        secondary = secondaryAccent,
+        tertiary = tertiaryAccent,
+        background = PowerAmoledColors.BgPitchBlack,
+        surface = PowerAmoledColors.SurfaceDark,
+        surfaceVariant = PowerAmoledColors.SurfaceCard,
+        onBackground = PowerAmoledColors.TextPrimary,
+        onSurface = PowerAmoledColors.TextPrimary,
+        onSurfaceVariant = PowerAmoledColors.TextSecondary,
+        outline = PowerAmoledColors.BorderSubtle
+    )
     MaterialTheme(
-        colorScheme = AmoledColorScheme,
+        colorScheme = scheme,
         content = content
     )
 }

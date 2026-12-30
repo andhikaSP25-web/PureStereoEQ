@@ -9,11 +9,6 @@ enum class EqMode(val label: String) {
     PARAMETRIC("Parametric PEQ")
 }
 
-/**
- * Band Overlap Topology (matching Poweramp Equalizer's Band Overlap setting):
- * - CASCADE: True series 64-bit Biquad cascade (adjacent bands sum organically for bold, significant impact)
- * - ENVELOPE: Monotone Cubic Hermite Spline (non-overlapping flat plateaus)
- */
 @Serializable
 enum class EqTopology(val label: String, val shortLabel: String) {
     CASCADE("Cascade", "Cascade"),
@@ -45,10 +40,9 @@ enum class GraphicBandCount(
     val label: String,
     val baseQ: Double
 ) {
-    // Exact ISO fractional-octave Q factors for rich, natural, non-muddy Cascade summing
-    BANDS_10(10, "10 Band", 1.414),  // 1-octave Q
-    BANDS_15(15, "15 Band", 2.145),  // 2/3-octave Q
-    BANDS_31(31, "31 Band", 4.318);  // Exact ISO 1/3-octave Q = sqrt(2^(1/3)) / (2^(1/3) - 1)
+    BANDS_10(10, "10 Band", 1.414),
+    BANDS_15(15, "15 Band", 2.145),
+    BANDS_31(31, "31 Band", 4.318);
 
     fun frequencies(): List<Double> = when (this) {
         BANDS_10 -> ISO_10_FREQS
@@ -96,6 +90,14 @@ enum class StereoChannelMode(val label: String, val badge: String) {
     SPLIT_VIEW("Dual Split L / R", "L | R")
 }
 
+enum class ThemeColorTarget(val label: String) {
+    EQ_FADERS("Slider Equalizer"),
+    LEFT_CHANNEL("Jalur Kiri (L & RTA L)"),
+    RIGHT_CHANNEL("Jalur Kanan (R & RTA R)"),
+    CURVE_MAIN_RTA("Garis Kurva & RTA Gabungan"),
+    UI_ACCENT("Tombol & Aksen Menu")
+}
+
 @Serializable
 data class EqBand(
     val id: Int,
@@ -120,6 +122,22 @@ data class ChannelProfile(
     fun activeBands(mode: EqMode): List<EqBand> = when (mode) {
         EqMode.GRAPHIC -> graphicBands
         EqMode.PARAMETRIC -> parametricBands
+    }
+
+    /**
+     * Scales band gains and tone shelves proportionally by [scalePercent] (50..150%)
+     * without mutating the user's saved slider positions.
+     */
+    fun scaledForDsp(scalePercent: Int): ChannelProfile {
+        val clampedPct = scalePercent.coerceIn(25, 150)
+        if (clampedPct == 100) return this
+        val factor = clampedPct / 100.0
+        return copy(
+            bassToneDb = bassToneDb * factor,
+            trebleToneDb = trebleToneDb * factor,
+            graphicBands = graphicBands.map { it.copy(gainDb = it.gainDb * factor) },
+            parametricBands = parametricBands.map { it.copy(gainDb = it.gainDb * factor) }
+        )
     }
 
     companion object {
@@ -155,36 +173,35 @@ data class ChannelProfile(
 data class StereoEqState(
     val masterEnabled: Boolean = true,
     val eqMode: EqMode = EqMode.GRAPHIC,
-    // TRUE CASCADE by default for bold, significant Poweramp-grade response!
     val eqTopology: EqTopology = EqTopology.CASCADE,
     val graphicBandCount: GraphicBandCount = GraphicBandCount.BANDS_31,
     val channelMode: StereoChannelMode = StereoChannelMode.LINKED,
     val leftChannel: ChannelProfile = ChannelProfile(),
     val rightChannel: ChannelProfile = ChannelProfile(),
-    // Auto-0dB Headroom Guard (crisp -0.5 dB ceiling by default so boosts stay bold & never clip!)
     val autoPreampHeadroom: Boolean = true,
-    // Hardware post-limiter OFF by default -> 0% dynamic range compression
     val safetyCeilingLimiter: Boolean = false,
-    // Cascade Q-width multiplier (1.00 = authentic ISO Cascade, < 1.0 = warmer/bolder overlap, > 1.0 = tighter)
     val smoothnessQMultiplier: Double = 1.00,
-    // Studio Max 16384 FFT (2.9 Hz/bin down to 20 Hz) by default for maximum smoothness!
     val fftBlockSize: FftBlockSize = FftBlockSize.MASTER_16384,
-    // 94-Step Triple-Stage (Pre32 + LinearMBC32 + Post32) default for maximum smoothness (1/9 octave)
     val stageResolutionMode: StageResolutionMode = StageResolutionMode.TRIPLE_94,
-    // Legacy compatibility flag synced with stageResolutionMode
     val dualStageStaggeredEq: Boolean = true,
-    // Live Real-Time Audio Spectrum (RTA) & 0 dB Peak Meter overlay
+    // Separate RTA toggles: Combined L+R inside wide curve box, and Split RTA L & RTA R cards
+    val combinedRtaEnabled: Boolean = true,
     val liveSpectrumEnabled: Boolean = true,
-    // ADB DUMP AudioFlinger advanced session & sample-rate tracker
     val adbDumpTrackingEnabled: Boolean = true,
-    // Global output mix (Session 0) fallback ONLY when no per-app sessions are active
     val globalMixFallback: Boolean = true,
-    // Crisp -0.5 dB default reserve so Cascade EQ changes feel bold & significant without clipping
     val headroomMarginDb: Double = -0.5,
-    // Max fader range (+/- 15 dB default like Poweramp, expandable to +/- 24 dB)
     val maxGainRangeDb: Double = 15.0,
     val startOnBoot: Boolean = true,
-    val activePresetName: String = "Flat"
+    val activePresetName: String = "Flat",
+    // Recommended Audiophile Features: Slider Lock & Proportional EQ Strength Scale (50..150%)
+    val slidersLocked: Boolean = false,
+    val eqScalePercent: Int = 100,
+    // Separate 12-color non-red palette indices (0..11)
+    val eqFaderColorIndex: Int = 6,        // Hijau Neon
+    val leftChannelColorIndex: Int = 0,    // Cyan
+    val rightChannelColorIndex: Int = 10,  // Amber (never clashes with ClipRed!)
+    val curveAndMainRtaColorIndex: Int = 5,// Zamrud
+    val uiAccentColorIndex: Int = 0        // Cyan
 ) {
     val isChannelsIdentical: Boolean
         get() = leftChannel == rightChannel
@@ -232,7 +249,7 @@ fun formatFrequencyCompact(freqHz: Double): String {
             when {
                 (khz * 100).roundToInt() % 100 == 0 -> "${khz.roundToInt()}K"
                 (khz * 10).roundToInt() % 10 == 0 -> String.format(java.util.Locale.US, "%.1fK", khz)
-                else -> String.format(java.util.Locale.US, "%.2fK", khz).trimEnd('0').trimEnd('.') + ""
+                else -> String.format(java.util.Locale.US, "%.2fK", khz).trimEnd('0').trimEnd('.')
             }.let { formatted ->
                 if (formatted.endsWith("K")) formatted else "${formatted}K"
             }
@@ -243,6 +260,6 @@ fun formatFrequencyCompact(freqHz: Double): String {
 }
 
 fun formatDbOneDecimal(db: Double): String {
-    val clamped = if (kotlin.math.abs(db) < 0.05) 0.0 else db
-    return String.format(java.util.Locale.US, "%.1f", clamped)
+    val clean = if (kotlin.math.abs(db) < 0.05) 0.0 else db
+    return String.format(java.util.Locale.US, "%.1f", clean)
 }

@@ -77,7 +77,6 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            viewModel.setLiveSpectrumEnabled(true)
             viewModel.startRtaIfEnabled()
         }
     }
@@ -93,17 +92,15 @@ class MainActivity : ComponentActivity() {
         captureControlPanelAudioSession(intent)
 
         setContent {
-            PureStereoTheme {
-                PureStereoRootApp(
-                    viewModel = viewModel,
-                    onRequestRtaPermission = {
-                        rtaPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                    },
-                    onRequestBatteryUnrestricted = {
-                        requestIgnoreBatteryOptimizations()
-                    }
-                )
-            }
+            PureStereoRootApp(
+                viewModel = viewModel,
+                onRequestRtaPermission = {
+                    rtaPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                },
+                onRequestBatteryUnrestricted = {
+                    requestIgnoreBatteryOptimizations()
+                }
+            )
         }
     }
 
@@ -205,51 +202,62 @@ private fun PureStereoRootApp(
     val batteryUnrestricted by viewModel.batteryUnrestricted.collectAsState()
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    val uiAccent = PowerAmoledColors.paletteColor(eqState.uiAccentColorIndex)
+    val curveAccent = PowerAmoledColors.paletteColor(eqState.curveAndMainRtaColorIndex)
+    val rightAccent = PowerAmoledColors.paletteColor(eqState.rightChannelColorIndex)
 
-    LaunchedEffect(telemetry.primarySessionId, eqState.liveSpectrumEnabled) {
+    LaunchedEffect(telemetry.primarySessionId, eqState.liveSpectrumEnabled, eqState.combinedRtaEnabled) {
         viewModel.startRtaIfEnabled()
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(PowerAmoledColors.BgPitchBlack)
-            .windowInsetsPadding(WindowInsets.safeDrawing)
+    PureStereoTheme(
+        primaryAccent = uiAccent,
+        secondaryAccent = curveAccent,
+        tertiaryAccent = rightAccent
     ) {
-        Box(modifier = Modifier.weight(1f)) {
-            when (selectedTab) {
-                0 -> EqualizerMainScreen(
-                    state = eqState,
-                    telemetry = telemetry,
-                    curveData = curveData,
-                    rtaSnapshot = rtaSnapshot,
-                    presets = allPresets,
-                    viewModel = viewModel,
-                    onJumpToSettings = { selectedTab = 1 },
-                    onRequestRtaPermission = onRequestRtaPermission
-                )
-                else -> PresetsAndSettingsScreen(
-                    state = eqState,
-                    telemetry = telemetry,
-                    presets = allPresets,
-                    deviceBindings = deviceBindings,
-                    batteryUnrestricted = batteryUnrestricted,
-                    viewModel = viewModel,
-                    onRequestBatteryUnrestricted = onRequestBatteryUnrestricted
-                )
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(PowerAmoledColors.BgPitchBlack)
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+        ) {
+            Box(modifier = Modifier.weight(1f)) {
+                when (selectedTab) {
+                    0 -> EqualizerMainScreen(
+                        state = eqState,
+                        telemetry = telemetry,
+                        curveData = curveData,
+                        rtaSnapshot = rtaSnapshot,
+                        presets = allPresets,
+                        viewModel = viewModel,
+                        onJumpToSettings = { selectedTab = 1 },
+                        onRequestRtaPermission = onRequestRtaPermission
+                    )
+                    else -> PresetsAndSettingsScreen(
+                        state = eqState,
+                        telemetry = telemetry,
+                        presets = allPresets,
+                        deviceBindings = deviceBindings,
+                        batteryUnrestricted = batteryUnrestricted,
+                        viewModel = viewModel,
+                        onRequestBatteryUnrestricted = onRequestBatteryUnrestricted
+                    )
+                }
             }
-        }
 
-        PowerampBottomNavDock(
-            selectedTab = selectedTab.coerceIn(0, 1),
-            onSelectTab = { selectedTab = it }
-        )
+            PowerampBottomNavDock(
+                selectedTab = selectedTab.coerceIn(0, 1),
+                accentColor = uiAccent,
+                onSelectTab = { selectedTab = it }
+            )
+        }
     }
 }
 
 @Composable
 private fun PowerampBottomNavDock(
     selectedTab: Int,
+    accentColor: Color,
     onSelectTab: (Int) -> Unit
 ) {
     val items: List<Pair<ImageVector, String>> = listOf(
@@ -278,7 +286,7 @@ private fun PowerampBottomNavDock(
                         .height(38.dp)
                         .padding(horizontal = 6.dp)
                         .clip(RoundedCornerShape(19.dp))
-                        .background(if (active) Color.White.copy(alpha = 0.09f) else Color.Transparent)
+                        .background(if (active) accentColor.copy(alpha = 0.14f) else Color.Transparent)
                         .clickable { onSelectTab(index) },
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically
@@ -286,13 +294,13 @@ private fun PowerampBottomNavDock(
                     Icon(
                         imageVector = icon,
                         contentDescription = label,
-                        tint = if (active) Color.White else PowerAmoledColors.TextMuted,
+                        tint = if (active) accentColor else PowerAmoledColors.TextMuted,
                         modifier = Modifier.size(20.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = label,
-                        color = if (active) Color.White else PowerAmoledColors.TextMuted,
+                        color = if (active) PowerAmoledColors.TextPrimary else PowerAmoledColors.TextMuted,
                         fontSize = 12.sp,
                         fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
                     )

@@ -19,6 +19,7 @@ import com.purestereo.eq.model.StageResolutionMode
 import com.purestereo.eq.model.StereoChannelMode
 import com.purestereo.eq.model.StereoEqState
 import com.purestereo.eq.model.StereoPreset
+import com.purestereo.eq.model.ThemeColorTarget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -101,7 +102,13 @@ class EqRepository(
                     eqMode = EqMode.GRAPHIC,
                     activePresetName = cleanName,
                     leftChannel = sanitizeProfile(decodedRaw.leftChannel),
-                    rightChannel = sanitizeProfile(decodedRaw.rightChannel)
+                    rightChannel = sanitizeProfile(decodedRaw.rightChannel),
+                    eqScalePercent = decodedRaw.eqScalePercent.coerceIn(50, 150),
+                    eqFaderColorIndex = decodedRaw.eqFaderColorIndex.coerceIn(0, 11),
+                    leftChannelColorIndex = decodedRaw.leftChannelColorIndex.coerceIn(0, 11),
+                    rightChannelColorIndex = decodedRaw.rightChannelColorIndex.coerceIn(0, 11),
+                    curveAndMainRtaColorIndex = decodedRaw.curveAndMainRtaColorIndex.coerceIn(0, 11),
+                    uiAccentColorIndex = decodedRaw.uiAccentColorIndex.coerceIn(0, 11)
                 )
                 _state.value = decoded
                 engine.updateState(decoded, immediate = true)
@@ -452,8 +459,46 @@ class EqRepository(
         setStageResolutionMode(if (enabled) StageResolutionMode.TRIPLE_94 else StageResolutionMode.SINGLE_32)
     }
 
+    fun setCombinedRtaEnabled(enabled: Boolean) {
+        commitState { it.copy(combinedRtaEnabled = enabled) }
+    }
+
     fun setLiveSpectrumEnabled(enabled: Boolean) {
         commitState { it.copy(liveSpectrumEnabled = enabled) }
+    }
+
+    fun setSlidersLocked(locked: Boolean) {
+        commitState { it.copy(slidersLocked = locked) }
+    }
+
+    fun setEqScalePercent(percent: Int) {
+        val clamped = percent.coerceIn(50, 150)
+        commitState { it.copy(eqScalePercent = clamped) }
+    }
+
+    fun setThemeColorIndex(target: ThemeColorTarget, colorIndex: Int) {
+        val idx = colorIndex.coerceIn(0, 11)
+        commitState { cur ->
+            when (target) {
+                ThemeColorTarget.EQ_FADERS -> cur.copy(eqFaderColorIndex = idx)
+                ThemeColorTarget.LEFT_CHANNEL -> cur.copy(leftChannelColorIndex = idx)
+                ThemeColorTarget.RIGHT_CHANNEL -> cur.copy(rightChannelColorIndex = idx)
+                ThemeColorTarget.CURVE_MAIN_RTA -> cur.copy(curveAndMainRtaColorIndex = idx)
+                ThemeColorTarget.UI_ACCENT -> cur.copy(uiAccentColorIndex = idx)
+            }
+        }
+    }
+
+    fun resetThemeColors() {
+        commitState {
+            it.copy(
+                eqFaderColorIndex = 6,
+                leftChannelColorIndex = 0,
+                rightChannelColorIndex = 10,
+                curveAndMainRtaColorIndex = 5,
+                uiAccentColorIndex = 0
+            )
+        }
     }
 
     fun setAdbDumpTrackingEnabled(enabled: Boolean) {
@@ -467,14 +512,14 @@ class EqRepository(
 
     /**
      * One-tap studio alignment: sets manual Preamp so the composite Cascade EQ peak
-     * sits cleanly at exact 0.0 dB (preserving any relative L/R trim balance).
+     * sits cleanly at exact 0.0 dB (respecting eqScalePercent and relative L/R trim balance).
      */
     fun snapPreampToZeroDb(targetCeilingDb: Double = 0.0) {
         commitState { current ->
             val sr = engine.telemetry.value.sampleRateHz.toDouble()
             val (specL, specR) = BiquadDspMath.computeStereoDynamicsSpecs(
-                left = current.leftChannel.copy(preampDb = 0.0),
-                right = current.rightChannel.copy(preampDb = 0.0),
+                left = current.leftChannel.scaledForDsp(current.eqScalePercent).copy(preampDb = 0.0),
+                right = current.rightChannel.scaledForDsp(current.eqScalePercent).copy(preampDb = 0.0),
                 mode = current.eqMode,
                 topology = current.eqTopology,
                 smoothnessQMultiplier = current.smoothnessQMultiplier,

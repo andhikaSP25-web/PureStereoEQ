@@ -42,27 +42,29 @@ import com.purestereo.eq.model.formatDbOneDecimal
 import com.purestereo.eq.ui.theme.PowerAmoledColors
 
 /**
- * Poweramp-style vertical capsule fader with glowing gain-mapped spectrum track,
- * tick marks, double-tap 0 dB reset, and optional opposite-channel ghost marker.
+ * Vertical capsule fader with ±1 dB clickable rail, double-tap 0 dB reset,
+ * customizable non-red track color, slider lock protection, and tappable dB precision readout.
  */
 @Composable
 fun PowerampVerticalFader(
     label: String,
-    subBadge: String? = null,
     valueDb: Double,
     minDb: Double,
     maxDb: Double,
+    trackColor: Color = PowerAmoledColors.GainLowLime,
     oppositeChannelDb: Double? = null,
     oppositeAccentColor: Color = PowerAmoledColors.RightOrange,
     accentOverride: Color? = null,
+    locked: Boolean = false,
     isPreampContainer: Boolean = false,
     columnWidth: Dp = 46.dp,
     onValueChange: (Double) -> Unit,
     onResetZero: () -> Unit,
-    onLabelClick: (() -> Unit)? = null,
+    onValueLabelClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val currentVal by rememberUpdatedState(valueDb)
+    val currentLocked by rememberUpdatedState(locked)
     val currentOnChange by rememberUpdatedState(onValueChange)
     val currentOnReset by rememberUpdatedState(onResetZero)
 
@@ -84,14 +86,19 @@ fun PowerampVerticalFader(
         modifier = containerModifier,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Box(
-            modifier = Modifier
+        val gestureModifier = if (locked) {
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        } else {
+            Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .pointerInput(minDb, maxDb) {
                     var lastThumbTapMs = 0L
                     detectTapGestures(
                         onTap = { offset ->
+                            if (currentLocked) return@detectTapGestures
                             val thumbH = 52.dp.toPx()
                             val topY = thumbH * 0.5f + 4.dp.toPx()
                             val bottomY = (size.height - thumbH * 0.5f - 4.dp.toPx()).coerceAtLeast(topY + 10f)
@@ -133,6 +140,7 @@ fun PowerampVerticalFader(
                         },
                         onDrag = { change, dragAmount ->
                             change.consume()
+                            if (currentLocked) return@detectDragGestures
                             val thumbHalfPx = 27.dp.toPx()
                             val usableHeight = (size.height - thumbHalfPx * 2f).coerceAtLeast(1f)
                             val dbSpan = maxDb - minDb
@@ -142,7 +150,9 @@ fun PowerampVerticalFader(
                         }
                     )
                 }
-        ) {
+        }
+
+        Box(modifier = gestureModifier) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val centerX = size.width * 0.5f
                 val thumbW = 28.dp.toPx().coerceAtMost(size.width * 0.78f)
@@ -159,7 +169,6 @@ fun PowerampVerticalFader(
                 val zeroY = dbToY(0.0)
                 val thumbCenterY = dbToY(valueDb)
 
-                // Subtle horizontal reference ticks at max, 0 dB, and min (like Poweramp screenshot)
                 val tickOffset = thumbW * 0.42f
                 val tickLen = 3.dp.toPx()
                 for (tickY in listOf(topY, zeroY, bottomY)) {
@@ -177,7 +186,6 @@ fun PowerampVerticalFader(
                     )
                 }
 
-                // Inactive full vertical rail
                 drawLine(
                     color = PowerAmoledColors.TrackInactive,
                     start = Offset(centerX, topY),
@@ -186,28 +194,23 @@ fun PowerampVerticalFader(
                     cap = StrokeCap.Round
                 )
 
-                // Glowing active bar from bottom rail up to thumb center (exact Poweramp look!)
-                val activeColor = accentOverride
-                    ?: PowerAmoledColors.colorForGainDb(valueDb.toFloat(), maxDb.toFloat().coerceAtLeast(12f))
+                val activeColor = accentOverride ?: trackColor
 
-                // Soft neon halo
                 drawLine(
-                    color = activeColor.copy(alpha = 0.28f),
+                    color = activeColor.copy(alpha = if (locked) 0.16f else 0.28f),
                     start = Offset(centerX, bottomY),
                     end = Offset(centerX, thumbCenterY),
                     strokeWidth = 7.dp.toPx(),
                     cap = StrokeCap.Round
                 )
-                // Crisp glowing core
                 drawLine(
-                    color = activeColor,
+                    color = if (locked) activeColor.copy(alpha = 0.72f) else activeColor,
                     start = Offset(centerX, bottomY),
                     end = Offset(centerX, thumbCenterY),
                     strokeWidth = 2.8.dp.toPx(),
                     cap = StrokeCap.Round
                 )
 
-                // Ghost marker for opposite channel when L != R
                 if (oppositeChannelDb != null && kotlin.math.abs(oppositeChannelDb - valueDb) >= 0.15) {
                     val oppY = dbToY(oppositeChannelDb)
                     drawLine(
@@ -219,7 +222,6 @@ fun PowerampVerticalFader(
                     )
                 }
 
-                // Poweramp Stadium Vertical Capsule Thumb
                 val thumbTopLeft = Offset(centerX - thumbW * 0.5f, thumbCenterY - thumbH * 0.5f)
                 val corner = CornerRadius(thumbW * 0.5f, thumbW * 0.5f)
                 drawRoundRect(
@@ -229,17 +231,16 @@ fun PowerampVerticalFader(
                     cornerRadius = corner
                 )
                 drawRoundRect(
-                    color = if (kotlin.math.abs(valueDb) > 0.1) activeColor.copy(alpha = 0.65f) else PowerAmoledColors.BorderThumb,
+                    color = if (kotlin.math.abs(valueDb) > 0.1) activeColor.copy(alpha = 0.68f) else PowerAmoledColors.BorderThumb,
                     topLeft = thumbTopLeft,
                     size = Size(thumbW, thumbH),
                     cornerRadius = corner,
                     style = Stroke(width = 1.3.dp.toPx())
                 )
 
-                // Crisp horizontal white center dash inside capsule thumb
                 val dashHalf = thumbW * 0.22f
                 drawLine(
-                    color = Color.White,
+                    color = if (locked) PowerAmoledColors.TextSecondary else Color.White,
                     start = Offset(centerX - dashHalf, thumbCenterY),
                     end = Offset(centerX + dashHalf, thumbCenterY),
                     strokeWidth = 2.4.dp.toPx(),
@@ -250,13 +251,13 @@ fun PowerampVerticalFader(
 
         Spacer(modifier = Modifier.height(4.dp))
 
-        val labelMod = if (onLabelClick != null) {
+        val labelMod = if (!locked && onValueLabelClick != null) {
             Modifier
                 .clip(RoundedCornerShape(6.dp))
-                .clickable { onLabelClick() }
+                .clickable { onValueLabelClick() }
                 .padding(horizontal = 3.dp, vertical = 1.dp)
         } else {
-            Modifier
+            Modifier.padding(horizontal = 3.dp, vertical = 1.dp)
         }
 
         Column(
@@ -272,18 +273,9 @@ fun PowerampVerticalFader(
                 overflow = TextOverflow.Clip,
                 textAlign = TextAlign.Center
             )
-            if (subBadge != null) {
-                Text(
-                    text = subBadge,
-                    color = PowerAmoledColors.LeftCyan,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1
-                )
-            }
             Text(
                 text = formatDbOneDecimal(valueDb),
-                color = PowerAmoledColors.TextSecondary,
+                color = if (kotlin.math.abs(valueDb) > 0.05) (accentOverride ?: trackColor) else PowerAmoledColors.TextSecondary,
                 fontSize = 11.sp,
                 maxLines = 1,
                 textAlign = TextAlign.Center
@@ -293,8 +285,7 @@ fun PowerampVerticalFader(
 }
 
 /**
- * Paired Left (Cyan) + Right (Orange) side-by-side vertical faders per frequency band
- * for Split Dual-Channel Mode.
+ * Paired Left + Right side-by-side vertical faders per frequency band for Split L | R Mode.
  */
 @Composable
 fun SplitDualVerticalFader(
@@ -303,10 +294,12 @@ fun SplitDualVerticalFader(
     rightDb: Double,
     minDb: Double,
     maxDb: Double,
+    leftColor: Color = PowerAmoledColors.LeftCyan,
+    rightColor: Color = PowerAmoledColors.RightOrange,
+    locked: Boolean = false,
     onLeftChange: (Double) -> Unit,
     onRightChange: (Double) -> Unit,
     onResetBoth: () -> Unit,
-    onLabelClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -327,7 +320,8 @@ fun SplitDualVerticalFader(
                 valueDb = leftDb,
                 minDb = minDb,
                 maxDb = maxDb,
-                accentColor = PowerAmoledColors.LeftCyan,
+                accentColor = leftColor,
+                locked = locked,
                 onValueChange = onLeftChange,
                 onReset = { onLeftChange(0.0) },
                 modifier = Modifier
@@ -339,7 +333,8 @@ fun SplitDualVerticalFader(
                 valueDb = rightDb,
                 minDb = minDb,
                 maxDb = maxDb,
-                accentColor = PowerAmoledColors.RightOrange,
+                accentColor = rightColor,
+                locked = locked,
                 onValueChange = onRightChange,
                 onReset = { onRightChange(0.0) },
                 modifier = Modifier
@@ -353,7 +348,7 @@ fun SplitDualVerticalFader(
         Column(
             modifier = Modifier
                 .clip(RoundedCornerShape(6.dp))
-                .clickable { onLabelClick?.invoke() ?: onResetBoth() }
+                .clickable(enabled = !locked) { onResetBoth() }
                 .padding(horizontal = 2.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -381,11 +376,13 @@ private fun MiniChannelRail(
     minDb: Double,
     maxDb: Double,
     accentColor: Color,
+    locked: Boolean,
     onValueChange: (Double) -> Unit,
     onReset: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val currentVal by rememberUpdatedState(valueDb)
+    val currentLocked by rememberUpdatedState(locked)
     val currentOnChange by rememberUpdatedState(onValueChange)
     val currentOnReset by rememberUpdatedState(onReset)
 
@@ -399,14 +396,19 @@ private fun MiniChannelRail(
             fontSize = 9.sp,
             fontWeight = FontWeight.Bold
         )
-        Box(
-            modifier = Modifier
+        val railMod = if (locked) {
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        } else {
+            Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .pointerInput(minDb, maxDb) {
                     var lastThumbTapMs = 0L
                     detectTapGestures(
                         onTap = { offset ->
+                            if (currentLocked) return@detectTapGestures
                             val thumbH = 34.dp.toPx()
                             val topY = thumbH * 0.5f + 2.dp.toPx()
                             val botY = (size.height - thumbH * 0.5f - 2.dp.toPx()).coerceAtLeast(topY + 8f)
@@ -446,6 +448,7 @@ private fun MiniChannelRail(
                         onDragStart = { dragVal = currentVal },
                         onDrag = { change, dragAmount ->
                             change.consume()
+                            if (currentLocked) return@detectDragGestures
                             val pad = 18.dp.toPx()
                             val usable = (size.height - pad * 2f).coerceAtLeast(1f)
                             val delta = (-dragAmount.y / usable) * (maxDb - minDb)
@@ -454,7 +457,9 @@ private fun MiniChannelRail(
                         }
                     )
                 }
-        ) {
+        }
+
+        Box(modifier = railMod) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val cx = size.width * 0.5f
                 val thumbW = 18.dp.toPx().coerceAtMost(size.width * 0.86f)
@@ -472,14 +477,14 @@ private fun MiniChannelRail(
                     cap = StrokeCap.Round
                 )
                 drawLine(
-                    color = accentColor.copy(alpha = 0.25f),
+                    color = accentColor.copy(alpha = if (locked) 0.16f else 0.25f),
                     start = Offset(cx, botY),
                     end = Offset(cx, ty),
                     strokeWidth = 5.dp.toPx(),
                     cap = StrokeCap.Round
                 )
                 drawLine(
-                    color = accentColor,
+                    color = if (locked) accentColor.copy(alpha = 0.72f) else accentColor,
                     start = Offset(cx, botY),
                     end = Offset(cx, ty),
                     strokeWidth = 2.4.dp.toPx(),
@@ -490,7 +495,7 @@ private fun MiniChannelRail(
                 drawRoundRect(PowerAmoledColors.SurfaceThumb, tl, Size(thumbW, thumbH), cr)
                 drawRoundRect(accentColor.copy(alpha = 0.8f), tl, Size(thumbW, thumbH), cr, style = Stroke(1.2.dp.toPx()))
                 drawLine(
-                    color = Color.White,
+                    color = if (locked) PowerAmoledColors.TextSecondary else Color.White,
                     start = Offset(cx - thumbW * 0.22f, ty),
                     end = Offset(cx + thumbW * 0.22f, ty),
                     strokeWidth = 1.8.dp.toPx(),
@@ -502,8 +507,7 @@ private fun MiniChannelRail(
 }
 
 /**
- * Clean Horizontal Linear Precision Bar (replaces rotary knobs for Bass Shelf, Treble Shelf, and L/R Trim).
- * Double-tap resets to 0.0 dB.
+ * Horizontal Linear Precision Bar (zero circular rotary knobs).
  */
 @Composable
 fun LinearPrecisionBar(
@@ -512,12 +516,14 @@ fun LinearPrecisionBar(
     minDb: Double,
     maxDb: Double,
     accentColor: Color,
+    locked: Boolean = false,
     unitSuffix: String = "dB",
     onValueChange: (Double) -> Unit,
     onReset: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val currentVal by rememberUpdatedState(valueDb)
+    val currentLocked by rememberUpdatedState(locked)
     val currentOnChange by rememberUpdatedState(onValueChange)
     val currentOnReset by rememberUpdatedState(onReset)
 
@@ -549,12 +555,16 @@ fun LinearPrecisionBar(
 
         Spacer(modifier = Modifier.height(5.dp))
 
-        Box(
-            modifier = Modifier
+        val barMod = if (locked) {
+            Modifier
+                .fillMaxWidth()
+                .height(22.dp)
+        } else {
+            Modifier
                 .fillMaxWidth()
                 .height(22.dp)
                 .pointerInput(minDb, maxDb) {
-                    detectTapGestures(onDoubleTap = { currentOnReset() })
+                    detectTapGestures(onDoubleTap = { if (!currentLocked) currentOnReset() })
                 }
                 .pointerInput(minDb, maxDb) {
                     var dragVal = currentVal
@@ -562,6 +572,7 @@ fun LinearPrecisionBar(
                         onDragStart = { dragVal = currentVal },
                         onDrag = { change, dragAmount ->
                             change.consume()
+                            if (currentLocked) return@detectDragGestures
                             val usableW = (size.width - 24.dp.toPx()).coerceAtLeast(1f)
                             val delta = (dragAmount.x / usableW) * (maxDb - minDb)
                             dragVal = (dragVal + delta).coerceIn(minDb, maxDb)
@@ -569,7 +580,9 @@ fun LinearPrecisionBar(
                         }
                     )
                 }
-        ) {
+        }
+
+        Box(modifier = barMod) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val cy = size.height * 0.5f
                 val padX = 12.dp.toPx()
@@ -585,7 +598,6 @@ fun LinearPrecisionBar(
                 val zeroX = dbToX(0.0)
                 val valX = dbToX(valueDb)
 
-                // Rail
                 drawLine(
                     color = PowerAmoledColors.TrackInactive,
                     start = Offset(leftX, cy),
@@ -595,8 +607,8 @@ fun LinearPrecisionBar(
                 )
 
                 val isBipolar = minDb < 0.0 && maxDb > 0.0
+                val drawAccent = if (locked) accentColor.copy(alpha = 0.72f) else accentColor
                 if (isBipolar) {
-                    // Center 0 dB tick only for bipolar sliders
                     drawLine(
                         color = PowerAmoledColors.BorderThumb,
                         start = Offset(zeroX, cy - 5.dp.toPx()),
@@ -604,16 +616,15 @@ fun LinearPrecisionBar(
                         strokeWidth = 1.5.dp.toPx()
                     )
                     drawLine(
-                        color = accentColor,
+                        color = drawAccent,
                         start = Offset(zeroX, cy),
                         end = Offset(valX, cy),
                         strokeWidth = 3.5.dp.toPx(),
                         cap = StrokeCap.Round
                     )
                 } else if (valX > leftX + 0.5f) {
-                    // Unipolar level fill from left edge to thumb (0 dB left for Bass/Treble, 0 dB full right for L/R Trim)
                     drawLine(
-                        color = accentColor,
+                        color = drawAccent,
                         start = Offset(leftX, cy),
                         end = Offset(valX, cy),
                         strokeWidth = 3.5.dp.toPx(),
@@ -621,15 +632,14 @@ fun LinearPrecisionBar(
                     )
                 }
 
-                // Horizontal capsule thumb (no circular knob!)
                 val tw = 22.dp.toPx()
                 val th = 13.dp.toPx()
                 val tl = Offset(valX - tw * 0.5f, cy - th * 0.5f)
                 val cr = CornerRadius(th * 0.5f, th * 0.5f)
                 drawRoundRect(PowerAmoledColors.SurfaceThumb, tl, Size(tw, th), cr)
-                drawRoundRect(accentColor, tl, Size(tw, th), cr, style = Stroke(1.3.dp.toPx()))
+                drawRoundRect(drawAccent, tl, Size(tw, th), cr, style = Stroke(1.3.dp.toPx()))
                 drawLine(
-                    color = Color.White,
+                    color = if (locked) PowerAmoledColors.TextSecondary else Color.White,
                     start = Offset(valX, cy - 3.dp.toPx()),
                     end = Offset(valX, cy + 3.dp.toPx()),
                     strokeWidth = 1.8.dp.toPx(),

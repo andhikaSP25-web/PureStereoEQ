@@ -12,7 +12,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -22,7 +24,9 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -46,12 +50,14 @@ import com.purestereo.eq.model.FftBlockSize
 import com.purestereo.eq.model.StageResolutionMode
 import com.purestereo.eq.model.StereoEqState
 import com.purestereo.eq.model.StereoPreset
+import com.purestereo.eq.model.ThemeColorTarget
 import com.purestereo.eq.model.formatDbOneDecimal
 import com.purestereo.eq.service.AdbAudioFlingerTracker
 import com.purestereo.eq.ui.EqViewModel
 import com.purestereo.eq.ui.theme.PowerAmoledColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 @Composable
 fun PresetsAndSettingsScreen(
@@ -67,12 +73,15 @@ fun PresetsAndSettingsScreen(
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
 
+    val uiAccent = PowerAmoledColors.paletteColor(state.uiAccentColorIndex)
+    val curveColor = PowerAmoledColors.paletteColor(state.curveAndMainRtaColorIndex)
+    val leftColor = PowerAmoledColors.paletteColor(state.leftChannelColorIndex)
+
     var showDevicePresetMenu by remember { mutableStateOf(false) }
     var isScanning by remember { mutableStateOf(false) }
     var scanFeedback by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
     var copyFeedback by remember { mutableStateOf<String?>(null) }
 
-    // Auto-clear scan notification cleanly after 3.5 seconds (never gets stuck)
     LaunchedEffect(scanFeedback) {
         if (scanFeedback != null) {
             delay(3500L)
@@ -95,21 +104,22 @@ fun PresetsAndSettingsScreen(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // 1. Background Protection & Active Audio Sessions
+        // 1. Background Anti-Kill Protection & Active Audio Sessions
         SectionCard(title = "Latar Belakang & Sesi Audio") {
-            // Crucial Anti-Kill Battery Unrestricted Status
+            val okColor = curveColor
+            val warnColor = PowerAmoledColors.HeadroomWarnYellow
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
                     .background(
-                        if (batteryUnrestricted) PowerAmoledColors.PureEmerald.copy(alpha = 0.12f)
-                        else PowerAmoledColors.GainHighOrange.copy(alpha = 0.14f)
+                        if (batteryUnrestricted) okColor.copy(alpha = 0.12f)
+                        else warnColor.copy(alpha = 0.12f)
                     )
                     .border(
                         1.dp,
-                        if (batteryUnrestricted) PowerAmoledColors.PureEmerald.copy(alpha = 0.55f)
-                        else PowerAmoledColors.GainHighOrange.copy(alpha = 0.7f),
+                        if (batteryUnrestricted) okColor.copy(alpha = 0.55f)
+                        else warnColor.copy(alpha = 0.65f),
                         RoundedCornerShape(12.dp)
                     )
                     .clickable(enabled = !batteryUnrestricted) { onRequestBatteryUnrestricted() }
@@ -120,15 +130,15 @@ fun PresetsAndSettingsScreen(
                 Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                     Text(
                         text = if (batteryUnrestricted) "Proteksi Background: Aktif ✓" else "Cegah Aplikasi Mati di Background",
-                        color = if (batteryUnrestricted) PowerAmoledColors.PureEmerald else PowerAmoledColors.GainHighOrange,
+                        color = if (batteryUnrestricted) okColor else warnColor,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
                         text = if (batteryUnrestricted)
-                            "Berjalan bebas di latar belakang tanpa dihentikan sistem."
+                            "Berjalan stabil di latar belakang tanpa dihentikan sistem."
                         else
-                            "Ketuk Izinkan agar equalizer tidak dimatikan sistem saat layar mati.",
+                            "Ketuk Izinkan agar equalizer tidak dimatikan saat layar mati.",
                         color = PowerAmoledColors.TextSecondary,
                         fontSize = 11.sp
                     )
@@ -137,7 +147,7 @@ fun PresetsAndSettingsScreen(
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(10.dp))
-                            .background(PowerAmoledColors.GainHighOrange)
+                            .background(warnColor)
                             .padding(horizontal = 10.dp, vertical = 6.dp)
                     ) {
                         Text(
@@ -156,12 +166,12 @@ fun PresetsAndSettingsScreen(
                 title = "Output Global",
                 subtitle = "Proses suara otomatis saat pemutar musik tidak mengirim sesi khusus.",
                 checked = state.globalMixFallback,
+                accentColor = uiAccent,
                 onToggle = { viewModel.setGlobalMixFallback(it) }
             )
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Active Audio Sessions List
             Text(
                 text = "Perangkat: ${telemetry.outputDevice.displayName} (${telemetry.sampleRateHz / 1000} kHz)",
                 color = PowerAmoledColors.TextSecondary,
@@ -198,13 +208,13 @@ fun PresetsAndSettingsScreen(
                             val srInfo = if (s.streamSampleRateHz > 0) "${s.streamSampleRateHz / 1000} kHz" else "Aktif"
                             Text(
                                 text = "Sesi #${s.sessionId} • $srInfo",
-                                color = PowerAmoledColors.PureEmerald,
+                                color = curveColor,
                                 fontSize = 10.sp
                             )
                         }
                         Text(
                             text = "L & R",
-                            color = PowerAmoledColors.LeftCyan,
+                            color = leftColor,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
                         )
@@ -214,11 +224,11 @@ fun PresetsAndSettingsScreen(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // ADB DUMP Advanced Session Tracking + Fixed Scan Notification
             SettingToggleRow(
                 title = if (telemetry.adbDumpGranted) "Deteksi Sesi ADB: Aktif ✓" else "Deteksi Sesi ADB: Belum Aktif",
                 subtitle = "Tangkap semua aplikasi musik & sample rate asli tanpa bentrok.",
                 checked = state.adbDumpTrackingEnabled,
+                accentColor = uiAccent,
                 onToggle = { viewModel.setAdbDumpTrackingEnabled(it) }
             )
 
@@ -227,6 +237,7 @@ fun PresetsAndSettingsScreen(
             CommandCopyBox(
                 title = "Perintah Izin Sesi (Brevent / LADB):",
                 command = AdbAudioFlingerTracker.BREVENT_GRANT_DUMP_CMD,
+                accentColor = uiAccent,
                 onCopy = {
                     clipboard.setText(AnnotatedString(AdbAudioFlingerTracker.BREVENT_GRANT_DUMP_CMD))
                     copyFeedback = "Perintah izin DUMP disalin."
@@ -238,6 +249,7 @@ fun PresetsAndSettingsScreen(
             CommandCopyBox(
                 title = "Opsional Bluetooth (Matikan Absolute Volume):",
                 command = AdbAudioFlingerTracker.BREVENT_DISABLE_BT_ABS_VOL_CMD,
+                accentColor = uiAccent,
                 onCopy = {
                     clipboard.setText(AnnotatedString(AdbAudioFlingerTracker.BREVENT_DISABLE_BT_ABS_VOL_CMD))
                     copyFeedback = "Perintah Bluetooth disalin."
@@ -248,7 +260,7 @@ fun PresetsAndSettingsScreen(
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = msg,
-                    color = PowerAmoledColors.GainLowLime,
+                    color = uiAccent,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -278,7 +290,7 @@ fun PresetsAndSettingsScreen(
                     }
                 },
                 enabled = !isScanning,
-                colors = ButtonDefaults.buttonColors(containerColor = PowerAmoledColors.LeftCyan),
+                colors = ButtonDefaults.buttonColors(containerColor = uiAccent),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
@@ -289,10 +301,9 @@ fun PresetsAndSettingsScreen(
                 )
             }
 
-            // Inline, auto-clearing scan feedback right below the button
             scanFeedback?.let { (message, ok) ->
                 Spacer(modifier = Modifier.height(6.dp))
-                val col = if (ok) PowerAmoledColors.PureEmerald else PowerAmoledColors.GainMidYellow
+                val col = if (ok) curveColor else PowerAmoledColors.HeadroomWarnYellow
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -311,8 +322,67 @@ fun PresetsAndSettingsScreen(
             }
         }
 
-        // 2. Sound Character, Dual RTA & Device Preset
-        SectionCard(title = "Suara & Tampilan") {
+        // 2. Separate 12-Color Theme Customization (Zero Red Clash!)
+        SectionCard(title = "Warna Tampilan (12 Pilihan)") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Warna merah dikhususkan untuk peringatan Clip (> 0 dB).",
+                    color = PowerAmoledColors.TextSecondary,
+                    fontSize = 11.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = { viewModel.resetThemeColors() }) {
+                    Text("Reset", color = uiAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            ColorPaletteSelectorBlock(
+                label = ThemeColorTarget.EQ_FADERS.label,
+                selectedIndex = state.eqFaderColorIndex,
+                onSelect = { viewModel.setThemeColorIndex(ThemeColorTarget.EQ_FADERS, it) }
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            ColorPaletteSelectorBlock(
+                label = ThemeColorTarget.LEFT_CHANNEL.label,
+                selectedIndex = state.leftChannelColorIndex,
+                onSelect = { viewModel.setThemeColorIndex(ThemeColorTarget.LEFT_CHANNEL, it) }
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            ColorPaletteSelectorBlock(
+                label = ThemeColorTarget.RIGHT_CHANNEL.label,
+                selectedIndex = state.rightChannelColorIndex,
+                onSelect = { viewModel.setThemeColorIndex(ThemeColorTarget.RIGHT_CHANNEL, it) }
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            ColorPaletteSelectorBlock(
+                label = ThemeColorTarget.CURVE_MAIN_RTA.label,
+                selectedIndex = state.curveAndMainRtaColorIndex,
+                onSelect = { viewModel.setThemeColorIndex(ThemeColorTarget.CURVE_MAIN_RTA, it) }
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            ColorPaletteSelectorBlock(
+                label = ThemeColorTarget.UI_ACCENT.label,
+                selectedIndex = state.uiAccentColorIndex,
+                onSelect = { viewModel.setThemeColorIndex(ThemeColorTarget.UI_ACCENT, it) }
+            )
+        }
+
+        // 3. Sound Character, EQ Scale & Dual/Combined RTA Controls
+        SectionCard(title = "Suara & Grafik RTA") {
             Text(
                 text = "Mode Band",
                 color = PowerAmoledColors.TextPrimary,
@@ -328,20 +398,19 @@ fun PresetsAndSettingsScreen(
             ) {
                 EqTopology.entries.forEach { topo ->
                     val sel = state.eqTopology == topo
-                    val accent = if (topo == EqTopology.CASCADE) PowerAmoledColors.PureEmerald else PowerAmoledColors.LeftCyan
                     Box(
                         modifier = Modifier
                             .weight(1f)
                             .clip(RoundedCornerShape(12.dp))
-                            .background(if (sel) accent.copy(alpha = 0.18f) else PowerAmoledColors.SurfaceCard)
-                            .border(1.dp, if (sel) accent else PowerAmoledColors.BorderSubtle, RoundedCornerShape(12.dp))
+                            .background(if (sel) uiAccent.copy(alpha = 0.18f) else PowerAmoledColors.SurfaceCard)
+                            .border(1.dp, if (sel) uiAccent else PowerAmoledColors.BorderSubtle, RoundedCornerShape(12.dp))
                             .clickable { viewModel.setEqTopology(topo) }
                             .padding(vertical = 9.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = topo.label,
-                            color = if (sel) accent else PowerAmoledColors.TextSecondary,
+                            color = if (sel) uiAccent else PowerAmoledColors.TextSecondary,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold
                         )
@@ -350,6 +419,40 @@ fun PresetsAndSettingsScreen(
             }
 
             Spacer(modifier = Modifier.height(10.dp))
+
+            // Recommended Feature: Proportional EQ Strength Scale (50% - 150%)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Skala Kekuatan EQ: ${state.eqScalePercent}%",
+                    color = PowerAmoledColors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                if (state.eqScalePercent != 100) {
+                    Text(
+                        text = "Reset 100%",
+                        color = uiAccent,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.clickable { viewModel.setEqScalePercent(100) }
+                    )
+                }
+            }
+            Slider(
+                value = state.eqScalePercent.toFloat(),
+                onValueChange = { viewModel.setEqScalePercent((it / 5f).roundToInt() * 5) },
+                valueRange = 50f..150f,
+                colors = SliderDefaults.colors(
+                    thumbColor = uiAccent,
+                    activeTrackColor = uiAccent
+                )
+            )
+
+            Spacer(modifier = Modifier.height(4.dp))
 
             val widthLabel = when {
                 state.smoothnessQMultiplier < 0.85 -> "Lebar (${String.format(java.util.Locale.US, "%.2fx", state.smoothnessQMultiplier)})"
@@ -367,17 +470,28 @@ fun PresetsAndSettingsScreen(
                 onValueChange = { viewModel.setSmoothness(it.toDouble()) },
                 valueRange = 0.65f..1.50f,
                 colors = SliderDefaults.colors(
-                    thumbColor = PowerAmoledColors.LeftCyan,
-                    activeTrackColor = PowerAmoledColors.LeftCyan
+                    thumbColor = uiAccent,
+                    activeTrackColor = uiAccent
                 )
             )
 
-            Spacer(modifier = Modifier.height(4.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
             SettingToggleRow(
-                title = "Grafik RTA L & R",
-                subtitle = "Tampilkan spektrum frekuensi kiri & kanan secara langsung.",
+                title = "RTA Gabungan (Kotak Kurva Panjang)",
+                subtitle = "Tampilkan grafik gabungan L+R di dalam kotak garis kurva utama.",
+                checked = state.combinedRtaEnabled,
+                accentColor = uiAccent,
+                onToggle = { viewModel.setCombinedRtaEnabled(it) }
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            SettingToggleRow(
+                title = "RTA Terpisah (RTA L & RTA R)",
+                subtitle = "Tampilkan 2 kotak grafik sinyal Kiri & Kanan secara berdampingan.",
                 checked = state.liveSpectrumEnabled,
+                accentColor = uiAccent,
                 onToggle = { viewModel.setLiveSpectrumEnabled(it) }
             )
 
@@ -405,12 +519,12 @@ fun PresetsAndSettingsScreen(
                         )
                         Text(
                             text = boundPresetName,
-                            color = PowerAmoledColors.GainLowLime,
+                            color = curveColor,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
-                    Text("Pilih", color = PowerAmoledColors.LeftCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Pilih", color = uiAccent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
 
                 DropdownMenu(
@@ -438,7 +552,7 @@ fun PresetsAndSettingsScreen(
             }
         }
 
-        // 3. Audio Smoothness & FFT Resolution
+        // 4. Audio Smoothness & FFT Resolution
         SectionCard(title = "Kualitas Audio") {
             Text(
                 text = "Kehalusan Frekuensi",
@@ -456,7 +570,7 @@ fun PresetsAndSettingsScreen(
                         title = mode.label,
                         subtitle = mode.detail,
                         selected = selected,
-                        accentColor = PowerAmoledColors.PureEmerald,
+                        accentColor = curveColor,
                         onClick = { viewModel.setStageResolutionMode(mode) }
                     )
                 }
@@ -480,19 +594,20 @@ fun PresetsAndSettingsScreen(
                         title = block.label,
                         subtitle = block.detail,
                         selected = selected,
-                        accentColor = PowerAmoledColors.LeftCyan,
+                        accentColor = uiAccent,
                         onClick = { viewModel.setFftBlockSize(block) }
                     )
                 }
             }
         }
 
-        // 4. Output Limits & System Startup
+        // 5. Output Limits & System Startup
         SectionCard(title = "Output & Sistem") {
             SettingToggleRow(
                 title = "Auto 0 dB",
                 subtitle = "Turunkan gain otomatis jika kurva melewati batas 0 dB.",
                 checked = state.autoPreampHeadroom,
+                accentColor = uiAccent,
                 onToggle = { viewModel.toggleAutoPreamp() }
             )
 
@@ -509,8 +624,8 @@ fun PresetsAndSettingsScreen(
                     onValueChange = { viewModel.setHeadroomMarginDb(-it.toDouble()) },
                     valueRange = 0.0f..6.0f,
                     colors = SliderDefaults.colors(
-                        thumbColor = PowerAmoledColors.PureEmerald,
-                        activeTrackColor = PowerAmoledColors.PureEmerald
+                        thumbColor = curveColor,
+                        activeTrackColor = curveColor
                     )
                 )
             }
@@ -518,9 +633,20 @@ fun PresetsAndSettingsScreen(
             Spacer(modifier = Modifier.height(6.dp))
 
             SettingToggleRow(
+                title = "Kunci Slider Equalizer",
+                subtitle = "Cegah slider tergeser tidak sengaja (bisa juga lewat ikon gembok).",
+                checked = state.slidersLocked,
+                accentColor = uiAccent,
+                onToggle = { viewModel.toggleSlidersLocked() }
+            )
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            SettingToggleRow(
                 title = "Limiter Pengaman",
                 subtitle = "Biarkan nonaktif untuk suara murni tanpa kompresi.",
                 checked = state.safetyCeilingLimiter,
+                accentColor = uiAccent,
                 onToggle = { viewModel.toggleSafetyLimiter() }
             )
 
@@ -530,6 +656,7 @@ fun PresetsAndSettingsScreen(
                 title = "Rentang Gain ±24 dB",
                 subtitle = "Perluas batas slider frekuensi dari ±15 dB ke ±24 dB.",
                 checked = state.maxGainRangeDb > 18.0,
+                accentColor = uiAccent,
                 onToggle = { enabled -> viewModel.setMaxGainRange(if (enabled) 24.0 else 15.0) }
             )
 
@@ -539,8 +666,83 @@ fun PresetsAndSettingsScreen(
                 title = "Mulai Otomatis saat HP Menyala",
                 subtitle = "Jalankan equalizer otomatis setelah restart perangkat.",
                 checked = state.startOnBoot,
+                accentColor = uiAccent,
                 onToggle = { viewModel.setStartOnBoot(it) }
             )
+        }
+    }
+}
+
+@Composable
+private fun ColorPaletteSelectorBlock(
+    label: String,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit
+) {
+    val selectedOption = PowerAmoledColors.Palette12[selectedIndex.coerceIn(0, PowerAmoledColors.Palette12.lastIndex)]
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(PowerAmoledColors.SurfaceCard)
+            .padding(horizontal = 10.dp, vertical = 9.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                color = PowerAmoledColors.TextPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = selectedOption.name,
+                color = selectedOption.color,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
+        Spacer(modifier = Modifier.height(7.dp))
+
+        // Clean 2x6 grid of 12 distinct non-red swatches (fits every phone screen without clipping)
+        val rows = PowerAmoledColors.Palette12.chunked(6)
+        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            rows.forEach { rowItems ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    rowItems.forEach { swatch ->
+                        val isSelected = swatch.index == selectedOption.index
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .background(swatch.color.copy(alpha = if (isSelected) 1f else 0.82f))
+                                .border(
+                                    width = if (isSelected) 2.5.dp else 1.dp,
+                                    color = if (isSelected) Color.White else Color.Black.copy(alpha = 0.35f),
+                                    shape = CircleShape
+                                )
+                                .clickable { onSelect(swatch.index) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (isSelected) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(PowerAmoledColors.BgPitchBlack)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -598,7 +800,7 @@ private fun ChoiceOptionRow(
             Text(text = subtitle, color = PowerAmoledColors.TextSecondary, fontSize = 10.sp)
         }
         if (selected) {
-            Text("Aktif", color = PowerAmoledColors.GainLowLime, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+            Text("Aktif", color = accentColor, fontSize = 10.sp, fontWeight = FontWeight.Bold)
         }
     }
 }
@@ -607,6 +809,7 @@ private fun ChoiceOptionRow(
 private fun CommandCopyBox(
     title: String,
     command: String,
+    accentColor: Color,
     onCopy: () -> Unit
 ) {
     Column(
@@ -631,7 +834,7 @@ private fun CommandCopyBox(
             )
             Text(
                 text = "SALIN",
-                color = PowerAmoledColors.GainLowLime,
+                color = accentColor,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold
             )
@@ -639,7 +842,7 @@ private fun CommandCopyBox(
         Spacer(modifier = Modifier.height(3.dp))
         Text(
             text = command,
-            color = PowerAmoledColors.LeftCyan,
+            color = accentColor,
             fontSize = 11.sp,
             fontFamily = FontFamily.Monospace
         )
@@ -651,6 +854,7 @@ private fun SettingToggleRow(
     title: String,
     subtitle: String,
     checked: Boolean,
+    accentColor: Color,
     onToggle: (Boolean) -> Unit
 ) {
     Row(
@@ -662,6 +866,13 @@ private fun SettingToggleRow(
             Text(text = title, color = PowerAmoledColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             Text(text = subtitle, color = PowerAmoledColors.TextSecondary, fontSize = 11.sp)
         }
-        Switch(checked = checked, onCheckedChange = onToggle)
+        Switch(
+            checked = checked,
+            onCheckedChange = onToggle,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = PowerAmoledColors.BgPitchBlack,
+                checkedTrackColor = accentColor
+            )
+        )
     }
 }

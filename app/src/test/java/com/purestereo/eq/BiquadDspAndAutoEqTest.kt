@@ -200,13 +200,95 @@ class BiquadDspAndAutoEqTest {
     }
 
     @Test
-    fun dualRtaBarCentersSpan20HzTo20kHzLogarithmically() {
-        val centers = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.computeBarCentersHz(48000.0)
-        assertEquals(32, centers.size)
-        assertEquals(20.0, centers.first(), 0.05)
-        assertEquals(20000.0, centers.last(), 5.0)
-        for (i in 0 until centers.lastIndex) {
-            assertTrue(centers[i] < centers[i + 1])
+    fun dualAndCombinedRtaBarCentersSpan20HzTo20kHzLogarithmically() {
+        val split32 = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.computeBarCentersHz(32, 48000.0)
+        val comb64 = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.computeBarCentersHz(64, 48000.0)
+        assertEquals(32, split32.size)
+        assertEquals(64, comb64.size)
+        assertEquals(20.0, split32.first(), 0.05)
+        assertEquals(20000.0, split32.last(), 5.0)
+        assertEquals(20.0, comb64.first(), 0.05)
+        assertEquals(20000.0, comb64.last(), 5.0)
+        for (i in 0 until split32.lastIndex) assertTrue(split32[i] < split32[i + 1])
+        for (i in 0 until comb64.lastIndex) assertTrue(comb64[i] < comb64[i + 1])
+    }
+
+    @Test
+    fun postEqRtaNeverFalseClipsBelowZeroDbAndClipsOnlyOnTruePositiveOvers() {
+        // Exact user screenshot scenario: Peak L = -1.8 dB, Peak R = -13.8 dB (Trim R = -12 dB), full-scale 0.0 dBFS song
+        val belowZero = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.evaluatePostEqBin(
+            rawInputDbfs = 0.0f,
+            netGainLeftDb = -1.8f,
+            netGainRightDb = -13.8f
+        )
+        assertTrue(belowZero.hasSignal)
+        assertEquals(-1.8f, belowZero.unclampedLeftDb, 0.01f)
+        assertEquals(-13.8f, belowZero.unclampedRightDb, 0.01f)
+        assertTrue("Expected NO false Left clip when Peak EQ is -1.8 dB", !belowZero.isLeftClipping)
+        assertTrue("Expected NO false Right clip when Peak EQ is -13.8 dB", !belowZero.isRightClipping)
+
+        // Flat 0.0 dB EQ on brickwall-mastered 0.0 dBFS song -> NOT EQ clipping
+        val flatZero = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.evaluatePostEqBin(
+            rawInputDbfs = 0.0f,
+            netGainLeftDb = 0.0f,
+            netGainRightDb = 0.0f
+        )
+        assertTrue(!flatZero.isLeftClipping && !flatZero.isRightClipping)
+
+        // Boosted +4.0 dB EQ on quiet -15.0 dBFS passage -> post = -11.0 dBFS -> NOT clipping
+        val quietBoost = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.evaluatePostEqBin(
+            rawInputDbfs = -15.0f,
+            netGainLeftDb = 4.0f,
+            netGainRightDb = 0.0f
+        )
+        assertTrue(!quietBoost.isLeftClipping)
+
+        // Boosted +4.0 dB EQ on loud -1.5 dBFS hit -> post = +2.5 dBFS (> 0 dBFS) -> TRUE CLIP!
+        val trueClip = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.evaluatePostEqBin(
+            rawInputDbfs = -1.5f,
+            netGainLeftDb = 4.0f,
+            netGainRightDb = -2.0f
+        )
+        assertTrue("Expected Left channel to flag true >0 dBFS clipping", trueClip.isLeftClipping)
+        assertTrue("Expected Right channel (-3.5 dBFS) NOT to clip", !trueClip.isRightClipping)
+    }
+
+    @Test
+    fun palette12HasTwelveDistinctNonRedColorsAndClampsSafely() {
+        val palette = com.purestereo.eq.ui.theme.PowerAmoledColors.Palette12
+        val clipRed = com.purestereo.eq.ui.theme.PowerAmoledColors.ClipRed
+        assertEquals(12, palette.size)
+        // Verify safe index clamping
+        assertEquals(palette.first().color, com.purestereo.eq.ui.theme.PowerAmoledColors.paletteColor(-5))
+        assertEquals(palette.last().color, com.purestereo.eq.ui.theme.PowerAmoledColors.paletteColor(99))
+
+        // Verify none of the 12 colors is visually close to ClipRed (#FF1744: R=1.0, G=0.09, B=0.27)
+        for (swatch in palette) {
+            val dr = swatch.color.red - clipRed.red
+            val dg = swatch.color.green - clipRed.green
+            val db = swatch.color.blue - clipRed.blue
+            val dist = kotlin.math.sqrt((dr * dr + dg * dg + db * db).toDouble())
+            assertTrue("Swatch ${swatch.name} too close to ClipRed (dist=$dist)", dist > 0.35)
         }
+    }
+
+    @Test
+    fun eqScalePercentScalesBandsAndShelvesWithoutMutatingPreampOrTrim() {
+        val base = ChannelProfile(
+            preampDb = -6.0,
+            trimDb = -3.0,
+            bassToneDb = 4.0,
+            trebleToneDb = 2.0,
+            graphicBands = GraphicBandCount.BANDS_10.frequencies().mapIndexed { i, f ->
+                EqBand(i, f, if (i == 0) 10.0 else -4.0, 1.414, FilterType.PEAKING, true)
+            }
+        )
+        val half = base.scaledForDsp(50)
+        assertEquals(-6.0, half.preampDb, 0.001)
+        assertEquals(-3.0, half.trimDb, 0.001)
+        assertEquals(2.0, half.bassToneDb, 0.001)
+        assertEquals(1.0, half.trebleToneDb, 0.001)
+        assertEquals(5.0, half.graphicBands[0].gainDb, 0.001)
+        assertEquals(-2.0, half.graphicBands[1].gainDb, 0.001)
     }
 }

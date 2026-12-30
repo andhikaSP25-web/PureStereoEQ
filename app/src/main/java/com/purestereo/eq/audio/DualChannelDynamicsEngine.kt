@@ -337,9 +337,12 @@ class DualChannelDynamicsEngine(
             val sr = resolvePrimarySampleRateHzLocked().toDouble()
             val effectiveStageMode = sessions.values.firstOrNull()?.actualStageMode ?: state.stageResolutionMode
 
+            val scaledLeft = state.leftChannel.scaledForDsp(state.eqScalePercent)
+            val scaledRight = state.rightChannel.scaledForDsp(state.eqScalePercent)
+
             val computed = BiquadDspMath.computeStereoDynamicsSpecs(
-                left = state.leftChannel,
-                right = state.rightChannel,
+                left = scaledLeft,
+                right = scaledRight,
                 mode = state.eqMode,
                 topology = state.eqTopology,
                 smoothnessQMultiplier = state.smoothnessQMultiplier,
@@ -357,8 +360,8 @@ class DualChannelDynamicsEngine(
                     leftSpec to rightSpec
                 } else {
                     BiquadDspMath.computeStereoDynamicsSpecs(
-                        left = state.leftChannel,
-                        right = state.rightChannel,
+                        left = scaledLeft,
+                        right = scaledRight,
                         mode = state.eqMode,
                         topology = state.eqTopology,
                         smoothnessQMultiplier = state.smoothnessQMultiplier,
@@ -485,8 +488,8 @@ class DualChannelDynamicsEngine(
             val postEqR = if (usePost) DynamicsProcessing.Eq(true, true, stageBandCount) else null
 
             val (leftSpec, rightSpec) = BiquadDspMath.computeStereoDynamicsSpecs(
-                left = latestState.leftChannel,
-                right = latestState.rightChannel,
+                left = latestState.leftChannel.scaledForDsp(latestState.eqScalePercent),
+                right = latestState.rightChannel.scaledForDsp(latestState.eqScalePercent),
                 mode = latestState.eqMode,
                 topology = latestState.eqTopology,
                 smoothnessQMultiplier = latestState.smoothnessQMultiplier,
@@ -656,8 +659,8 @@ class DualChannelDynamicsEngine(
     private fun applyLatestComputationToSessionLocked(sessionId: Int, forceFullPush: Boolean) {
         val holder = sessions[sessionId] ?: return
         val computed = BiquadDspMath.computeStereoDynamicsSpecs(
-            left = latestState.leftChannel,
-            right = latestState.rightChannel,
+            left = latestState.leftChannel.scaledForDsp(latestState.eqScalePercent),
+            right = latestState.rightChannel.scaledForDsp(latestState.eqScalePercent),
             mode = latestState.eqMode,
             topology = latestState.eqTopology,
             smoothnessQMultiplier = latestState.smoothnessQMultiplier,
@@ -828,7 +831,7 @@ class DualChannelDynamicsEngine(
 
     private fun resolveAppLabel(sessionId: Int, packageName: String): String {
         if (sessionId == 0) return "Output Global"
-        if (packageName == appContext.packageName) return "PureStereo EQ"
+        if (packageName == appContext.packageName) return "EqualizerSP"
         if (packageName.isBlank() || packageName.startsWith("uid.")) return "Sesi Audio #$sessionId"
         return try {
             val pm = appContext.packageManager

@@ -18,6 +18,7 @@ import com.purestereo.eq.model.StageResolutionMode
 import com.purestereo.eq.model.StereoChannelMode
 import com.purestereo.eq.model.StereoEqState
 import com.purestereo.eq.model.StereoPreset
+import com.purestereo.eq.model.ThemeColorTarget
 import com.purestereo.eq.service.EqualizerForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharingStarted
@@ -67,8 +68,11 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
         val points = 180
         val freqs = BiquadDspMath.generateLogFrequencies(points)
 
+        val scaledLeft = state.leftChannel.scaledForDsp(state.eqScalePercent)
+        val scaledRight = state.rightChannel.scaledForDsp(state.eqScalePercent)
+
         val rawLeft = BiquadDspMath.computeResponseCurveDb(
-            channel = state.leftChannel,
+            channel = scaledLeft,
             mode = state.eqMode,
             topology = state.eqTopology,
             smoothnessQMultiplier = state.smoothnessQMultiplier,
@@ -81,7 +85,7 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
             rawLeft
         } else {
             BiquadDspMath.computeResponseCurveDb(
-                channel = state.rightChannel,
+                channel = scaledRight,
                 mode = state.eqMode,
                 topology = state.eqTopology,
                 smoothnessQMultiplier = state.smoothnessQMultiplier,
@@ -123,32 +127,65 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Feed exact 32-band Left & Right transfer curves to Dual RTA (RTA L & RTA R)
-        val rtaCount = LiveAudioSpectrumAnalyzer.BAR_COUNT
-        if (identical) {
-            val zeros = FloatArray(rtaCount)
-            rtaAnalyzer.updateStereoTransferCurve(zeros, zeros, state.masterEnabled)
+        // Feed exact post-EQ net transfer curves (32-bar Split RTA + 64-bar Combined L+R RTA)
+        val splitCount = LiveAudioSpectrumAnalyzer.SPLIT_BAR_COUNT
+        val combCount = LiveAudioSpectrumAnalyzer.COMBINED_BAR_COUNT
+
+        val rtaLeft32 = BiquadDspMath.computeResponseCurveDb(
+            channel = scaledLeft,
+            mode = state.eqMode,
+            topology = state.eqTopology,
+            smoothnessQMultiplier = state.smoothnessQMultiplier,
+            sampleRateHz = sr,
+            pointCount = splitCount,
+            includePreamp = false
+        ).also { arr -> for (i in arr.indices) arr[i] += offsetL }
+
+        val rtaRight32 = if (identical) {
+            rtaLeft32
         } else {
-            val rtaLeft = BiquadDspMath.computeResponseCurveDb(
-                channel = state.leftChannel,
+            BiquadDspMath.computeResponseCurveDb(
+                channel = scaledRight,
                 mode = state.eqMode,
                 topology = state.eqTopology,
                 smoothnessQMultiplier = state.smoothnessQMultiplier,
                 sampleRateHz = sr,
-                pointCount = rtaCount,
-                includePreamp = false
-            ).also { arr -> for (i in arr.indices) arr[i] += offsetL }
-            val rtaRight = BiquadDspMath.computeResponseCurveDb(
-                channel = state.rightChannel,
-                mode = state.eqMode,
-                topology = state.eqTopology,
-                smoothnessQMultiplier = state.smoothnessQMultiplier,
-                sampleRateHz = sr,
-                pointCount = rtaCount,
+                pointCount = splitCount,
                 includePreamp = false
             ).also { arr -> for (i in arr.indices) arr[i] += offsetR }
-            rtaAnalyzer.updateStereoTransferCurve(rtaLeft, rtaRight, state.masterEnabled)
         }
+
+        val rtaLeft64 = BiquadDspMath.computeResponseCurveDb(
+            channel = scaledLeft,
+            mode = state.eqMode,
+            topology = state.eqTopology,
+            smoothnessQMultiplier = state.smoothnessQMultiplier,
+            sampleRateHz = sr,
+            pointCount = combCount,
+            includePreamp = false
+        ).also { arr -> for (i in arr.indices) arr[i] += offsetL }
+
+        val rtaRight64 = if (identical) {
+            rtaLeft64
+        } else {
+            BiquadDspMath.computeResponseCurveDb(
+                channel = scaledRight,
+                mode = state.eqMode,
+                topology = state.eqTopology,
+                smoothnessQMultiplier = state.smoothnessQMultiplier,
+                sampleRateHz = sr,
+                pointCount = combCount,
+                includePreamp = false
+            ).also { arr -> for (i in arr.indices) arr[i] += offsetR }
+        }
+
+        rtaAnalyzer.updatePostEqTransferCurves(
+            leftNet32Db = rtaLeft32,
+            rightNet32Db = rtaRight32,
+            leftNet64Db = rtaLeft64,
+            rightNet64Db = rtaRight64,
+            masterEnabled = state.masterEnabled
+        )
 
         StereoCurveUiData(
             leftCurveDb = netLeft,
@@ -176,7 +213,8 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun scanAudioSessions(): AudioScanResult = app.scanAudioFlingerSessionsNow()
 
     fun startRtaIfEnabled() {
-        if (eqState.value.liveSpectrumEnabled) {
+        val s = eqState.value
+        if (s.liveSpectrumEnabled || s.combinedRtaEnabled) {
             val sid = telemetry.value.primarySessionId
             rtaAnalyzer.start(sid)
         } else {
@@ -186,6 +224,10 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopRta() {
         rtaAnalyzer.stop()
+    }
+
+    fun resetRtaPeaks() {
+        rtaAnalyzer.resetPeakHolds()
     }
 
     fun toggleMasterEnabled() {
@@ -217,6 +259,12 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleAutoPreamp() = repository.setAutoPreampHeadroom(!eqState.value.autoPreampHeadroom)
     fun toggleSafetyLimiter() = repository.setSafetyCeilingLimiter(!eqState.value.safetyCeilingLimiter)
+    fun toggleSlidersLocked() = repository.setSlidersLocked(!eqState.value.slidersLocked)
+    fun setEqScalePercent(percent: Int) = repository.setEqScalePercent(percent)
+    fun setThemeColorIndex(target: ThemeColorTarget, colorIndex: Int) =
+        repository.setThemeColorIndex(target, colorIndex)
+    fun resetThemeColors() = repository.resetThemeColors()
+
     fun setSmoothness(mult: Double) = repository.setSmoothnessQMultiplier(mult)
     fun setGlobalMixFallback(enabled: Boolean) = repository.setGlobalMixFallback(enabled)
     fun setMaxGainRange(rangeDb: Double) = repository.setMaxGainRangeDb(rangeDb)
@@ -225,9 +273,15 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     fun setStageResolutionMode(mode: StageResolutionMode) = repository.setStageResolutionMode(mode)
     fun setAdbDumpTrackingEnabled(enabled: Boolean) = repository.setAdbDumpTrackingEnabled(enabled)
     fun setHeadroomMarginDb(marginDb: Double) = repository.setHeadroomMarginDb(marginDb)
+
+    fun setCombinedRtaEnabled(enabled: Boolean) {
+        repository.setCombinedRtaEnabled(enabled)
+        startRtaIfEnabled()
+    }
+
     fun setLiveSpectrumEnabled(enabled: Boolean) {
         repository.setLiveSpectrumEnabled(enabled)
-        if (enabled) startRtaIfEnabled() else stopRta()
+        startRtaIfEnabled()
     }
 
     fun copyLeftToRight() = repository.copyLeftToRight()

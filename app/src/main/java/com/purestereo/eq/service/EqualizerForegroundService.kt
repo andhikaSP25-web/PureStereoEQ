@@ -374,7 +374,7 @@ class EqualizerForegroundService : Service() {
         } else {
             String.format(java.util.Locale.US, "%.1f kHz", snap.sampleRateHz / 1000.0)
         }
-        val title = if (snap.enabled) "PureStereo EQ • ${snap.presetName}" else "PureStereo EQ • Nonaktif"
+        val title = if (snap.enabled) "EqualizerSP • ${snap.presetName}" else "EqualizerSP • Nonaktif"
         val subtitle = "$stereoTag • $srKhz • ${snap.sessionLabel}"
 
         return NotificationCompat.Builder(this, CHANNEL_ID)

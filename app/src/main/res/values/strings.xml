@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">PureStereo EQ</string>
-    <string name="notif_channel_name">Layanan Equalizer Aktif</string>
-    <string name="notif_channel_desc">Menjaga equalizer stereo tetap berjalan stabil di latar belakang.</string>
+    <string name="app_name">EqualizerSP</string>
+    <string name="notif_channel_name">Layanan EqualizerSP</string>
+    <string name="notif_channel_desc">Menjaga pemrosesan audio stereo tetap aktif di latar belakang.</string>
 </resources>

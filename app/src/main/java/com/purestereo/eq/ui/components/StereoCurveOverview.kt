@@ -26,7 +26,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -44,18 +43,27 @@ import com.purestereo.eq.ui.theme.PowerAmoledColors
 import kotlin.math.max
 
 /**
- * Interactive 20 Hz – 20 kHz EQ Frequency Curve + Side-by-Side Dual RTA (RTA L & RTA R).
+ * Interactive 20 Hz – 20 kHz EQ Frequency Curve (with optional Combined L+R RTA inside the wide box)
+ * plus optional Side-by-Side Dual RTA (RTA L & RTA R) cards below.
+ *
+ * Red ([PowerAmoledColors.ClipRed]) is reserved strictly and exclusively for true > 0 dB / CLIP! events.
  */
 @Composable
 fun StereoCurveOverviewBox(
     curveData: StereoCurveUiData,
     rtaSnapshot: LiveRtaSnapshot,
-    liveSpectrumEnabled: Boolean,
+    combinedRtaEnabled: Boolean,
+    splitRtaEnabled: Boolean,
+    curveMainColor: Color,
+    leftColor: Color,
+    rightColor: Color,
+    accentColor: Color,
     maxRangeDb: Float,
     viewportStartFraction: Float,
     viewportWidthFraction: Float,
     onScrubFraction: (Float) -> Unit,
     onSnapPreampZeroDb: () -> Unit,
+    onResetRtaPeaks: () -> Unit,
     onRequestRtaPermission: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -64,6 +72,7 @@ fun StereoCurveOverviewBox(
 
     val worstEqNetPeak = max(curveData.leftPeakNetDb, curveData.rightPeakNetDb)
     val eqOverZeroDb = worstEqNetPeak > 0.15f
+    val wideBoxAlertRed = eqOverZeroDb || (combinedRtaEnabled && rtaSnapshot.isCombinedClipping)
 
     Column(modifier = modifier.fillMaxWidth()) {
         // 1. EQ Peak & 1-Tap 0 dB Header
@@ -78,13 +87,13 @@ fun StereoCurveOverviewBox(
                 val sign = if (curveData.leftPeakNetDb > 0.04f) "+" else ""
                 "Peak EQ: ${formatFrequencyCompact(curveData.leftPeakFreqHz)}Hz ($sign${formatDbOneDecimal(curveData.leftPeakNetDb.toDouble())}dB)"
             } else {
-                "Peak L: ${formatFrequencyCompact(curveData.leftPeakFreqHz)}Hz (${formatDbOneDecimal(curveData.leftPeakNetDb.toDouble())}dB)  •  R: ${formatFrequencyCompact(curveData.rightPeakFreqHz)}Hz (${formatDbOneDecimal(curveData.rightPeakNetDb.toDouble())}dB)"
+                "Peak L: ${formatFrequencyCompact(curveData.leftPeakFreqHz)}Hz (${formatDbOneDecimal(curveData.leftPeakNetDb.toDouble())}dB) • R: ${formatFrequencyCompact(curveData.rightPeakFreqHz)}Hz (${formatDbOneDecimal(curveData.rightPeakNetDb.toDouble())}dB)"
             }
             Text(
                 text = eqPeakText,
                 color = when {
-                    eqOverZeroDb -> Color(0xFFFF3B30)
-                    worstEqNetPeak >= -1.0f -> PowerAmoledColors.PureEmerald
+                    eqOverZeroDb -> PowerAmoledColors.ClipRed
+                    worstEqNetPeak >= -1.0f -> curveMainColor
                     else -> PowerAmoledColors.TextSecondary
                 },
                 fontSize = 10.sp,
@@ -96,12 +105,12 @@ fun StereoCurveOverviewBox(
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
                     .background(
-                        if (eqOverZeroDb) Color(0xFFFF3B30).copy(alpha = 0.22f)
+                        if (eqOverZeroDb) PowerAmoledColors.ClipRed.copy(alpha = 0.22f)
                         else PowerAmoledColors.SurfaceCard
                     )
                     .border(
                         1.dp,
-                        if (eqOverZeroDb) Color(0xFFFF3B30) else PowerAmoledColors.BorderSubtle,
+                        if (eqOverZeroDb) PowerAmoledColors.ClipRed else PowerAmoledColors.BorderSubtle,
                         RoundedCornerShape(8.dp)
                     )
                     .clickable { onSnapPreampZeroDb() }
@@ -109,15 +118,15 @@ fun StereoCurveOverviewBox(
             ) {
                 Text(
                     text = "→ 0dB",
-                    color = if (eqOverZeroDb) Color(0xFFFF5252) else PowerAmoledColors.GainLowLime,
+                    color = if (eqOverZeroDb) PowerAmoledColors.ClipRed else accentColor,
                     fontSize = 9.5.sp,
                     fontWeight = FontWeight.ExtraBold
                 )
             }
         }
 
-        // 2. Clean EQ Frequency Curve + 0 dB Ceiling + Fader Viewport Scrubber
-        val curveHeight = if (liveSpectrumEnabled) 60.dp else 84.dp
+        // 2. Wide EQ Frequency Curve + Optional Combined L+R RTA Spectrum + 0 dB Ceiling + Scrubber
+        val curveHeight = if (splitRtaEnabled) 66.dp else 88.dp
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -126,7 +135,7 @@ fun StereoCurveOverviewBox(
                 .background(PowerAmoledColors.SurfaceGraph)
                 .border(
                     width = 1.dp,
-                    color = if (eqOverZeroDb) Color(0xFFFF3B30).copy(alpha = 0.65f)
+                    color = if (wideBoxAlertRed) PowerAmoledColors.ClipRed.copy(alpha = 0.72f)
                     else PowerAmoledColors.BorderSubtle.copy(alpha = 0.45f),
                     shape = RoundedCornerShape(14.dp)
                 )
@@ -172,10 +181,60 @@ fun StereoCurveOverviewBox(
                     )
                 }
 
+                // Combined Stereo L+R RTA Spectrum inside the wide box (when toggled ON in Settings)
+                if (combinedRtaEnabled && rtaSnapshot.isCapturing && rtaSnapshot.combinedSpectrumNorm.isNotEmpty()) {
+                    val bars = rtaSnapshot.combinedSpectrumNorm
+                    val holds = rtaSnapshot.combinedPeakHoldNorm
+                    val clips = rtaSnapshot.combinedClipMask
+                    val count = bars.size.coerceAtLeast(1)
+                    val step = w / count.toFloat()
+                    val barW = (step * 0.70f).coerceAtLeast(1.4f)
+                    val bottomEdge = h - 2.dp.toPx()
+                    // 0 dBFS touches zeroY (the 0 dB line!)
+                    val rtaSpanH = (bottomEdge - zeroY).coerceAtLeast(8f)
+
+                    for (i in bars.indices) {
+                        val mag = bars[i].coerceIn(0f, 1f)
+                        val hold = holds.getOrElse(i) { 0f }.coerceIn(0f, 1f)
+                        val isBinClip = clips.getOrElse(i) { false }
+                        val x = i * step + (step - barW) * 0.5f
+
+                        if (mag > 0.01f) {
+                            val topY = bottomEdge - mag * rtaSpanH
+                            val barCol = if (isBinClip) {
+                                PowerAmoledColors.ClipRed.copy(alpha = 0.65f)
+                            } else {
+                                curveMainColor.copy(alpha = 0.28f)
+                            }
+                            drawRect(
+                                color = barCol,
+                                topLeft = Offset(x, topY),
+                                size = Size(barW, bottomEdge - topY)
+                            )
+                        }
+
+                        if (hold > 0.03f) {
+                            val holdY = bottomEdge - hold * rtaSpanH
+                            val capCol = if (isBinClip) {
+                                PowerAmoledColors.ClipRed
+                            } else {
+                                curveMainColor.copy(alpha = 0.82f)
+                            }
+                            drawLine(
+                                color = capCol,
+                                start = Offset(x, holdY),
+                                end = Offset(x + barW, holdY),
+                                strokeWidth = 1.4.dp.toPx(),
+                                cap = StrokeCap.Round
+                            )
+                        }
+                    }
+                }
+
                 // 0 dB reference ceiling line
                 drawLine(
-                    color = if (eqOverZeroDb) Color(0xFFFF5252).copy(alpha = 0.85f)
-                    else PowerAmoledColors.PureEmerald.copy(alpha = 0.65f),
+                    color = if (wideBoxAlertRed) PowerAmoledColors.ClipRed.copy(alpha = 0.9f)
+                    else curveMainColor.copy(alpha = 0.62f),
                     start = Offset(4.dp.toPx(), zeroY),
                     end = Offset(w - 4.dp.toPx(), zeroY),
                     strokeWidth = 1.2.dp.toPx()
@@ -226,7 +285,7 @@ fun StereoCurveOverviewBox(
                         clipPath.lineTo(w, zeroY)
                         clipPath.close()
                     }
-                    drawPath(path = clipPath, color = Color(0xFFFF3B30).copy(alpha = 0.25f))
+                    drawPath(path = clipPath, color = PowerAmoledColors.ClipRed.copy(alpha = 0.28f))
                 }
 
                 val leftPts = curveData.leftCurveDb
@@ -237,46 +296,41 @@ fun StereoCurveOverviewBox(
                     if (!curveData.isIdentical) drawOverZeroWarningFill(rightPts)
 
                     if (curveData.isIdentical) {
-                        val spectrumBrush = Brush.verticalGradient(
-                            0.00f to PowerAmoledColors.GainHighOrange,
-                            0.25f to PowerAmoledColors.GainMidYellow,
-                            0.45f to PowerAmoledColors.GainLowLime,
-                            0.60f to PowerAmoledColors.GainZeroBlue,
-                            1.00f to PowerAmoledColors.GainCutBlue
-                        )
                         val path = buildSmoothPath(leftPts)
-                        drawPath(path, spectrumBrush, style = Stroke(4.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round), alpha = 0.25f)
-                        drawPath(path, spectrumBrush, style = Stroke(2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+                        drawPath(path, curveMainColor.copy(alpha = 0.26f), style = Stroke(4.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+                        drawPath(path, curveMainColor, style = Stroke(2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
 
                         val px = (curveData.leftPeakIndex.toFloat() / (leftPts.size - 1).coerceAtLeast(1)) * w
                         val py = dbToY(curveData.leftPeakNetDb)
-                        val dotCol = if (curveData.leftPeakNetDb > 0.15f) Color(0xFFFF3B30) else PowerAmoledColors.PureEmerald
+                        val dotCol = if (curveData.leftPeakNetDb > 0.15f) PowerAmoledColors.ClipRed else curveMainColor
                         drawCircle(dotCol.copy(alpha = 0.35f), radius = 6.dp.toPx(), center = Offset(px, py))
                         drawCircle(dotCol, radius = 3.dp.toPx(), center = Offset(px, py))
                     } else {
                         val rightPath = buildSmoothPath(rightPts)
                         val leftPath = buildSmoothPath(leftPts)
 
-                        drawPath(rightPath, PowerAmoledColors.RightOrange.copy(alpha = 0.24f), style = Stroke(4.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
-                        drawPath(rightPath, PowerAmoledColors.RightOrange, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+                        drawPath(rightPath, rightColor.copy(alpha = 0.24f), style = Stroke(4.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+                        drawPath(rightPath, rightColor, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
 
-                        drawPath(leftPath, PowerAmoledColors.LeftCyan.copy(alpha = 0.24f), style = Stroke(4.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
-                        drawPath(leftPath, PowerAmoledColors.LeftCyan, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+                        drawPath(leftPath, leftColor.copy(alpha = 0.24f), style = Stroke(4.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+                        drawPath(leftPath, leftColor, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
 
                         val lx = (curveData.leftPeakIndex.toFloat() / (leftPts.size - 1).coerceAtLeast(1)) * w
                         val ly = dbToY(curveData.leftPeakNetDb)
-                        drawCircle(PowerAmoledColors.LeftCyan, radius = 3.dp.toPx(), center = Offset(lx, ly))
+                        val lDot = if (curveData.leftPeakNetDb > 0.15f) PowerAmoledColors.ClipRed else leftColor
+                        drawCircle(lDot, radius = 3.dp.toPx(), center = Offset(lx, ly))
 
                         val rx = (curveData.rightPeakIndex.toFloat() / (rightPts.size - 1).coerceAtLeast(1)) * w
                         val ry = dbToY(curveData.rightPeakNetDb)
-                        drawCircle(PowerAmoledColors.RightOrange, radius = 3.dp.toPx(), center = Offset(rx, ry))
+                        val rDot = if (curveData.rightPeakNetDb > 0.15f) PowerAmoledColors.ClipRed else rightColor
+                        drawCircle(rDot, radius = 3.dp.toPx(), center = Offset(rx, ry))
                     }
                 }
             }
 
             Text(
                 text = "0dB",
-                color = if (eqOverZeroDb) Color(0xFFFF5252) else PowerAmoledColors.PureEmerald,
+                color = if (wideBoxAlertRed) PowerAmoledColors.ClipRed else curveMainColor,
                 fontSize = 8.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier
@@ -308,59 +362,64 @@ fun StereoCurveOverviewBox(
                         .padding(horizontal = 8.dp, vertical = 2.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(text = "● L", color = PowerAmoledColors.LeftCyan, fontSize = 8.5.sp, fontWeight = FontWeight.Bold)
-                    Text(text = "● R", color = PowerAmoledColors.RightOrange, fontSize = 8.5.sp, fontWeight = FontWeight.Bold)
+                    Text(text = "● L", color = leftColor, fontSize = 8.5.sp, fontWeight = FontWeight.Bold)
+                    Text(text = "● R", color = rightColor, fontSize = 8.5.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }
 
-        // 3. Side-by-Side Dual RTA: [ RTA L ]  |  [ RTA R ]
-        if (liveSpectrumEnabled) {
+        // 3. Permission prompt if either RTA is enabled without RECORD_AUDIO permission
+        val anyRtaWanted = combinedRtaEnabled || splitRtaEnabled
+        if (anyRtaWanted && !rtaSnapshot.permissionGranted) {
             Spacer(modifier = Modifier.height(5.dp))
-            if (!rtaSnapshot.permissionGranted) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(PowerAmoledColors.SurfaceDark)
-                        .border(1.dp, PowerAmoledColors.LeftCyan.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
-                        .clickable { onRequestRtaPermission() }
-                        .padding(vertical = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "Ketuk untuk Mengaktifkan RTA L & RTA R",
-                        color = PowerAmoledColors.LeftCyan,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    SingleChannelRtaCard(
-                        title = "RTA L",
-                        accentColor = PowerAmoledColors.LeftCyan,
-                        bars = rtaSnapshot.leftSpectrumNorm,
-                        holds = rtaSnapshot.leftPeakHoldNorm,
-                        peakFreqHz = rtaSnapshot.leftPeakFreqHz,
-                        peakDbfs = rtaSnapshot.leftPeakDbfs,
-                        isClipping = rtaSnapshot.isLeftClipping,
-                        modifier = Modifier.weight(1f)
-                    )
-                    SingleChannelRtaCard(
-                        title = "RTA R",
-                        accentColor = PowerAmoledColors.RightOrange,
-                        bars = rtaSnapshot.rightSpectrumNorm,
-                        holds = rtaSnapshot.rightPeakHoldNorm,
-                        peakFreqHz = rtaSnapshot.rightPeakFreqHz,
-                        peakDbfs = rtaSnapshot.rightPeakDbfs,
-                        isClipping = rtaSnapshot.isRightClipping,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(PowerAmoledColors.SurfaceDark)
+                    .border(1.dp, accentColor.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                    .clickable { onRequestRtaPermission() }
+                    .padding(vertical = 8.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Ketuk untuk Mengaktifkan Grafik RTA",
+                    color = accentColor,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        } else if (splitRtaEnabled && rtaSnapshot.permissionGranted) {
+            // 4. Side-by-Side Dual RTA: [ RTA L ]  |  [ RTA R ]
+            Spacer(modifier = Modifier.height(5.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                SingleChannelRtaCard(
+                    title = "RTA L",
+                    channelColor = leftColor,
+                    bars = rtaSnapshot.leftSpectrumNorm,
+                    holds = rtaSnapshot.leftPeakHoldNorm,
+                    clipMask = rtaSnapshot.leftClipMask,
+                    peakFreqHz = rtaSnapshot.leftPeakFreqHz,
+                    peakDbfs = rtaSnapshot.leftPeakDbfs,
+                    isClipping = rtaSnapshot.isLeftClipping,
+                    onTapResetPeaks = onResetRtaPeaks,
+                    modifier = Modifier.weight(1f)
+                )
+                SingleChannelRtaCard(
+                    title = "RTA R",
+                    channelColor = rightColor,
+                    bars = rtaSnapshot.rightSpectrumNorm,
+                    holds = rtaSnapshot.rightPeakHoldNorm,
+                    clipMask = rtaSnapshot.rightClipMask,
+                    peakFreqHz = rtaSnapshot.rightPeakFreqHz,
+                    peakDbfs = rtaSnapshot.rightPeakDbfs,
+                    isClipping = rtaSnapshot.isRightClipping,
+                    onTapResetPeaks = onResetRtaPeaks,
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
     }
@@ -369,23 +428,27 @@ fun StereoCurveOverviewBox(
 @Composable
 private fun SingleChannelRtaCard(
     title: String,
-    accentColor: Color,
+    channelColor: Color,
     bars: FloatArray,
     holds: FloatArray,
+    clipMask: BooleanArray,
     peakFreqHz: Double,
     peakDbfs: Float,
     isClipping: Boolean,
+    onTapResetPeaks: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val hasSignal = peakFreqHz > 0.0
     val statusColor = when {
-        isClipping -> Color(0xFFFF3B30)
-        hasSignal && peakDbfs >= -3.0f -> PowerAmoledColors.GainMidYellow
-        hasSignal -> accentColor
+        isClipping -> PowerAmoledColors.ClipRed
+        hasSignal -> channelColor
         else -> PowerAmoledColors.TextMuted
     }
     val readoutText = when {
-        isClipping -> "${formatFrequencyCompact(peakFreqHz)}Hz CLIP!"
+        isClipping -> {
+            val sign = if (peakDbfs > 0.04f) "+" else ""
+            "${formatFrequencyCompact(peakFreqHz)}Hz $sign${formatDbOneDecimal(peakDbfs.toDouble())}dB CLIP!"
+        }
         hasSignal -> "${formatFrequencyCompact(peakFreqHz)}Hz ${formatDbOneDecimal(peakDbfs.toDouble())}dB"
         else -> "Siaga"
     }
@@ -396,10 +459,11 @@ private fun SingleChannelRtaCard(
             .background(PowerAmoledColors.SurfaceGraph)
             .border(
                 width = 1.dp,
-                color = if (isClipping) Color(0xFFFF3B30).copy(alpha = 0.75f)
+                color = if (isClipping) PowerAmoledColors.ClipRed.copy(alpha = 0.85f)
                 else PowerAmoledColors.BorderSubtle.copy(alpha = 0.45f),
                 shape = RoundedCornerShape(12.dp)
             )
+            .clickable { onTapResetPeaks() }
             .padding(horizontal = 7.dp, vertical = 4.dp)
     ) {
         Row(
@@ -409,14 +473,14 @@ private fun SingleChannelRtaCard(
         ) {
             Text(
                 text = title,
-                color = accentColor,
+                color = channelColor,
                 fontSize = 9.5.sp,
                 fontWeight = FontWeight.ExtraBold
             )
             Text(
                 text = readoutText,
                 color = statusColor,
-                fontSize = 9.sp,
+                fontSize = 8.8.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1
             )
@@ -436,10 +500,10 @@ private fun SingleChannelRtaCard(
                 val bottomY = h - 1.dp.toPx()
                 val spanH = (bottomY - ceilingY).coerceAtLeast(6f)
 
-                // Top 0 dB ceiling reference line inside each RTA
+                // Top 0 dB ceiling reference line
                 drawLine(
-                    color = if (isClipping) Color(0xFFFF5252).copy(alpha = 0.85f)
-                    else PowerAmoledColors.PureEmerald.copy(alpha = 0.35f),
+                    color = if (isClipping) PowerAmoledColors.ClipRed.copy(alpha = 0.9f)
+                    else channelColor.copy(alpha = 0.35f),
                     start = Offset(0f, ceilingY),
                     end = Offset(w, ceilingY),
                     strokeWidth = 1.dp.toPx()
@@ -449,17 +513,18 @@ private fun SingleChannelRtaCard(
                 val step = w / count.toFloat()
                 val barW = (step * 0.68f).coerceAtLeast(1.4f)
 
-                for (i in 0 until bars.size) {
+                for (i in bars.indices) {
                     val mag = bars[i].coerceIn(0f, 1f)
                     val hold = holds.getOrElse(i) { 0f }.coerceIn(0f, 1f)
+                    val binClip = clipMask.getOrElse(i) { false }
                     val x = i * step + (step - barW) * 0.5f
 
                     if (mag > 0.01f) {
                         val topY = bottomY - mag * spanH
-                        val barCol = when {
-                            mag >= 0.94f -> Color(0xFFFF3B30).copy(alpha = 0.78f)
-                            mag >= 0.82f -> PowerAmoledColors.GainMidYellow.copy(alpha = 0.68f)
-                            else -> accentColor.copy(alpha = 0.45f)
+                        val barCol = if (binClip) {
+                            PowerAmoledColors.ClipRed.copy(alpha = 0.85f)
+                        } else {
+                            channelColor.copy(alpha = 0.46f)
                         }
                         drawRect(
                             color = barCol,
@@ -470,11 +535,7 @@ private fun SingleChannelRtaCard(
 
                     if (hold > 0.03f) {
                         val holdY = bottomY - hold * spanH
-                        val capCol = when {
-                            hold >= 0.94f -> Color(0xFFFF3B30)
-                            hold >= 0.82f -> PowerAmoledColors.GainMidYellow
-                            else -> accentColor
-                        }
+                        val capCol = if (binClip) PowerAmoledColors.ClipRed else channelColor
                         drawLine(
                             color = capCol,
                             start = Offset(x, holdY),
