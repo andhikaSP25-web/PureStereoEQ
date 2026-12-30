@@ -10,7 +10,9 @@ import android.util.Log
 import com.purestereo.eq.PureStereoApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
@@ -20,17 +22,18 @@ import kotlinx.coroutines.launch
 class EngineKeepAliveJobService : JobService() {
 
     private val jobScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var activeWorkJob: Job? = null
 
     override fun onStartJob(params: JobParameters?): Boolean {
         val app = PureStereoApp.from(this)
-        val state = app.repository.state.value
-        if (!state.masterEnabled) {
-            jobFinished(params, false)
-            return false
-        }
-
-        jobScope.launch {
+        activeWorkJob?.cancel()
+        activeWorkJob = jobScope.launch {
             try {
+                app.repository.awaitInitialLoad()
+                val state = app.repository.state.value
+                if (!state.masterEnabled) {
+                    return@launch
+                }
                 app.engine.refreshHardwareAudioInfo()
                 val granted = app.adbTracker.isDumpPermissionGranted()
                 app.engine.setAdbDumpGranted(granted)
@@ -51,7 +54,16 @@ class EngineKeepAliveJobService : JobService() {
         return true
     }
 
-    override fun onStopJob(params: JobParameters?): Boolean = true
+    override fun onStopJob(params: JobParameters?): Boolean {
+        activeWorkJob?.cancel()
+        return true
+    }
+
+    override fun onDestroy() {
+        activeWorkJob?.cancel()
+        jobScope.cancel()
+        super.onDestroy()
+    }
 
     companion object {
         private const val TAG = "EngineKeepAliveJob"

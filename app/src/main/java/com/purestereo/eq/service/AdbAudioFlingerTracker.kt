@@ -82,12 +82,31 @@ class AdbAudioFlingerTracker(
     }
 
     private fun runDumpsys(serviceName: String): String? {
+        var process: Process? = null
+        var killerThread: Thread? = null
         return try {
-            val process = ProcessBuilder("dumpsys", serviceName)
+            val proc = ProcessBuilder("dumpsys", serviceName)
                 .redirectErrorStream(true)
                 .start()
+            process = proc
+
+            // Guarantee readLine() never blocks indefinitely if an OEM audio HAL hangs
+            val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+            killerThread = Thread {
+                try {
+                    Thread.sleep(1800L)
+                    if (!finished.get()) {
+                        proc.destroyForcibly()
+                    }
+                } catch (_: InterruptedException) {
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+
             val sb = StringBuilder(32768)
-            BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+            BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
                 var line: String?
                 var linesRead = 0
                 while (reader.readLine().also { line = it } != null && linesRead < 25000) {
@@ -95,12 +114,20 @@ class AdbAudioFlingerTracker(
                     linesRead++
                 }
             }
-            process.waitFor(1500L, TimeUnit.MILLISECONDS)
-            process.destroy()
+            finished.set(true)
+            killerThread.interrupt()
+            proc.waitFor(400L, TimeUnit.MILLISECONDS)
+            proc.destroy()
             sb.toString()
         } catch (t: Throwable) {
             Log.w(tag, "dumpsys $serviceName unavailable: ${t.message}")
             null
+        } finally {
+            killerThread?.interrupt()
+            try {
+                process?.destroy()
+            } catch (_: Throwable) {
+            }
         }
     }
 

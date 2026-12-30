@@ -430,7 +430,7 @@ fun EqualizerMainScreen(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Box(
@@ -447,12 +447,12 @@ fun EqualizerMainScreen(
                             RoundedCornerShape(20.dp)
                         )
                         .clickable { viewModel.toggleAutoPreamp() }
-                        .padding(horizontal = 9.dp, vertical = 7.dp)
+                        .padding(horizontal = 8.dp, vertical = 7.dp)
                 ) {
                     Text(
                         text = if (state.autoPreampHeadroom) "Auto 0dB" else "Manual",
                         color = if (state.autoPreampHeadroom) curveMainColor else PowerAmoledColors.TextSecondary,
-                        fontSize = 10.5.sp,
+                        fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                 }
@@ -471,14 +471,14 @@ fun EqualizerMainScreen(
                             RoundedCornerShape(20.dp)
                         )
                         .clickable { viewModel.toggleMasterEnabled() }
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                        .padding(horizontal = 9.dp, vertical = 6.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Default.GraphicEq,
                         contentDescription = "Aktifkan EQ",
                         tint = if (state.masterEnabled) uiAccentColor else PowerAmoledColors.TextMuted,
-                        modifier = Modifier.size(17.dp)
+                        modifier = Modifier.size(16.dp)
                     )
                 }
 
@@ -497,7 +497,7 @@ fun EqualizerMainScreen(
                             RoundedCornerShape(20.dp)
                         )
                         .clickable { viewModel.toggleSlidersLocked() }
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                        .padding(horizontal = 7.dp, vertical = 6.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
@@ -514,11 +514,11 @@ fun EqualizerMainScreen(
                         .background(PowerAmoledColors.SurfaceDark)
                         .border(1.dp, PowerAmoledColors.BorderSubtle, RoundedCornerShape(20.dp))
                         .clickable { onJumpToSettings() }
-                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                        .padding(horizontal = 7.dp, vertical = 5.dp)
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.VolumeUp,
@@ -530,7 +530,7 @@ fun EqualizerMainScreen(
                         Text(
                             text = "${telemetry.attachedSessions.size}/${srK}K",
                             color = PowerAmoledColors.TextPrimary,
-                            fontSize = 10.sp,
+                            fontSize = 9.5.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -541,12 +541,12 @@ fun EqualizerMainScreen(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .padding(horizontal = 6.dp)
+                    .padding(horizontal = 5.dp)
                     .clip(RoundedCornerShape(22.dp))
                     .background(PowerAmoledColors.SurfaceDark)
                     .border(1.dp, PowerAmoledColors.BorderThumb, RoundedCornerShape(22.dp))
                     .clickable { showPresetSheet = true }
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
@@ -563,7 +563,7 @@ fun EqualizerMainScreen(
             Box {
                 Box(
                     modifier = Modifier
-                        .size(35.dp)
+                        .size(34.dp)
                         .clip(CircleShape)
                         .background(PowerAmoledColors.SurfaceDark)
                         .border(1.dp, PowerAmoledColors.BorderSubtle, CircleShape)
@@ -578,6 +578,7 @@ fun EqualizerMainScreen(
                     )
                 }
 
+                val editColor = if (state.slidersLocked) PowerAmoledColors.TextMuted else PowerAmoledColors.TextPrimary
                 DropdownMenu(
                     expanded = showOverflowMenu,
                     onDismissRequest = { showOverflowMenu = false },
@@ -592,31 +593,35 @@ fun EqualizerMainScreen(
                     )
                     HorizontalDivider(color = PowerAmoledColors.BorderSubtle)
                     DropdownMenuItem(
-                        text = { Text("Salin L → R", color = PowerAmoledColors.TextPrimary) },
+                        text = { Text("Salin L → R", color = editColor) },
+                        enabled = !state.slidersLocked,
                         onClick = {
-                            if (!state.slidersLocked) viewModel.copyLeftToRight()
+                            viewModel.copyLeftToRight()
                             showOverflowMenu = false
                         }
                     )
                     DropdownMenuItem(
-                        text = { Text("Salin R → L", color = PowerAmoledColors.TextPrimary) },
+                        text = { Text("Salin R → L", color = editColor) },
+                        enabled = !state.slidersLocked,
                         onClick = {
-                            if (!state.slidersLocked) viewModel.copyRightToLeft()
+                            viewModel.copyRightToLeft()
                             showOverflowMenu = false
                         }
                     )
                     DropdownMenuItem(
-                        text = { Text("Tukar L ↔ R", color = PowerAmoledColors.TextPrimary) },
+                        text = { Text("Tukar L ↔ R", color = editColor) },
+                        enabled = !state.slidersLocked,
                         onClick = {
-                            if (!state.slidersLocked) viewModel.swapLeftAndRight()
+                            viewModel.swapLeftAndRight()
                             showOverflowMenu = false
                         }
                     )
                     HorizontalDivider(color = PowerAmoledColors.BorderSubtle)
                     DropdownMenuItem(
-                        text = { Text("Reset Flat (0 dB)", color = PowerAmoledColors.TextSecondary) },
+                        text = { Text("Reset Flat (0 dB)", color = if (state.slidersLocked) PowerAmoledColors.TextMuted else PowerAmoledColors.TextSecondary) },
+                        enabled = !state.slidersLocked,
                         onClick = {
-                            if (!state.slidersLocked) viewModel.resetFlat(TargetChannel.BOTH)
+                            viewModel.resetFlat(TargetChannel.BOTH)
                             showOverflowMenu = false
                         }
                     )
@@ -716,7 +721,7 @@ fun EqualizerMainScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Preset",
+                        text = if (state.slidersLocked) "Preset (Terkunci)" else "Preset",
                         color = PowerAmoledColors.TextPrimary,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold
@@ -736,6 +741,15 @@ fun EqualizerMainScreen(
                             Text("+ Simpan", color = uiAccentColor, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                     }
+                }
+
+                if (state.slidersLocked) {
+                    Text(
+                        text = "Buka ikon gembok terlebih dahulu untuk mengganti preset.",
+                        color = PowerAmoledColors.HeadroomWarnYellow,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(bottom = 6.dp)
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(6.dp))
@@ -767,8 +781,8 @@ fun EqualizerMainScreen(
                                 else PowerAmoledColors.BorderSubtle,
                                 RoundedCornerShape(12.dp)
                             )
-                            .clickable {
-                                if (!state.slidersLocked) viewModel.applyPreset(preset)
+                            .clickable(enabled = !state.slidersLocked) {
+                                viewModel.applyPreset(preset)
                                 showPresetSheet = false
                             }
                             .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -778,7 +792,7 @@ fun EqualizerMainScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = preset.name,
-                                color = PowerAmoledColors.TextPrimary,
+                                color = if (state.slidersLocked) PowerAmoledColors.TextSecondary else PowerAmoledColors.TextPrimary,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
@@ -849,7 +863,8 @@ fun EqualizerMainScreen(
         } else {
             activeChannelProfile.graphicBands.getOrNull(target.bandIndex)?.gainDb ?: 0.0
         }
-        var textVal by remember(target, liveValue) { mutableStateOf(formatDbOneDecimal(liveValue)) }
+        // Key ONLY on `target` so freeform typing (e.g. "-5.5" or "12.3") is never overwritten mid-keystroke
+        var textVal by remember(target) { mutableStateOf(formatDbOneDecimal(liveValue)) }
 
         fun applyDb(next: Double) {
             val clamped = (kotlin.math.round(next * 10.0) / 10.0).coerceIn(target.minDb, target.maxDb)
@@ -900,11 +915,15 @@ fun EqualizerMainScreen(
                     OutlinedTextField(
                         value = textVal,
                         onValueChange = { raw ->
-                            textVal = raw
-                            raw.replace(',', '.').toDoubleOrNull()?.let { parsed ->
-                                val clamped = (kotlin.math.round(parsed * 10.0) / 10.0).coerceIn(target.minDb, target.maxDb)
-                                if (target.bandIndex == null) viewModel.updatePreamp(clamped)
-                                else viewModel.updateBandGain(target.bandIndex, clamped)
+                            val filtered = raw.filter { it.isDigit() || it == '-' || it == '+' || it == '.' || it == ',' }
+                            textVal = filtered
+                            val normalized = filtered.replace(',', '.')
+                            if (normalized != "-" && normalized != "+" && normalized != "." && normalized != "-.") {
+                                normalized.toDoubleOrNull()?.let { parsed ->
+                                    val clamped = (kotlin.math.round(parsed * 10.0) / 10.0).coerceIn(target.minDb, target.maxDb)
+                                    if (target.bandIndex == null) viewModel.updatePreamp(clamped)
+                                    else viewModel.updateBandGain(target.bandIndex, clamped)
+                                }
                             }
                         },
                         label = { Text("Nilai dB (${target.minDb.toInt()} .. +${target.maxDb.toInt()})") },

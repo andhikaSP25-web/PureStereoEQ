@@ -20,6 +20,7 @@ import com.purestereo.eq.model.StereoChannelMode
 import com.purestereo.eq.model.StereoEqState
 import com.purestereo.eq.model.StereoPreset
 import com.purestereo.eq.model.ThemeColorTarget
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -29,10 +30,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 private val Context.eqDataStore: DataStore<Preferences> by preferencesDataStore(name = "pure_stereo_eq_store")
 
@@ -71,6 +74,8 @@ class EqRepository(
     private val _deviceBindings = MutableStateFlow<Map<String, String>>(emptyMap())
     val deviceBindings: StateFlow<Map<String, String>> = _deviceBindings.asStateFlow()
 
+    private val initialLoadComplete = CompletableDeferred<Unit>()
+    private val hasUserCommitted = AtomicBoolean(false)
     private var saveDebounceJob: Job? = null
 
     init {
@@ -78,6 +83,10 @@ class EqRepository(
             loadPersistedData()
             observeOutputDeviceAutoSwitch()
         }
+    }
+
+    suspend fun awaitInitialLoad() {
+        initialLoadComplete.await()
     }
 
     private fun sanitizeProfile(profile: ChannelProfile): ChannelProfile {
@@ -110,8 +119,10 @@ class EqRepository(
                     curveAndMainRtaColorIndex = decodedRaw.curveAndMainRtaColorIndex.coerceIn(0, 11),
                     uiAccentColorIndex = decodedRaw.uiAccentColorIndex.coerceIn(0, 11)
                 )
-                _state.value = decoded
-                engine.updateState(decoded, immediate = true)
+                if (!hasUserCommitted.get()) {
+                    _state.value = decoded
+                    engine.updateState(decoded, immediate = true)
+                }
             } ?: run {
                 engine.updateState(_state.value, immediate = true)
             }
@@ -129,6 +140,8 @@ class EqRepository(
             }
         } catch (_: Throwable) {
             engine.updateState(_state.value, immediate = true)
+        } finally {
+            initialLoadComplete.complete(Unit)
         }
     }
 
@@ -146,8 +159,8 @@ class EqRepository(
     }
 
     private fun commitState(transform: (StereoEqState) -> StereoEqState) {
-        val updated = transform(_state.value)
-        _state.value = updated
+        hasUserCommitted.set(true)
+        val updated = _state.updateAndGet(transform)
         engine.updateState(updated)
         schedulePersist(updated)
     }

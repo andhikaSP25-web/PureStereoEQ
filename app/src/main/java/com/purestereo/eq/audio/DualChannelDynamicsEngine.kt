@@ -172,8 +172,8 @@ class DualChannelDynamicsEngine(
                 info.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
                 info.type == AudioDeviceInfo.TYPE_USB_ACCESSORY ||
                 info.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && info.type == AudioDeviceInfo.TYPE_BLE_HEADSET) ||
-                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && info.type == AudioDeviceInfo.TYPE_BLE_SPEAKER) ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    (info.type == AudioDeviceInfo.TYPE_BLE_HEADSET || info.type == AudioDeviceInfo.TYPE_BLE_SPEAKER)) ||
                 info.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
                 info.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
                 info.type == AudioDeviceInfo.TYPE_LINE_ANALOG

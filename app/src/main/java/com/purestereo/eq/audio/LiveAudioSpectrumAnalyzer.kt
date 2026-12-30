@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.floor
@@ -53,20 +54,23 @@ data class LiveRtaSnapshot(
 )
 
 /**
- * Post-EQ Real-Time Audio Spectrum Analyzer for:
+ * Thread-safe Post-EQ Real-Time Audio Spectrum Analyzer for:
  * 1. Combined L+R 64-bar spectrum inside the wide frequency curve box
  * 2. Separate side-by-side 32-bar RTA L and RTA R cards
  *
- * Applies exact post-EQ net transfer curves (EQ + Preamp + Trim + Auto-0dB) to hardware-calibrated
- * raw FFT magnitudes so RTA levels and CLIP! indicators match the actual equalized output 1:1.
+ * Serializes all native [Visualizer] calls (`getFft`, `getMeasurementPeakRms`, `release`) behind
+ * [visLock] to prevent native crashes across session switches or fast lifecycle transitions.
  */
 class LiveAudioSpectrumAnalyzer(
     private val appContext: Context
 ) {
     private val tag = "LiveRtaAnalyzer"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val visLock = Any()
+    private val pendingPeakReset = AtomicBoolean(false)
 
     private var visualizer: Visualizer? = null
+    private var requestedSessionId: Int = -1
     private var attachedSessionId: Int = -1
     private var pollJob: Job? = null
 
@@ -101,10 +105,6 @@ class LiveAudioSpectrumAnalyzer(
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    /**
-     * Updates the exact post-EQ net transfer curves (in dB, relative to 0.0 dB) for Left and Right.
-     * When [masterEnabled] is false, net gains default to 0.0 dB (bypassed).
-     */
     fun updatePostEqTransferCurves(
         leftNet32Db: FloatArray,
         rightNet32Db: FloatArray,
@@ -129,39 +129,49 @@ class LiveAudioSpectrumAnalyzer(
         }
     }
 
-    /**
-     * Resets decaying peak-hold caps across Combined RTA, RTA L, and RTA R.
-     */
     fun resetPeakHolds() {
-        peakHoldCombined.fill(0f)
-        peakHoldLeft.fill(0f)
-        peakHoldRight.fill(0f)
+        pendingPeakReset.set(true)
     }
 
     fun start(sessionId: Int) {
         val granted = hasRecordAudioPermission()
         if (!granted) {
+            stop()
             _snapshot.value = LiveRtaSnapshot(permissionGranted = false, isCapturing = false)
             return
         }
-        if (visualizer != null && attachedSessionId == sessionId && pollJob?.isActive == true) {
-            return
+
+        val captureSize: Int
+        val sampleRateHz: Double
+        val actualSid: Int
+        val activeVis: Visualizer
+
+        synchronized(visLock) {
+            if (visualizer != null && requestedSessionId == sessionId && pollJob?.isActive == true) {
+                return
+            }
+
+            stopLocked()
+
+            val created = tryCreateVisualizer(sessionId) ?: if (sessionId != 0) tryCreateVisualizer(0) else null
+            if (created == null) {
+                _snapshot.value = LiveRtaSnapshot(permissionGranted = true, isCapturing = false)
+                return
+            }
+
+            activeVis = created.first
+            actualSid = created.second
+            visualizer = activeVis
+            requestedSessionId = sessionId
+            attachedSessionId = actualSid
+            captureSize = activeVis.captureSize
+            sampleRateHz = (activeVis.samplingRate / 1000.0).coerceIn(8000.0, 192000.0)
         }
 
-        stop()
+        // If Visualizer fell back to Global Mix (0) while DynamicsProcessing runs on a per-app session (>0),
+        // the tapped mix is already post-EQ so we avoid double-applying common Preamp attenuation.
+        val alreadyPostEqFallback = (actualSid == 0 && sessionId > 0)
 
-        val created = tryCreateVisualizer(sessionId) ?: if (sessionId != 0) tryCreateVisualizer(0) else null
-        if (created == null) {
-            _snapshot.value = LiveRtaSnapshot(permissionGranted = true, isCapturing = false)
-            return
-        }
-
-        val (vis, actualSid) = created
-        visualizer = vis
-        attachedSessionId = actualSid
-
-        val captureSize = vis.captureSize
-        val sampleRateHz = (vis.samplingRate / 1000.0).coerceIn(8000.0, 192000.0)
         val fftBytes = ByteArray(captureSize)
         val peakRms = Visualizer.MeasurementPeakRms()
         val centers32Hz = computeBarCentersHz(SPLIT_BAR_COUNT, sampleRateHz)
@@ -174,12 +184,28 @@ class LiveAudioSpectrumAnalyzer(
             attachedSessionId = actualSid
         )
 
-        pollJob = scope.launch {
+        val newJob = scope.launch {
             while (isActive) {
                 try {
-                    val v = visualizer ?: break
-                    val fftStatus = v.getFft(fftBytes)
-                    val measStatus = v.getMeasurementPeakRms(peakRms)
+                    if (pendingPeakReset.getAndSet(false)) {
+                        peakHoldCombined.fill(0f)
+                        peakHoldLeft.fill(0f)
+                        peakHoldRight.fill(0f)
+                    }
+
+                    var fftStatus = Visualizer.ERROR
+                    var measStatus = Visualizer.ERROR
+                    var alive = false
+
+                    synchronized(visLock) {
+                        val v = visualizer
+                        if (v === activeVis) {
+                            alive = true
+                            fftStatus = v.getFft(fftBytes)
+                            measStatus = v.getMeasurementPeakRms(peakRms)
+                        }
+                    }
+                    if (!alive) break
 
                     val hasHwPeak = measStatus == Visualizer.SUCCESS && peakRms.mPeak > -9500
                     val hwPeakDbfs = if (hasHwPeak) {
@@ -211,7 +237,6 @@ class LiveAudioSpectrumAnalyzer(
                         val binCount = captureSize / 2
                         val binWidthHz = sampleRateHz / captureSize.toDouble()
 
-                        // 1. Extract properly normalized complex magnitudes (max hypot(-128,-128) = 181.02)
                         var maxRawBinDb = -72.0f
                         val dcMag = abs(fftBytes[0].toDouble()) * 0.65
                         rawLinearBinsDb[0] = if (dcMag > 0.5) {
@@ -233,7 +258,6 @@ class LiveAudioSpectrumAnalyzer(
                             if (db > maxRawBinDb) maxRawBinDb = db
                         }
 
-                        // Calibrate raw FFT ceiling so no bin exceeds actual hardware time-domain peak (<= 0.0 dBFS)
                         val calOffsetDb = if (hasHwPeak && maxRawBinDb > -68.0f && maxRawBinDb > hwPeakDbfs) {
                             hwPeakDbfs - maxRawBinDb
                         } else {
@@ -247,14 +271,30 @@ class LiveAudioSpectrumAnalyzer(
                             }
                         }
 
-                        // 2. Compute Split 32-band RTA L & RTA R with true post-EQ net transfer curve
                         for (b in 0 until SPLIT_BAR_COUNT) {
                             val fCenter = centers32Hz[b]
                             val fLow = if (b == 0) 20.0 else sqrt(centers32Hz[b - 1] * fCenter)
                             val fHigh = if (b == SPLIT_BAR_COUNT - 1) fCenter * 1.12 else sqrt(fCenter * centers32Hz[b + 1])
 
                             val rawDb = sampleLogInterpolatedBinDb(rawLinearBinsDb, binCount, binWidthHz, fLow, fCenter, fHigh)
-                            val eval = evaluatePostEqBin(rawDb, curGainL32[b], curGainR32[b])
+                            val effGainL: Float
+                            val effGainR: Float
+                            if (alreadyPostEqFallback) {
+                                val avg = (curGainL32[b] + curGainR32[b]) * 0.5f
+                                effGainL = (curGainL32[b] - avg).coerceIn(-24f, 12f)
+                                effGainR = (curGainR32[b] - avg).coerceIn(-24f, 12f)
+                            } else {
+                                effGainL = curGainL32[b]
+                                effGainR = curGainR32[b]
+                            }
+
+                            val eval = evaluatePostEqBin(
+                                rawInputDbfs = rawDb,
+                                netGainLeftDb = effGainL,
+                                netGainRightDb = effGainR,
+                                trueNetGainLeftDb = curGainL32[b],
+                                trueNetGainRightDb = curGainR32[b]
+                            )
 
                             if (eval.hasSignal) {
                                 anySignalL = true
@@ -283,14 +323,30 @@ class LiveAudioSpectrumAnalyzer(
                             peakHoldRight[b] = if (smoothedRight[b] >= prevHoldR) smoothedRight[b] else max(smoothedRight[b], prevHoldR - 0.012f)
                         }
 
-                        // 3. Compute Combined 64-band L+R RTA for the wide EQ curve overview box
                         for (i in 0 until COMBINED_BAR_COUNT) {
                             val fCenter = centers64Hz[i]
                             val fLow = if (i == 0) 20.0 else sqrt(centers64Hz[i - 1] * fCenter)
                             val fHigh = if (i == COMBINED_BAR_COUNT - 1) fCenter * 1.08 else sqrt(fCenter * centers64Hz[i + 1])
 
                             val rawDb = sampleLogInterpolatedBinDb(rawLinearBinsDb, binCount, binWidthHz, fLow, fCenter, fHigh)
-                            val eval = evaluatePostEqBin(rawDb, curGainL64[i], curGainR64[i])
+                            val effGainL: Float
+                            val effGainR: Float
+                            if (alreadyPostEqFallback) {
+                                val avg = (curGainL64[i] + curGainR64[i]) * 0.5f
+                                effGainL = (curGainL64[i] - avg).coerceIn(-24f, 12f)
+                                effGainR = (curGainR64[i] - avg).coerceIn(-24f, 12f)
+                            } else {
+                                effGainL = curGainL64[i]
+                                effGainR = curGainR64[i]
+                            }
+
+                            val eval = evaluatePostEqBin(
+                                rawInputDbfs = rawDb,
+                                netGainLeftDb = effGainL,
+                                netGainRightDb = effGainR,
+                                trueNetGainLeftDb = curGainL64[i],
+                                trueNetGainRightDb = curGainR64[i]
+                            )
 
                             val combinedClip = eval.isLeftClipping || eval.isRightClipping
                             clipMaskC[i] = combinedClip
@@ -335,6 +391,14 @@ class LiveAudioSpectrumAnalyzer(
                 delay(40L)
             }
         }
+
+        synchronized(visLock) {
+            if (visualizer === activeVis) {
+                pollJob = newJob
+            } else {
+                newJob.cancel()
+            }
+        }
     }
 
     private fun tryCreateVisualizer(sessionId: Int): Pair<Visualizer, Int>? {
@@ -354,15 +418,23 @@ class LiveAudioSpectrumAnalyzer(
     }
 
     fun stop() {
+        synchronized(visLock) {
+            stopLocked()
+        }
+    }
+
+    private fun stopLocked() {
         pollJob?.cancel()
         pollJob = null
+        val old = visualizer
+        visualizer = null
+        requestedSessionId = -1
+        attachedSessionId = -1
         try {
-            visualizer?.enabled = false
-            visualizer?.release()
+            old?.enabled = false
+            old?.release()
         } catch (_: Throwable) {
         }
-        visualizer = null
-        attachedSessionId = -1
         _snapshot.value = _snapshot.value.copy(
             isCapturing = false,
             attachedSessionId = -1
@@ -395,10 +467,6 @@ class LiveAudioSpectrumAnalyzer(
             }
         }
 
-        /**
-         * Smooth fractional-bin interpolation for sub-bass (where fHigh - fLow <= binWidthHz)
-         * and peak-bin aggregation for mid/high octaves.
-         */
         internal fun sampleLogInterpolatedBinDb(
             rawBinsDb: FloatArray,
             binCount: Int,
@@ -426,18 +494,12 @@ class LiveAudioSpectrumAnalyzer(
             }
         }
 
-        /**
-         * Pure, unit-testable post-EQ bin evaluation:
-         * - Raw pre-EQ audio [rawInputDbfs] is always <= 0.0 dBFS.
-         * - Post-EQ output is `rawInputDbfs + netGainDb`.
-         * - Clipping ONLY occurs when EQ net gain is positive (> +0.05 dB) AND drives the real-time
-         *   signal above 0.0 dBFS (`unclampedPostDb > 0.05f`), making false CLIP! alerts impossible
-         *   when the EQ curve is <= 0.0 dB!
-         */
         internal fun evaluatePostEqBin(
             rawInputDbfs: Float,
             netGainLeftDb: Float,
-            netGainRightDb: Float
+            netGainRightDb: Float,
+            trueNetGainLeftDb: Float = netGainLeftDb,
+            trueNetGainRightDb: Float = netGainRightDb
         ): PostEqBinEval {
             if (rawInputDbfs <= -68.0f) {
                 return PostEqBinEval(
@@ -461,13 +523,12 @@ class LiveAudioSpectrumAnalyzer(
             val pLinR = 10.0.pow(postR.toDouble().coerceIn(-96.0, 24.0) / 10.0)
             val postCombined = (10.0 * log10(max((pLinL + pLinR) * 0.5, 1e-10))).toFloat()
 
-            // Dynamic range mapped cleanly: -60 dBFS -> 0.0, 0 dBFS -> 1.0
             val normL = ((postL.coerceIn(-60.0f, 0.0f) + 60.0f) / 60.0f).coerceIn(0f, 1f)
             val normR = ((postR.coerceIn(-60.0f, 0.0f) + 60.0f) / 60.0f).coerceIn(0f, 1f)
             val normC = ((postCombined.coerceIn(-60.0f, 0.0f) + 60.0f) / 60.0f).coerceIn(0f, 1f)
 
-            val clipL = netGainLeftDb > 0.05f && postL > 0.05f
-            val clipR = netGainRightDb > 0.05f && postR > 0.05f
+            val clipL = trueNetGainLeftDb > 0.05f && postL > 0.05f
+            val clipR = trueNetGainRightDb > 0.05f && postR > 0.05f
 
             return PostEqBinEval(
                 hasSignal = true,
