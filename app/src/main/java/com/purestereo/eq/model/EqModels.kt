@@ -41,9 +41,9 @@ enum class GraphicBandCount(
     val label: String,
     val baseQ: Double
 ) {
-    BANDS_10(10, "10 Band", 0.90),
-    BANDS_15(15, "15 Band", 1.40),
-    BANDS_31(31, "31 Band", 2.80);
+    BANDS_10(10, "10 Band", 1.414),
+    BANDS_15(15, "15 Band", 2.145),
+    BANDS_31(31, "31 Band", 4.318);
 
     fun frequencies(): List<Double> = when (this) {
         BANDS_10 -> ISO_10_FREQS
@@ -131,11 +131,11 @@ data class ChannelProfile(
     }
 
     /**
-     * Scales band gains and tone shelves proportionally by [scalePercent] (50..150%)
+     * Scales band gains and tone shelves proportionally by [scalePercent] (50..200%)
      * without mutating the user's saved slider positions.
      */
     fun scaledForDsp(scalePercent: Int): ChannelProfile {
-        val clampedPct = scalePercent.coerceIn(25, 150)
+        val clampedPct = scalePercent.coerceIn(25, 200)
         if (clampedPct == 100) return this
         val factor = clampedPct / 100.0
         return copy(

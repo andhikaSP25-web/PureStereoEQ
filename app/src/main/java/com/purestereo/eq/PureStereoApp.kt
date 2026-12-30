@@ -53,15 +53,14 @@ class PureStereoApp : Application() {
             engine.refreshHardwareAudioInfo()
             val eqState = repository.state.value
             if (eqState.masterEnabled) {
-                // Immediately verify/reinforce Global Session 0 so app switches & notifications never blast loud
-                engine.reinforceActiveSessions(minIntervalMs = 120L)
                 if (adbTracker.isDumpPermissionGranted() && eqState.adbDumpTrackingEnabled) {
                     appScope.launch {
-                        val active = adbTracker.pollActivePlaybackSessions(
-                            includeNonCallSystemApps = eqState.globalMixFallback
-                        )
+                        val active = adbTracker.pollActivePlaybackSessions()
                         engine.syncAdbDumpedSessions(active)
                     }
+                }
+                if (!configs.isNullOrEmpty()) {
+                    engine.updateState(eqState)
                 }
             }
         }
@@ -84,14 +83,8 @@ class PureStereoApp : Application() {
         appScope.launch {
             val granted = adbTracker.isDumpPermissionGranted()
             engine.setAdbDumpGranted(granted)
-            val eqState = repository.state.value
-            if (eqState.masterEnabled) {
-                engine.reinforceActiveSessions(minIntervalMs = 0L)
-            }
-            if (granted && eqState.adbDumpTrackingEnabled) {
-                val active = adbTracker.pollActivePlaybackSessions(
-                    includeNonCallSystemApps = eqState.globalMixFallback
-                )
+            if (granted && repository.state.value.adbDumpTrackingEnabled) {
+                val active = adbTracker.pollActivePlaybackSessions()
                 engine.syncAdbDumpedSessions(active)
             }
         }
@@ -110,16 +103,10 @@ class PureStereoApp : Application() {
 
     suspend fun scanAudioFlingerSessionsNow(): AudioScanResult = withContext(Dispatchers.IO) {
         engine.refreshHardwareAudioInfo()
-        val eqState = repository.state.value
-        if (eqState.masterEnabled) {
-            engine.reinforceActiveSessionsAndAwait()
-        }
         val granted = adbTracker.isDumpPermissionGranted()
         engine.setAdbDumpGranted(granted)
         val sessions = if (granted) {
-            val dumped = adbTracker.pollActivePlaybackSessions(
-                includeNonCallSystemApps = eqState.globalMixFallback
-            )
+            val dumped = adbTracker.pollActivePlaybackSessions()
             engine.syncAdbDumpedSessionsAndAwait(dumped)
         } else {
             engine.telemetry.value.attachedSessions

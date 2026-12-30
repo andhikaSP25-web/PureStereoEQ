@@ -271,63 +271,33 @@ class BiquadDspAndAutoEqTest {
     }
 
     @Test
-    fun upgradedStandardBandModesDeliverStrongCascadePunchWithLowRipple() {
-        // 31-band (Q=2.80): 3 adjacent sub-bass bands at +10 dB must sum boldly > +17.0 dB
-        val bands31 = GraphicBandCount.BANDS_31.frequencies().mapIndexed { idx, f ->
-            val g = if (f in listOf(25.0, 31.5, 40.0)) 10.0 else 0.0
-            EqBand(idx, f, g, GraphicBandCount.BANDS_31.baseQ, FilterType.PEAKING, true)
-        }
-        val eval31 = BiquadDspMath.createChannelEvaluator(
-            ChannelProfile(graphicBands = bands31),
-            EqMode.GRAPHIC,
-            EqTopology.CASCADE,
-            48000.0,
-            1.0
-        )
-        assertTrue("Expected strong 31-band cascade sum > 17.0 dB, got ${eval31(31.5)}", eval31(31.5) > 17.0)
+    fun restoredIsoQPreservesSharpSubBassAndSupportsFrequencyStrengthUpTo200Percent() {
+        assertEquals(1.414, GraphicBandCount.BANDS_10.baseQ, 0.001)
+        assertEquals(2.145, GraphicBandCount.BANDS_15.baseQ, 0.001)
+        assertEquals(4.318, GraphicBandCount.BANDS_31.baseQ, 0.001)
 
-        // 15-band (Q=1.40): 2 adjacent bands (40, 63 Hz) at +10 dB sum > +13.5 dB smoothly across midpoint
-        val bands15 = GraphicBandCount.BANDS_15.frequencies().mapIndexed { idx, f ->
-            val g = if (f in listOf(40.0, 63.0)) 10.0 else 0.0
-            EqBand(idx, f, g, GraphicBandCount.BANDS_15.baseQ, FilterType.PEAKING, true)
-        }
-        val eval15 = BiquadDspMath.createChannelEvaluator(
-            ChannelProfile(graphicBands = bands15),
-            EqMode.GRAPHIC,
-            EqTopology.CASCADE,
-            48000.0,
-            1.0
-        )
-        assertTrue("Expected strong 15-band cascade midpoint > 13.5 dB, got ${eval15(50.0)}", eval15(50.0) > 13.5)
-
-        // 10-band (Q=0.90): 2 adjacent bands (31.5, 63 Hz) at +10 dB sum > +13.5 dB smoothly
-        val bands10 = GraphicBandCount.BANDS_10.frequencies().mapIndexed { idx, f ->
-            val g = if (f in listOf(31.5, 63.0)) 10.0 else 0.0
-            EqBand(idx, f, g, GraphicBandCount.BANDS_10.baseQ, FilterType.PEAKING, true)
-        }
-        val eval10 = BiquadDspMath.createChannelEvaluator(
-            ChannelProfile(graphicBands = bands10),
-            EqMode.GRAPHIC,
-            EqTopology.CASCADE,
-            48000.0,
-            1.0
-        )
-        assertTrue("Expected strong 10-band cascade midpoint > 13.5 dB, got ${eval10(44.5)}", eval10(44.5) > 13.5)
-
-        // Steep cliff (-24 dB @ 25 Hz next to +15 dB @ 31.5 Hz) reconstructed cleanly by 94-step solver (< 0.12 dB)
-        val cliffBands = GraphicBandCount.BANDS_31.frequencies().mapIndexed { idx, f ->
+        // Exact user sub-bass profile: 20=-24, 25=-24, 31.5=+15.6, 40=+12.5, 50=+9.0, 63=+3.0
+        val userBands = GraphicBandCount.BANDS_31.frequencies().mapIndexed { idx, f ->
             val g = when (f) {
+                20.0 -> -24.0
                 25.0 -> -24.0
-                31.5 -> 15.0
-                40.0 -> 12.0
+                31.5 -> 15.6
+                40.0 -> 12.5
+                50.0 -> 9.0
+                63.0 -> 3.0
                 else -> 0.0
             }
             EqBand(idx, f, g, GraphicBandCount.BANDS_31.baseQ, FilterType.PEAKING, true)
         }
-        val cliffProfile = ChannelProfile(graphicBands = cliffBands)
+        val baseProfile = ChannelProfile(graphicBands = userBands)
+        val eval100 = BiquadDspMath.createChannelEvaluator(baseProfile, EqMode.GRAPHIC, EqTopology.CASCADE, 48000.0, 1.0)
+        // With v3.2.4 ISO Q=4.318, 31.5 Hz stays sharp & punchy (> +9.0 dB) despite -24 dB @ 25 Hz
+        assertTrue("Expected crisp 31.5 Hz > 9.0 dB with ISO Q=4.318, got ${eval100(31.5)}", eval100(31.5) > 9.0)
+
+        // 94-step solver reconstructs the steep -24/+15.6 dB cliff within < 0.12 dB
         val (spec94, _) = BiquadDspMath.computeStereoDynamicsSpecs(
-            left = cliffProfile,
-            right = cliffProfile,
+            left = baseProfile,
+            right = baseProfile,
             mode = EqMode.GRAPHIC,
             topology = EqTopology.CASCADE,
             smoothnessQMultiplier = 1.0,
@@ -345,43 +315,16 @@ class BiquadDspAndAutoEqTest {
             if (err > maxErr94) maxErr94 = err
         }
         assertTrue("Expected steep cliff 94-step error < 0.12 dB, got $maxErr94 dB", maxErr94 < 0.12)
-    }
 
-    @Test
-    fun sessionZeroPostEqRtaClipDetectionIsAccurateWithoutFalsePositives() {
-        // Global Session 0 already post-EQ: EQ net gain <= 0 dB MUST NEVER clip even at 0.0 dBFS input
-        val safeGlobal = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.evaluatePostEqBin(
-            rawInputDbfs = 0.0f,
-            netGainLeftDb = 0.0f,
-            netGainRightDb = 0.0f,
-            trueNetGainLeftDb = -1.8f,
-            trueNetGainRightDb = -6.0f,
-            isAlreadyPostEq = true
-        )
-        assertTrue(!safeGlobal.isLeftClipping && !safeGlobal.isRightClipping)
-
-        // Global Session 0 with +6 dB EQ pushing mixer into 0 dBFS ceiling (-0.2 dBFS) -> TRUE CLIP!
-        val hotGlobal = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.evaluatePostEqBin(
-            rawInputDbfs = -0.2f,
-            netGainLeftDb = 0.0f,
-            netGainRightDb = 0.0f,
-            trueNetGainLeftDb = 6.0f,
-            trueNetGainRightDb = -2.0f,
-            isAlreadyPostEq = true
-        )
-        assertTrue("Expected Left clip on Session 0 ceiling hit with +6 dB EQ", hotGlobal.isLeftClipping)
-        assertTrue("Expected Right NOT to clip when Right EQ is -2 dB", !hotGlobal.isRightClipping)
-
-        // Global Session 0 with +6 dB EQ during quiet passage (-18 dBFS) -> NO CLIP!
-        val quietGlobal = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.evaluatePostEqBin(
-            rawInputDbfs = -18.0f,
-            netGainLeftDb = 0.0f,
-            netGainRightDb = 0.0f,
-            trueNetGainLeftDb = 6.0f,
-            trueNetGainRightDb = 6.0f,
-            isAlreadyPostEq = true
-        )
-        assertTrue(!quietGlobal.isLeftClipping && !quietGlobal.isRightClipping)
+        // Kekuatan Frekuensi setting at 200% doubles band & shelf strength without mutating preamp or Vol L/R
+        val scaled200 = baseProfile.copy(preampDb = -10.0, trimDb = -3.0, bassToneDb = 4.0).scaledForDsp(200)
+        assertEquals(-10.0, scaled200.preampDb, 0.001)
+        assertEquals(-3.0, scaled200.trimDb, 0.001)
+        assertEquals(8.0, scaled200.bassToneDb, 0.001)
+        assertEquals(25.0, scaled200.graphicBands.first { it.frequencyHz == 40.0 }.gainDb, 0.001)
+        // Clamping beyond 200% stays safely capped at 200%
+        val scaledOver = baseProfile.scaledForDsp(300)
+        assertEquals(25.0, scaledOver.graphicBands.first { it.frequencyHz == 40.0 }.gainDb, 0.001)
     }
 
     @Test

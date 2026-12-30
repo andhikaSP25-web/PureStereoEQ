@@ -128,7 +128,7 @@ class EqRepository(
                     activePresetName = cleanName,
                     leftChannel = sanitizeProfile(decodedRaw.leftChannel),
                     rightChannel = sanitizeProfile(decodedRaw.rightChannel),
-                    eqScalePercent = decodedRaw.eqScalePercent.coerceIn(50, 150),
+                    eqScalePercent = decodedRaw.eqScalePercent.coerceIn(50, 200),
                     eqFaderColorIndex = decodedRaw.eqFaderColorIndex.coerceIn(0, 35),
                     leftChannelColorIndex = decodedRaw.leftChannelColorIndex.coerceIn(0, 35),
                     rightChannelColorIndex = decodedRaw.rightChannelColorIndex.coerceIn(0, 35),
@@ -505,7 +505,7 @@ class EqRepository(
     }
 
     fun setEqScalePercent(percent: Int) {
-        val clamped = percent.coerceIn(50, 150)
+        val clamped = percent.coerceIn(50, 200)
         commitState { it.copy(eqScalePercent = clamped) }
     }
 

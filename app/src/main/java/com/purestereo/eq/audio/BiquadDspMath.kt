@@ -24,8 +24,8 @@ import kotlin.math.sqrt
  * Key audiophile guarantees:
  * 1. TRUE CASCADE TOPOLOGY (default for both Graphic ISO & Parametric PEQ):
  *    All enabled bands run as series 64-bit RBJ Biquad filters (`Σ 10·log10(|H_i(f)|^2)`) with
- *    full-strength low-ripple musical Q (10-band=0.90, 15-band=1.40, 31-band=2.80) and Nyquist
- *    high-frequency Q de-cramping — delivering bold, mature, silky Cascade sound!
+ *    exact ISO fractional-octave Q (10-band=1.414, 15-band=2.145, 31-band=4.318) and Nyquist
+ *    high-frequency Q de-cramping — delivering clean, precise, silky Cascade sound!
  * 2. 94-STEP TRIPLE-STAGE STAGGERED SOLVER (`PreEQ 32 + Static-Linear MBC 32 + PostEQ 32`):
  *    Splits 94 fine 1/9-octave sub-bands across 3 staggered 32-band stages inside a SINGLE FFT pass
  *    (MBC ratio = 1.0 -> 0% dynamic compression!) — 100% Android 14/15/16 AIDL 32-band safe,
@@ -298,8 +298,8 @@ object BiquadDspMath {
 
     /**
      * Builds the true series 64-bit Biquad Cascade for a single channel (used for BOTH Graphic Cascade & Parametric PEQ).
-     * For Graphic mode, always applies the canonical full-strength low-ripple musical Q for the active band count
-     * (10-band=0.90, 15-band=1.40, 31-band=2.80) so saved presets and live edits have bold, mature response.
+     * For Graphic mode, always applies exact ISO fractional-octave Q (10-band=1.414, 15-band=2.145, 31-band=4.318)
+     * scaled by [smoothnessQMultiplier] so saved presets and live edits stay 100% consistent with v3.2.4.
      */
     fun buildChannelCascade(
         channel: ChannelProfile,
@@ -311,9 +311,9 @@ object BiquadDspMath {
         val qMult = if (mode == EqMode.GRAPHIC) smoothnessQMultiplier else 1.0
         val canonicalGraphicQ = if (mode == EqMode.GRAPHIC) {
             when (bands.size) {
-                10 -> 0.90
-                15 -> 1.40
-                31 -> 2.80
+                10 -> 1.414
+                15 -> 2.145
+                31 -> 4.318
                 else -> null
             }
         } else {

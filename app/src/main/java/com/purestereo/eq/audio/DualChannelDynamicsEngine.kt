@@ -7,7 +7,6 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.audiofx.DynamicsProcessing
 import android.os.Build
-import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.Immutable
 import com.purestereo.eq.model.ActiveAudioSessionInfo
@@ -123,8 +122,6 @@ class DualChannelDynamicsEngine(
 
     private var pendingUpdateJob: Job? = null
     private var latestComputation: Pair<BiquadDspMath.EffectiveChannelComputation, BiquadDspMath.EffectiveChannelComputation>? = null
-    @Volatile
-    private var lastReinforceElapsedMs: Long = 0L
 
     private val _telemetry = MutableStateFlow(EngineTelemetry())
     val telemetry: StateFlow<EngineTelemetry> = _telemetry.asStateFlow()
@@ -174,7 +171,6 @@ class DualChannelDynamicsEngine(
         )
         if (prevKey != outDevice.deviceKey) {
             _outputDeviceChanged.value = outDevice
-            reinforceActiveSessions(minIntervalMs = 0L)
         }
     }
 
@@ -231,10 +227,6 @@ class DualChannelDynamicsEngine(
         )
     }
 
-    private fun useTrueGlobalOutputLocked(): Boolean {
-        return latestState.globalMixFallback && !globalMixBlockedByOem
-    }
-
     fun onAudioSessionOpened(
         sessionId: Int,
         packageName: String,
@@ -252,16 +244,9 @@ class DualChannelDynamicsEngine(
         }
         scope.launch {
             engineMutex.withLock {
-                if (useTrueGlobalOutputLocked()) {
-                    reconcileGlobalMixExclusivityLocked()
-                    if (sessions.containsKey(0)) {
-                        applyLatestComputationToSessionLocked(0, forceFullPush = false)
-                    }
-                } else {
-                    attachSessionLocked(sessionId, packageName, source, effectiveSr)
-                    reconcileGlobalMixExclusivityLocked()
-                    applyLatestComputationToSessionLocked(sessionId, forceFullPush = true)
-                }
+                attachSessionLocked(sessionId, packageName, source, effectiveSr)
+                reconcileGlobalMixExclusivityLocked()
+                applyLatestComputationToSessionLocked(sessionId, forceFullPush = true)
                 publishTelemetryLocked()
             }
         }
@@ -298,115 +283,29 @@ class DualChannelDynamicsEngine(
             }
 
             var changed = toRemove.isNotEmpty()
-            val trueGlobal = useTrueGlobalOutputLocked()
-
             for (item in dumped) {
-                val prevMeta = knownAppSessions[item.sessionId]
-                val nextMeta = KnownSessionMeta(
-                    packageName = item.packageName,
-                    source = "ADB DUMP",
-                    sampleRateHz = item.sampleRateHz
-                )
-                if (prevMeta != nextMeta) {
-                    knownAppSessions[item.sessionId] = nextMeta
+                val existing = sessions[item.sessionId]
+                val srChanged = existing != null && item.sampleRateHz in 8000..384000 &&
+                    existing.streamSampleRateHz != item.sampleRateHz
+                if (srChanged) releaseSessionLocked(item.sessionId)
+
+                if (!sessions.containsKey(item.sessionId)) {
+                    knownAppSessions[item.sessionId] = KnownSessionMeta(
+                        packageName = item.packageName,
+                        source = "ADB DUMP",
+                        sampleRateHz = item.sampleRateHz
+                    )
+                    attachSessionLocked(item.sessionId, item.packageName, "ADB DUMP", item.sampleRateHz)
+                    applyLatestComputationToSessionLocked(item.sessionId, forceFullPush = true)
                     changed = true
                 }
-
-                if (!trueGlobal) {
-                    val existing = sessions[item.sessionId]
-                    val srChanged = existing != null && item.sampleRateHz in 8000..384000 &&
-                        existing.streamSampleRateHz != item.sampleRateHz
-                    if (srChanged) releaseSessionLocked(item.sessionId)
-
-                    if (!sessions.containsKey(item.sessionId)) {
-                        attachSessionLocked(item.sessionId, item.packageName, "ADB DUMP", item.sampleRateHz)
-                        applyLatestComputationToSessionLocked(item.sessionId, forceFullPush = true)
-                        changed = true
-                    }
-                }
-            }
-
-            if (trueGlobal && latestState.masterEnabled && !sessions.containsKey(0)) {
-                reconcileGlobalMixExclusivityLocked()
-                changed = true
-            } else if (changed) {
-                reconcileGlobalMixExclusivityLocked()
             }
 
             if (changed) {
+                reconcileGlobalMixExclusivityLocked()
                 publishTelemetryLocked()
             }
             _telemetry.value.attachedSessions
-        }
-    }
-
-    /**
-     * Immediately verifies live Binder enablement & handle health for Global Session 0 (or active sessions)
-     * whenever playback transitions occur (app switches, notifications, route changes, standby wakeups).
-     * Guarantees no OEM HAL reset can ever cause a sudden un-attenuated volume spike.
-     */
-    fun reinforceActiveSessions(minIntervalMs: Long = 150L) {
-        val now = SystemClock.elapsedRealtime()
-        if (minIntervalMs > 0L && now - lastReinforceElapsedMs < minIntervalMs) return
-        lastReinforceElapsedMs = now
-        scope.launch {
-            reinforceActiveSessionsAndAwait()
-        }
-    }
-
-    suspend fun reinforceActiveSessionsAndAwait() {
-        engineMutex.withLock {
-            if (!latestState.masterEnabled) return
-            reconcileGlobalMixExclusivityLocked()
-
-            var changed = false
-            for (holder in sessions.values.toList()) {
-                val sid = holder.sessionId
-                val liveEnabled = try {
-                    holder.dp.enabled
-                } catch (_: Throwable) {
-                    null
-                }
-
-                when (liveEnabled) {
-                    null -> {
-                        // AudioFlinger invalidated this effect handle (e.g. route change / audioserver restart) -> recreate cleanly
-                        Log.w(tag, "Detected stale DP handle on session=$sid; recreating immediately")
-                        val pkg = holder.packageName
-                        val src = holder.source
-                        val sr = if (sid == 0) hardwareSampleRateHz else holder.streamSampleRateHz
-                        releaseSessionLocked(sid)
-                        attachSessionLocked(sid, pkg, src, sr)
-                        changed = true
-                    }
-                    false -> {
-                        // OEM HAL silently disabled effect during standby/notification duck -> re-enable & re-commit full gains
-                        try {
-                            holder.dp.enabled = true
-                            holder.lastEnabled = true
-                            applyLatestComputationToSessionLocked(sid, forceFullPush = true)
-                            Log.i(tag, "Reinforced Global/active DP session=$sid after HAL disable")
-                        } catch (t: Throwable) {
-                            Log.w(tag, "Reinforce re-enable failed on session=$sid, recreating: ${t.message}")
-                            val pkg = holder.packageName
-                            val src = holder.source
-                            val sr = if (sid == 0) hardwareSampleRateHz else holder.streamSampleRateHz
-                            releaseSessionLocked(sid)
-                            attachSessionLocked(sid, pkg, src, sr)
-                            changed = true
-                        }
-                    }
-                    true -> {
-                        if (sid == 0 && holder.streamSampleRateHz != hardwareSampleRateHz) {
-                            applyLatestComputationToSessionLocked(0, forceFullPush = false)
-                        }
-                    }
-                }
-            }
-
-            if (changed) {
-                publishTelemetryLocked()
-            }
         }
     }
 
@@ -434,6 +333,12 @@ class DualChannelDynamicsEngine(
                 lastBuiltBlockSize = state.fftBlockSize.samples
                 lastBuiltStageMode = state.stageResolutionMode
                 rebuildAllSessionsLocked()
+            }
+
+            for ((sid, meta) in knownAppSessions) {
+                if (!sessions.containsKey(sid)) {
+                    attachSessionLocked(sid, meta.packageName, meta.source, meta.sampleRateHz)
+                }
             }
 
             reconcileGlobalMixExclusivityLocked()
@@ -497,45 +402,20 @@ class DualChannelDynamicsEngine(
         }
     }
 
-    /**
-     * True Device-Wide Global Output:
-     * When Output Global (`globalMixFallback`) is enabled and supported by the OEM,
-     * Session 0 (`AUDIO_SESSION_OUTPUT_MIX`) stays CONTINUOUSLY attached to process EVERY app,
-     * app switch, game, media stream, and notification uniformly (zero sudden volume spikes!)
-     * while releasing per-app sessions to guarantee zero double-EQ.
-     * If Session 0 is blocked by OEM or disabled by user, seamlessly attaches per-app sessions.
-     */
     private fun reconcileGlobalMixExclusivityLocked() {
-        val wantTrueGlobal = latestState.globalMixFallback &&
+        val hasDedicatedPerApp = sessions.keys.any { it > 0 }
+        val wantGlobalMix = latestState.globalMixFallback &&
             latestState.masterEnabled &&
-            !globalMixBlockedByOem
+            !globalMixBlockedByOem &&
+            !hasDedicatedPerApp
 
-        if (wantTrueGlobal) {
-            // Release any per-app DP instances so nothing ever gets double-equalized
-            for (sid in sessions.keys.toList()) {
-                if (sid > 0) releaseSessionLocked(sid)
-            }
+        if (wantGlobalMix) {
             if (!sessions.containsKey(0)) {
-                attachSessionLocked(0, "android.global.mix", "Global Mix", hardwareSampleRateHz)
-            }
-            // If attaching Session 0 failed (OEM blocked), fall back to per-app sessions immediately
-            if (globalMixBlockedByOem) {
-                for ((sid, meta) in knownAppSessions) {
-                    if (!sessions.containsKey(sid)) {
-                        attachSessionLocked(sid, meta.packageName, meta.source, meta.sampleRateHz)
-                    }
-                }
+                attachSessionLocked(0, "android.global.mix", "Global Mix", _telemetry.value.sampleRateHz)
             }
         } else {
             if (sessions.containsKey(0)) {
                 releaseSessionLocked(0)
-            }
-            if (latestState.masterEnabled) {
-                for ((sid, meta) in knownAppSessions) {
-                    if (!sessions.containsKey(sid)) {
-                        attachSessionLocked(sid, meta.packageName, meta.source, meta.sampleRateHz)
-                    }
-                }
             }
         }
     }
@@ -553,11 +433,9 @@ class DualChannelDynamicsEngine(
     }
 
     private fun resolvePrimarySampleRateHzLocked(): Int {
-        val activeAppSr = knownAppSessions.values
-            .firstOrNull { it.sampleRateHz in 8000..384000 }
-            ?.sampleRateHz
-        return activeAppSr
-            ?: sessions.values.firstOrNull { it.sessionId > 0 && it.streamSampleRateHz in 8000..384000 }?.streamSampleRateHz
+        return sessions.values
+            .firstOrNull { it.sessionId > 0 && it.streamSampleRateHz in 8000..384000 }
+            ?.streamSampleRateHz
             ?: hardwareSampleRateHz
     }
 
@@ -569,7 +447,7 @@ class DualChannelDynamicsEngine(
     ) {
         if (sessions.containsKey(sessionId)) return
 
-        val effectiveSr = if (streamSampleRateHz in 8000..384000) streamSampleRateHz else hardwareSampleRateHz
+        val effectiveSr = if (streamSampleRateHz in 8000..384000) streamSampleRateHz else _telemetry.value.sampleRateHz
         val blockSize = latestState.fftBlockSize.samples
         val frameDurationMs = BiquadDspMath.preferredFrameDurationMs(blockSize, effectiveSr)
 
@@ -677,7 +555,7 @@ class DualChannelDynamicsEngine(
             createdDp.setEnableStatusListener { _, isEnabled ->
                 if (!isEnabled && latestState.masterEnabled) {
                     scope.launch {
-                        delay(25L)
+                        delay(180L)
                         engineMutex.withLock {
                             sessions[sessionId]?.let { h ->
                                 try {
@@ -732,9 +610,8 @@ class DualChannelDynamicsEngine(
 
     /**
      * Configures an MBC band as a 100% pure static linear gain stage (ZERO dynamic compression!).
-     * Applies [gainDb] strictly on `postGain` (after detector) with `preGain = 0 dB`, `ratio = 1.0`,
-     * `threshold = +24 dB`, `expanderRatio = 1.0`, `noiseGateThreshold = -140 dB` so no OEM
-     * compressor detector can ever attenuate transients or steal punch.
+     * With ratio = 1.0, expanderRatio = 1.0, threshold = 0.0 dB, noiseGateThreshold = -120 dB:
+     * compressor slope = (1 - 1/1.0) = 0 -> output = input + preGain (pure flat static dB gain).
      */
     private fun configureLinearMbcBand(
         band: DynamicsProcessing.MbcBand,
@@ -743,15 +620,15 @@ class DualChannelDynamicsEngine(
     ) {
         band.isEnabled = true
         band.cutoffFrequency = cutoffHz
-        band.attackTime = 1.0f
-        band.releaseTime = 10.0f
+        band.attackTime = 3.0f
+        band.releaseTime = 80.0f
         band.ratio = 1.0f
-        band.threshold = 24.0f
+        band.threshold = 0.0f
         band.kneeWidth = 0.0f
-        band.noiseGateThreshold = -140.0f
+        band.noiseGateThreshold = -120.0f
         band.expanderRatio = 1.0f
-        band.preGain = 0.0f
-        band.postGain = gainDb
+        band.preGain = gainDb
+        band.postGain = 0.0f
     }
 
     private fun createDynamicsProcessing(
@@ -775,7 +652,7 @@ class DualChannelDynamicsEngine(
             .setPreferredFrameDuration(preferredFrameDurationMs)
             .build()
 
-        return DynamicsProcessing(10000, sessionId, config)
+        return DynamicsProcessing(1000, sessionId, config)
     }
 
     private fun handleAttachFailureLocked(sessionId: Int, packageName: String, t: Throwable) {
@@ -822,7 +699,7 @@ class DualChannelDynamicsEngine(
             // 1. PreEQ diff-only update
             for (i in 0 until stageBandCount) {
                 val gL = leftSpec.preEqBands[i].gainDb
-                if (forceFullPush || abs(gL - holder.lastPreGainsL[i]) >= 0.02f) {
+                if (forceFullPush || abs(gL - holder.lastPreGainsL[i]) >= 0.04f) {
                     val b = holder.preEqLeft.getBand(i)
                     b.isEnabled = true
                     b.cutoffFrequency = leftSpec.preEqBands[i].cutoffFreqHz
@@ -831,7 +708,7 @@ class DualChannelDynamicsEngine(
                     holder.lastPreGainsL[i] = gL
                 }
                 val gR = rightSpec.preEqBands[i].gainDb
-                if (forceFullPush || abs(gR - holder.lastPreGainsR[i]) >= 0.02f) {
+                if (forceFullPush || abs(gR - holder.lastPreGainsR[i]) >= 0.04f) {
                     val b = holder.preEqRight.getBand(i)
                     b.isEnabled = true
                     b.cutoffFrequency = rightSpec.preEqBands[i].cutoffFreqHz
@@ -847,14 +724,14 @@ class DualChannelDynamicsEngine(
             ) {
                 for (i in 0 until stageBandCount) {
                     val gL = leftSpec.linearMbcBands[i].gainDb
-                    if (forceFullPush || abs(gL - holder.lastMbcGainsL[i]) >= 0.02f) {
+                    if (forceFullPush || abs(gL - holder.lastMbcGainsL[i]) >= 0.04f) {
                         val b = holder.linMbcLeft.getBand(i)
                         configureLinearMbcBand(b, leftSpec.linearMbcBands[i].cutoffFreqHz, gL)
                         holder.dp.setMbcBandByChannelIndex(0, i, b)
                         holder.lastMbcGainsL[i] = gL
                     }
                     val gR = rightSpec.linearMbcBands[i].gainDb
-                    if (forceFullPush || abs(gR - holder.lastMbcGainsR[i]) >= 0.02f) {
+                    if (forceFullPush || abs(gR - holder.lastMbcGainsR[i]) >= 0.04f) {
                         val b = holder.linMbcRight.getBand(i)
                         configureLinearMbcBand(b, rightSpec.linearMbcBands[i].cutoffFreqHz, gR)
                         holder.dp.setMbcBandByChannelIndex(1, i, b)
@@ -867,7 +744,7 @@ class DualChannelDynamicsEngine(
             if (holder.postEqLeft != null && holder.postEqRight != null) {
                 for (i in 0 until stageBandCount) {
                     val gL = leftSpec.postEqBands[i].gainDb
-                    if (forceFullPush || abs(gL - holder.lastPostGainsL[i]) >= 0.02f) {
+                    if (forceFullPush || abs(gL - holder.lastPostGainsL[i]) >= 0.04f) {
                         val b = holder.postEqLeft.getBand(i)
                         b.isEnabled = true
                         b.cutoffFrequency = leftSpec.postEqBands[i].cutoffFreqHz
@@ -876,7 +753,7 @@ class DualChannelDynamicsEngine(
                         holder.lastPostGainsL[i] = gL
                     }
                     val gR = rightSpec.postEqBands[i].gainDb
-                    if (forceFullPush || abs(gR - holder.lastPostGainsR[i]) >= 0.02f) {
+                    if (forceFullPush || abs(gR - holder.lastPostGainsR[i]) >= 0.04f) {
                         val b = holder.postEqRight.getBand(i)
                         b.isEnabled = true
                         b.cutoffFrequency = rightSpec.postEqBands[i].cutoffFreqHz
@@ -904,11 +781,11 @@ class DualChannelDynamicsEngine(
     }
 
     private fun pushInputGainsIfChanged(holder: SessionHolder, inL: Float, inR: Float, force: Boolean) {
-        if (force || holder.lastInputGainL.isNaN() || abs(inL - holder.lastInputGainL) >= 0.02f) {
+        if (force || holder.lastInputGainL.isNaN() || abs(inL - holder.lastInputGainL) >= 0.03f) {
             holder.dp.setInputGainbyChannel(0, inL)
             holder.lastInputGainL = inL
         }
-        if (force || holder.lastInputGainR.isNaN() || abs(inR - holder.lastInputGainR) >= 0.02f) {
+        if (force || holder.lastInputGainR.isNaN() || abs(inR - holder.lastInputGainR) >= 0.03f) {
             holder.dp.setInputGainbyChannel(1, inR)
             holder.lastInputGainR = inR
         }
@@ -937,57 +814,32 @@ class DualChannelDynamicsEngine(
     }
 
     private fun publishTelemetryLocked() {
-        val globalActive = sessions.containsKey(0)
-        val primarySid = if (globalActive) 0 else (sessions.keys.firstOrNull { it > 0 } ?: 0)
-        val list = ArrayList<ActiveAudioSessionInfo>()
-
-        sessions.values
+        val hasDedicatedPerApp = sessions.keys.any { it > 0 }
+        val primarySid = sessions.keys.firstOrNull { it > 0 } ?: if (sessions.containsKey(0)) 0 else 0
+        val list = sessions.values
             .sortedBy { it.sessionId }
-            .forEach { holder ->
-                list.add(
-                    ActiveAudioSessionInfo(
-                        sessionId = holder.sessionId,
-                        packageName = holder.packageName,
-                        appLabel = holder.appLabel,
-                        isAttached = true,
-                        source = holder.source,
-                        streamSampleRateHz = holder.streamSampleRateHz,
-                        openedAtMillis = holder.openedAtMillis
-                    )
+            .map { holder ->
+                ActiveAudioSessionInfo(
+                    sessionId = holder.sessionId,
+                    packageName = holder.packageName,
+                    appLabel = holder.appLabel,
+                    isAttached = true,
+                    source = holder.source,
+                    streamSampleRateHz = holder.streamSampleRateHz,
+                    openedAtMillis = holder.openedAtMillis
                 )
             }
-
-        // In True Global Output mode, also surface active detected apps for visibility in Audio Info / Settings
-        if (globalActive) {
-            knownAppSessions.entries
-                .sortedBy { it.key }
-                .forEach { (sid, meta) ->
-                    if (list.none { it.sessionId == sid }) {
-                        list.add(
-                            ActiveAudioSessionInfo(
-                                sessionId = sid,
-                                packageName = meta.packageName,
-                                appLabel = resolveAppLabel(sid, meta.packageName),
-                                isAttached = true,
-                                source = "Global Mix",
-                                streamSampleRateHz = meta.sampleRateHz
-                            )
-                        )
-                    }
-                }
-        }
-
         _telemetry.value = _telemetry.value.copy(
             attachedSessions = list,
             primarySessionId = primarySid,
-            globalMixAttached = globalActive,
-            globalMixSuspendedForPerApp = false,
+            globalMixAttached = sessions.containsKey(0),
+            globalMixSuspendedForPerApp = hasDedicatedPerApp && latestState.globalMixFallback,
             globalMixSupported = !globalMixBlockedByOem
         )
     }
 
     private fun resolveAppLabel(sessionId: Int, packageName: String): String {
-        if (sessionId == 0) return "Output Global (Semua Suara HP)"
+        if (sessionId == 0) return "Output Global"
         if (packageName == appContext.packageName) return "EqualizerSP"
         if (packageName.isBlank() || packageName.startsWith("uid.")) return "Sesi Audio #$sessionId"
         return try {

@@ -167,7 +167,7 @@ fun PresetsAndSettingsScreen(
 
             SettingToggleRow(
                 title = "Output Global",
-                subtitle = "Proses seluruh suara HP (semua aplikasi, game & notifikasi) agar volume stabil tanpa lonjakan.",
+                subtitle = "Proses suara otomatis saat pemutar musik tidak mengirim sesi khusus.",
                 checked = state.globalMixFallback,
                 accentColor = uiAccent,
                 onToggle = { viewModel.setGlobalMixFallback(it) }
@@ -279,20 +279,14 @@ fun PresetsAndSettingsScreen(
                         val res = viewModel.scanAudioSessions()
                         isScanning = false
                         scanFeedback = when {
-                            res.globalMixActive && res.appSessions.isNotEmpty() -> {
-                                val names = res.appSessions.joinToString(", ") { it.appLabel }
-                                "Output Global aktif (semua suara & notifikasi) • Terdeteksi: $names" to true
-                            }
-                            res.globalMixActive && res.dumpPermissionGranted ->
-                                "Output Global aktif • Seluruh aplikasi & notifikasi diproses stabil." to true
-                            res.globalMixActive ->
-                                "Output Global aktif (semua suara & notifikasi HP). Izin ADB opsional untuk nama aplikasi." to true
                             !res.dumpPermissionGranted ->
-                                "Izin DUMP belum aktif. Jalankan perintah di atas atau aktifkan Output Global." to false
+                                "Izin DUMP belum aktif. Jalankan perintah di atas terlebih dahulu." to false
                             res.appSessions.isNotEmpty() -> {
                                 val names = res.appSessions.joinToString(", ") { it.appLabel }
                                 "Terdeteksi ${res.appSessions.size} sesi aktif: $names" to true
                             }
+                            res.globalMixActive ->
+                                "Izin aktif • Belum ada musik diputar (Output Global siap)." to true
                             else ->
                                 "Izin aktif • Putar lagu untuk mendeteksi sesi." to true
                         }
@@ -390,7 +384,7 @@ fun PresetsAndSettingsScreen(
             )
         }
 
-        // 3. Sound Character, EQ Scale & Dual/Combined RTA Controls
+        // 3. Sound Character, Frequency Strength & Dual/Combined RTA Controls
         SectionCard(title = "Suara & Grafik RTA") {
             Text(
                 text = "Mode Band",
@@ -427,16 +421,16 @@ fun PresetsAndSettingsScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
-            // Recommended Feature: Proportional EQ Strength Scale (50% - 150%)
+            // User-configurable Frequency Strength (50% - 200%, default 100% identical to v3.2.4)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Skala Kekuatan EQ: ${state.eqScalePercent}%",
+                    text = "Kekuatan Frekuensi: ${state.eqScalePercent}%",
                     color = PowerAmoledColors.TextPrimary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold
@@ -451,10 +445,50 @@ fun PresetsAndSettingsScreen(
                     )
                 }
             }
+            Text(
+                text = "Atur daya dorong frekuensi dari lembut (50%) sampai sangat kuat (200%).",
+                color = PowerAmoledColors.TextSecondary,
+                fontSize = 10.5.sp,
+                modifier = Modifier.padding(top = 2.dp, bottom = 6.dp)
+            )
+            val strengthPresets = remember {
+                listOf(
+                    100 to "Standar",
+                    130 to "Kuat",
+                    160 to "Tinggi",
+                    200 to "Maks"
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                strengthPresets.forEach { (pct, label) ->
+                    val sel = state.eqScalePercent == pct
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (sel) uiAccent.copy(alpha = 0.20f) else PowerAmoledColors.SurfaceCard)
+                            .border(1.dp, if (sel) uiAccent else PowerAmoledColors.BorderSubtle, RoundedCornerShape(10.dp))
+                            .clickable { viewModel.setEqScalePercent(pct) }
+                            .padding(vertical = 7.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (sel) uiAccent else PowerAmoledColors.TextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
             Slider(
-                value = state.eqScalePercent.toFloat(),
+                value = state.eqScalePercent.toFloat().coerceIn(50f, 200f),
                 onValueChange = { viewModel.setEqScalePercent((it / 5f).roundToInt() * 5) },
-                valueRange = 50f..150f,
+                valueRange = 50f..200f,
                 colors = SliderDefaults.colors(
                     thumbColor = uiAccent,
                     activeTrackColor = uiAccent
@@ -468,12 +502,27 @@ fun PresetsAndSettingsScreen(
                 state.smoothnessQMultiplier <= 1.08 -> "Standar (${String.format(java.util.Locale.US, "%.2fx", state.smoothnessQMultiplier)})"
                 else -> "Sempit (${String.format(java.util.Locale.US, "%.2fx", state.smoothnessQMultiplier)})"
             }
-            Text(
-                text = "Lebar Filter (Q): $widthLabel",
-                color = PowerAmoledColors.TextPrimary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Lebar Filter (Q): $widthLabel",
+                    color = PowerAmoledColors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                if (kotlin.math.abs(state.smoothnessQMultiplier - 1.0) >= 0.02) {
+                    Text(
+                        text = "Reset 1.00x",
+                        color = uiAccent,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.clickable { viewModel.setSmoothness(1.0) }
+                    )
+                }
+            }
             Slider(
                 value = state.smoothnessQMultiplier.toFloat(),
                 onValueChange = { viewModel.setSmoothness(it.toDouble()) },

@@ -183,8 +183,7 @@ class LiveAudioSpectrumAnalyzer(
             sampleRateHz = (activeVis.samplingRate / 1000.0).coerceIn(8000.0, 192000.0)
         }
 
-        // Visualizer(0) taps the final AudioFlinger output mix (post-EQ for both Global Session 0 & per-app sessions)
-        val alreadyPostEqFallback = (actualSid == 0)
+        val alreadyPostEqFallback = (actualSid == 0 && sessionId > 0)
 
         val fftBytes = ByteArray(captureSize)
         val peakRms = Visualizer.MeasurementPeakRms()
@@ -313,8 +312,7 @@ class LiveAudioSpectrumAnalyzer(
                                 trueNetGainLeftDb = curGainL32[b],
                                 trueNetGainRightDb = curGainR32[b],
                                 leftMuted = muteL,
-                                rightMuted = muteR,
-                                isAlreadyPostEq = alreadyPostEqFallback
+                                rightMuted = muteR
                             )
 
                             if (eval.hasSignal) {
@@ -373,8 +371,7 @@ class LiveAudioSpectrumAnalyzer(
                                 trueNetGainLeftDb = curGainL64[i],
                                 trueNetGainRightDb = curGainR64[i],
                                 leftMuted = muteL,
-                                rightMuted = muteR,
-                                isAlreadyPostEq = alreadyPostEqFallback
+                                rightMuted = muteR
                             )
 
                             val combinedClip = eval.isLeftClipping || eval.isRightClipping
@@ -534,8 +531,7 @@ class LiveAudioSpectrumAnalyzer(
             trueNetGainLeftDb: Float = netGainLeftDb,
             trueNetGainRightDb: Float = netGainRightDb,
             leftMuted: Boolean = false,
-            rightMuted: Boolean = false,
-            isAlreadyPostEq: Boolean = false
+            rightMuted: Boolean = false
         ): PostEqBinEval {
             if (rawInputDbfs <= -70.0f) {
                 return PostEqBinEval(
@@ -567,18 +563,8 @@ class LiveAudioSpectrumAnalyzer(
             val normR = if (rightMuted) 0f else ((postR.coerceIn(-RTA_FLOOR_DB, 0.0f) + RTA_FLOOR_DB) / RTA_FLOOR_DB).coerceIn(0f, 1f)
             val normC = if (leftMuted && rightMuted) 0f else ((postCombined.coerceIn(-RTA_FLOOR_DB, 0.0f) + RTA_FLOOR_DB) / RTA_FLOOR_DB).coerceIn(0f, 1f)
 
-            // Session 0 Visualizer captures audio already hard-clipped at 0.0 dBFS by Android's mixer;
-            // flag clip ONLY when EQ itself has net positive gain (> +0.15 dB) AND signal hits the 0 dBFS ceiling.
-            val clipL = if (isAlreadyPostEq) {
-                !leftMuted && trueNetGainLeftDb > 0.15f && postL >= -0.45f
-            } else {
-                !leftMuted && trueNetGainLeftDb > 0.05f && postL > 0.05f
-            }
-            val clipR = if (isAlreadyPostEq) {
-                !rightMuted && trueNetGainRightDb > 0.15f && postR >= -0.45f
-            } else {
-                !rightMuted && trueNetGainRightDb > 0.05f && postR > 0.05f
-            }
+            val clipL = !leftMuted && trueNetGainLeftDb > 0.05f && postL > 0.05f
+            val clipR = !rightMuted && trueNetGainRightDb > 0.05f && postR > 0.05f
 
             return PostEqBinEval(
                 hasSignal = true,
