@@ -55,6 +55,7 @@ class EqRepository(
 
     private val keyEqState = stringPreferencesKey("stereo_eq_state_v1")
     private val keyCustomPresets = stringPreferencesKey("custom_presets_v1")
+    private val keyDeletedBuiltInIds = stringPreferencesKey("deleted_builtin_preset_ids_v1")
     private val keyDeviceBindings = stringPreferencesKey("device_preset_bindings_v1")
 
     private val _state = MutableStateFlow(StereoEqState())
@@ -62,6 +63,9 @@ class EqRepository(
 
     private val _customPresets = MutableStateFlow<List<StereoPreset>>(emptyList())
     val customPresets: StateFlow<List<StereoPreset>> = _customPresets.asStateFlow()
+
+    private val _deletedBuiltInIds = MutableStateFlow<Set<String>>(emptySet())
+    val deletedBuiltInIds: StateFlow<Set<String>> = _deletedBuiltInIds.asStateFlow()
 
     private val _deviceBindings = MutableStateFlow<Map<String, String>>(emptyMap())
     val deviceBindings: StateFlow<Map<String, String>> = _deviceBindings.asStateFlow()
@@ -75,11 +79,23 @@ class EqRepository(
         }
     }
 
+    private fun sanitizeProfile(profile: ChannelProfile): ChannelProfile {
+        return profile.copy(
+            trimDb = (kotlin.math.round(profile.trimDb * 10.0) / 10.0).coerceIn(-12.0, 0.0),
+            bassToneDb = (kotlin.math.round(profile.bassToneDb * 10.0) / 10.0).coerceIn(0.0, 12.0),
+            trebleToneDb = (kotlin.math.round(profile.trebleToneDb * 10.0) / 10.0).coerceIn(0.0, 12.0)
+        )
+    }
+
     private suspend fun loadPersistedData() {
         try {
             val prefs = appContext.eqDataStore.data.first()
             prefs[keyEqState]?.let { raw ->
-                val decoded = json.decodeFromString<StereoEqState>(raw)
+                val decodedRaw = json.decodeFromString<StereoEqState>(raw)
+                val decoded = decodedRaw.copy(
+                    leftChannel = sanitizeProfile(decodedRaw.leftChannel),
+                    rightChannel = sanitizeProfile(decodedRaw.rightChannel)
+                )
                 _state.value = decoded
                 engine.updateState(decoded, immediate = true)
             } ?: run {
@@ -88,6 +104,10 @@ class EqRepository(
 
             prefs[keyCustomPresets]?.let { raw ->
                 _customPresets.value = json.decodeFromString<List<StereoPreset>>(raw)
+            }
+
+            prefs[keyDeletedBuiltInIds]?.let { raw ->
+                _deletedBuiltInIds.value = json.decodeFromString<List<String>>(raw).toSet()
             }
 
             prefs[keyDeviceBindings]?.let { raw ->
@@ -103,7 +123,8 @@ class EqRepository(
             engine.outputDeviceChanged.collect { device ->
                 if (device == null) return@collect
                 val boundPresetId = _deviceBindings.value[device.deviceKey] ?: return@collect
-                val preset = (BuiltInPresets.all + _customPresets.value)
+                val visibleBuiltIns = BuiltInPresets.all.filterNot { it.id in _deletedBuiltInIds.value }
+                val preset = (visibleBuiltIns + _customPresets.value)
                     .firstOrNull { it.id == boundPresetId } ?: return@collect
                 applyPreset(preset)
             }
@@ -214,8 +235,8 @@ class EqRepository(
     }
 
     fun updateChannelTrims(leftTrimDb: Double, rightTrimDb: Double) {
-        val l = (kotlin.math.round(leftTrimDb * 10.0) / 10.0).coerceIn(-12.0, 12.0)
-        val r = (kotlin.math.round(rightTrimDb * 10.0) / 10.0).coerceIn(-12.0, 12.0)
+        val l = (kotlin.math.round(leftTrimDb * 10.0) / 10.0).coerceIn(-12.0, 0.0)
+        val r = (kotlin.math.round(rightTrimDb * 10.0) / 10.0).coerceIn(-12.0, 0.0)
         commitState { current ->
             current.copy(
                 leftChannel = current.leftChannel.copy(trimDb = l),
@@ -229,7 +250,7 @@ class EqRepository(
         freqHz: Double? = null,
         target: TargetChannel = TargetChannel.FOLLOW_MODE
     ) {
-        val g = (kotlin.math.round(gainDb * 10.0) / 10.0).coerceIn(-15.0, 15.0)
+        val g = (kotlin.math.round(gainDb * 10.0) / 10.0).coerceIn(0.0, 12.0)
         commitState { current ->
             val (editL, editR) = resolveEditTargets(current, target)
             current.copy(
@@ -255,7 +276,7 @@ class EqRepository(
         freqHz: Double? = null,
         target: TargetChannel = TargetChannel.FOLLOW_MODE
     ) {
-        val g = (kotlin.math.round(gainDb * 10.0) / 10.0).coerceIn(-15.0, 15.0)
+        val g = (kotlin.math.round(gainDb * 10.0) / 10.0).coerceIn(0.0, 12.0)
         commitState { current ->
             val (editL, editR) = resolveEditTargets(current, target)
             current.copy(
@@ -527,8 +548,8 @@ class EqRepository(
             val (editL, editR) = resolveEditTargets(current, target)
             fun invert(profile: ChannelProfile): ChannelProfile {
                 return profile.copy(
-                    bassToneDb = -profile.bassToneDb,
-                    trebleToneDb = -profile.trebleToneDb,
+                    bassToneDb = profile.bassToneDb.coerceIn(0.0, 12.0),
+                    trebleToneDb = profile.trebleToneDb.coerceIn(0.0, 12.0),
                     graphicBands = profile.graphicBands.map { it.copy(gainDb = -it.gainDb) },
                     parametricBands = profile.parametricBands.map { it.copy(gainDb = -it.gainDb) }
                 )
@@ -559,8 +580,10 @@ class EqRepository(
     // --- Presets & AutoEQ Import / Export ---
 
     fun applyPreset(preset: StereoPreset) {
+        val safeLeft = sanitizeProfile(preset.leftChannel)
+        val safeRight = sanitizeProfile(preset.rightChannel)
         commitState { current ->
-            val autoMode = if (preset.leftChannel != preset.rightChannel &&
+            val autoMode = if (safeLeft != safeRight &&
                 current.channelMode == StereoChannelMode.LINKED
             ) {
                 StereoChannelMode.SPLIT_VIEW
@@ -571,8 +594,8 @@ class EqRepository(
                 eqMode = preset.eqMode,
                 graphicBandCount = preset.graphicBandCount,
                 channelMode = autoMode,
-                leftChannel = preset.leftChannel,
-                rightChannel = preset.rightChannel,
+                leftChannel = safeLeft,
+                rightChannel = safeRight,
                 smoothnessQMultiplier = preset.smoothnessQMultiplier,
                 activePresetName = preset.name
             )
@@ -589,8 +612,8 @@ class EqRepository(
             isBuiltIn = false,
             eqMode = snap.eqMode,
             graphicBandCount = snap.graphicBandCount,
-            leftChannel = snap.leftChannel,
-            rightChannel = snap.rightChannel,
+            leftChannel = sanitizeProfile(snap.leftChannel),
+            rightChannel = sanitizeProfile(snap.rightChannel),
             smoothnessQMultiplier = snap.smoothnessQMultiplier
         )
         val updatedList = _customPresets.value + preset
@@ -604,15 +627,42 @@ class EqRepository(
         return preset
     }
 
-    fun deleteCustomPreset(presetId: String) {
-        val updatedList = _customPresets.value.filterNot { it.id == presetId }
-        _customPresets.value = updatedList
+    fun deletePreset(presetId: String) {
+        val isBuiltIn = BuiltInPresets.all.any { it.id == presetId }
+        val updatedDeleted = if (isBuiltIn) _deletedBuiltInIds.value + presetId else _deletedBuiltInIds.value
+        val updatedCustom = _customPresets.value.filterNot { it.id == presetId }
+        val updatedBindings = _deviceBindings.value.filterValues { it != presetId }
+
+        _deletedBuiltInIds.value = updatedDeleted
+        _customPresets.value = updatedCustom
+        _deviceBindings.value = updatedBindings
+
         scope.launch {
             appContext.eqDataStore.edit { prefs ->
-                prefs[keyCustomPresets] = json.encodeToString(updatedList)
+                prefs[keyDeletedBuiltInIds] = json.encodeToString(updatedDeleted.toList())
+                prefs[keyCustomPresets] = json.encodeToString(updatedCustom)
+                prefs[keyDeviceBindings] = json.encodeToString(updatedBindings)
             }
         }
     }
+
+    fun deleteAllBuiltInPresets() {
+        val allBuiltInIds = BuiltInPresets.all.map { it.id }.toSet()
+        val updatedDeleted = _deletedBuiltInIds.value + allBuiltInIds
+        val updatedBindings = _deviceBindings.value.filterValues { it !in allBuiltInIds }
+
+        _deletedBuiltInIds.value = updatedDeleted
+        _deviceBindings.value = updatedBindings
+
+        scope.launch {
+            appContext.eqDataStore.edit { prefs ->
+                prefs[keyDeletedBuiltInIds] = json.encodeToString(updatedDeleted.toList())
+                prefs[keyDeviceBindings] = json.encodeToString(updatedBindings)
+            }
+        }
+    }
+
+    fun deleteCustomPreset(presetId: String) = deletePreset(presetId)
 
     fun bindPresetToDevice(deviceKey: String, presetId: String?) {
         val updated = _deviceBindings.value.toMutableMap()

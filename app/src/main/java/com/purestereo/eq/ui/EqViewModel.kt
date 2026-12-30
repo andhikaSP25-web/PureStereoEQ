@@ -62,9 +62,10 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     val serviceRunning: StateFlow<Boolean> = app.serviceRunning
 
     val allPresets: StateFlow<List<StereoPreset>> = combine(
-        repository.customPresets
-    ) { arr ->
-        BuiltInPresets.all + arr[0]
+        repository.customPresets,
+        repository.deletedBuiltInIds
+    ) { custom, deletedBuiltInIds ->
+        BuiltInPresets.all.filterNot { it.id in deletedBuiltInIds } + custom
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), BuiltInPresets.all)
 
     val curveData: StateFlow<StereoCurveUiData> = combine(
@@ -226,7 +227,9 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
 
     fun applyPreset(preset: StereoPreset) = repository.applyPreset(preset)
     fun saveCustomPreset(name: String) = repository.saveCustomPreset(name)
-    fun deleteCustomPreset(id: String) = repository.deleteCustomPreset(id)
+    fun deletePreset(id: String) = repository.deletePreset(id)
+    fun deleteAllBuiltInPresets() = repository.deleteAllBuiltInPresets()
+    fun deleteCustomPreset(id: String) = repository.deletePreset(id)
     fun bindPresetToCurrentDevice(presetId: String?) {
         val key = telemetry.value.outputDevice.deviceKey
         repository.bindPresetToDevice(key, presetId)

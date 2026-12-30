@@ -114,11 +114,12 @@ object BuiltInPresets {
         // Asymmetric Driver / Ear Calibration Demo (Right +1.8 dB upper-mid/air balance)
         val calLeft = ChannelProfile(
             preampDb = -2.5,
+            trimDb = -0.5,
             graphicBands = build31Bands(mapOf(40.0 to 2.0, 50.0 to 2.0, 3150.0 to 1.0, 10000.0 to 1.5))
         )
         val calRight = ChannelProfile(
             preampDb = -2.5,
-            trimDb = 0.5,
+            trimDb = 0.0,
             graphicBands = build31Bands(mapOf(40.0 to 2.0, 50.0 to 2.0, 2500.0 to 2.0, 4000.0 to 2.2, 10000.0 to 2.8, 12500.0 to 2.5))
         )
 

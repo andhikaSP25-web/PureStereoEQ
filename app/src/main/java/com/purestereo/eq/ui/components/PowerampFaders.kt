@@ -89,8 +89,40 @@ fun PowerampVerticalFader(
                 .weight(1f)
                 .fillMaxWidth()
                 .pointerInput(minDb, maxDb) {
+                    var lastThumbTapMs = 0L
                     detectTapGestures(
-                        onDoubleTap = { currentOnReset() }
+                        onTap = { offset ->
+                            val thumbH = 52.dp.toPx()
+                            val topY = thumbH * 0.5f + 4.dp.toPx()
+                            val bottomY = (size.height - thumbH * 0.5f - 4.dp.toPx()).coerceAtLeast(topY + 10f)
+                            val norm = ((currentVal - minDb) / (maxDb - minDb)).toFloat().coerceIn(0f, 1f)
+                            val thumbCenterY = bottomY - norm * (bottomY - topY)
+                            val resetZonePx = 14.dp.toPx()
+
+                            val now = System.currentTimeMillis()
+                            when {
+                                kotlin.math.abs(offset.y - thumbCenterY) <= resetZonePx -> {
+                                    if (now - lastThumbTapMs <= 320L) {
+                                        lastThumbTapMs = 0L
+                                        currentOnReset()
+                                    } else {
+                                        lastThumbTapMs = now
+                                    }
+                                }
+                                offset.y < thumbCenterY -> {
+                                    lastThumbTapMs = 0L
+                                    val next = (kotlin.math.round((currentVal + 1.0) * 10.0) / 10.0)
+                                        .coerceIn(minDb, maxDb)
+                                    currentOnChange(next)
+                                }
+                                else -> {
+                                    lastThumbTapMs = 0L
+                                    val next = (kotlin.math.round((currentVal - 1.0) * 10.0) / 10.0)
+                                        .coerceIn(minDb, maxDb)
+                                    currentOnChange(next)
+                                }
+                            }
+                        }
                     )
                 }
                 .pointerInput(minDb, maxDb) {
@@ -372,7 +404,41 @@ private fun MiniChannelRail(
                 .weight(1f)
                 .fillMaxWidth()
                 .pointerInput(minDb, maxDb) {
-                    detectTapGestures(onDoubleTap = { currentOnReset() })
+                    var lastThumbTapMs = 0L
+                    detectTapGestures(
+                        onTap = { offset ->
+                            val thumbH = 34.dp.toPx()
+                            val topY = thumbH * 0.5f + 2.dp.toPx()
+                            val botY = (size.height - thumbH * 0.5f - 2.dp.toPx()).coerceAtLeast(topY + 8f)
+                            val norm = ((currentVal - minDb) / (maxDb - minDb)).toFloat().coerceIn(0f, 1f)
+                            val ty = botY - norm * (botY - topY)
+                            val resetZonePx = 10.dp.toPx()
+
+                            val now = System.currentTimeMillis()
+                            when {
+                                kotlin.math.abs(offset.y - ty) <= resetZonePx -> {
+                                    if (now - lastThumbTapMs <= 320L) {
+                                        lastThumbTapMs = 0L
+                                        currentOnReset()
+                                    } else {
+                                        lastThumbTapMs = now
+                                    }
+                                }
+                                offset.y < ty -> {
+                                    lastThumbTapMs = 0L
+                                    val next = (kotlin.math.round((currentVal + 1.0) * 10.0) / 10.0)
+                                        .coerceIn(minDb, maxDb)
+                                    currentOnChange(next)
+                                }
+                                else -> {
+                                    lastThumbTapMs = 0L
+                                    val next = (kotlin.math.round((currentVal - 1.0) * 10.0) / 10.0)
+                                        .coerceIn(minDb, maxDb)
+                                    currentOnChange(next)
+                                }
+                            }
+                        }
+                    )
                 }
                 .pointerInput(minDb, maxDb) {
                     var dragVal = currentVal
@@ -528,22 +594,32 @@ fun LinearPrecisionBar(
                     cap = StrokeCap.Round
                 )
 
-                // Center 0 dB tick
-                drawLine(
-                    color = PowerAmoledColors.BorderThumb,
-                    start = Offset(zeroX, cy - 5.dp.toPx()),
-                    end = Offset(zeroX, cy + 5.dp.toPx()),
-                    strokeWidth = 1.5.dp.toPx()
-                )
-
-                // Active bipolar fill from 0 dB center to value
-                drawLine(
-                    color = accentColor,
-                    start = Offset(zeroX, cy),
-                    end = Offset(valX, cy),
-                    strokeWidth = 3.5.dp.toPx(),
-                    cap = StrokeCap.Round
-                )
+                val isBipolar = minDb < 0.0 && maxDb > 0.0
+                if (isBipolar) {
+                    // Center 0 dB tick only for bipolar sliders
+                    drawLine(
+                        color = PowerAmoledColors.BorderThumb,
+                        start = Offset(zeroX, cy - 5.dp.toPx()),
+                        end = Offset(zeroX, cy + 5.dp.toPx()),
+                        strokeWidth = 1.5.dp.toPx()
+                    )
+                    drawLine(
+                        color = accentColor,
+                        start = Offset(zeroX, cy),
+                        end = Offset(valX, cy),
+                        strokeWidth = 3.5.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                } else if (valX > leftX + 0.5f) {
+                    // Unipolar level fill from left edge to thumb (0 dB left for Bass/Treble, 0 dB full right for L/R Trim)
+                    drawLine(
+                        color = accentColor,
+                        start = Offset(leftX, cy),
+                        end = Offset(valX, cy),
+                        strokeWidth = 3.5.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                }
 
                 // Horizontal capsule thumb (no circular knob!)
                 val tw = 22.dp.toPx()

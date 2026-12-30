@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
@@ -675,8 +676,8 @@ fun EqualizerMainScreen(
         ) {
             LinearPrecisionBar(
                 title = "Bass Shelf$chSuffix",
-                valueDb = activeChannelProfile.bassToneDb,
-                minDb = -12.0,
+                valueDb = activeChannelProfile.bassToneDb.coerceIn(0.0, 12.0),
+                minDb = 0.0,
                 maxDb = 12.0,
                 accentColor = toneAccent,
                 onValueChange = { viewModel.updateBassTone(it) },
@@ -685,8 +686,8 @@ fun EqualizerMainScreen(
             )
             LinearPrecisionBar(
                 title = "Treble Shelf$chSuffix",
-                valueDb = activeChannelProfile.trebleToneDb,
-                minDb = -12.0,
+                valueDb = activeChannelProfile.trebleToneDb.coerceIn(0.0, 12.0),
+                minDb = 0.0,
                 maxDb = 12.0,
                 accentColor = toneAccent,
                 onValueChange = { viewModel.updateTrebleTone(it) },
@@ -703,9 +704,9 @@ fun EqualizerMainScreen(
         ) {
             LinearPrecisionBar(
                 title = "Left Trim (L)",
-                valueDb = state.leftChannel.trimDb,
+                valueDb = state.leftChannel.trimDb.coerceIn(-12.0, 0.0),
                 minDb = -12.0,
-                maxDb = 12.0,
+                maxDb = 0.0,
                 accentColor = PowerAmoledColors.LeftCyan,
                 onValueChange = { viewModel.updateChannelTrims(it, state.rightChannel.trimDb) },
                 onReset = { viewModel.updateChannelTrims(0.0, state.rightChannel.trimDb) },
@@ -713,9 +714,9 @@ fun EqualizerMainScreen(
             )
             LinearPrecisionBar(
                 title = "Right Trim (R)",
-                valueDb = state.rightChannel.trimDb,
+                valueDb = state.rightChannel.trimDb.coerceIn(-12.0, 0.0),
                 minDb = -12.0,
-                maxDb = 12.0,
+                maxDb = 0.0,
                 accentColor = PowerAmoledColors.RightOrange,
                 onValueChange = { viewModel.updateChannelTrims(state.leftChannel.trimDb, it) },
                 onReset = { viewModel.updateChannelTrims(state.leftChannel.trimDb, 0.0) },
@@ -726,6 +727,7 @@ fun EqualizerMainScreen(
 
     // Preset Picker Bottom Sheet
     if (showPresetSheet) {
+        val hasBuiltInPresets = presets.any { it.isBuiltIn }
         ModalBottomSheet(
             onDismissRequest = { showPresetSheet = false },
             containerColor = PowerAmoledColors.SurfaceCard
@@ -733,6 +735,7 @@ fun EqualizerMainScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp, vertical = 8.dp)
             ) {
                 Row(
@@ -741,22 +744,40 @@ fun EqualizerMainScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Stereo Equalizer Presets",
+                        text = "Stereo Presets",
                         color = PowerAmoledColors.TextPrimary,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold
                     )
-                    TextButton(
-                        onClick = {
-                            showPresetSheet = false
-                            showSavePresetDialog = true
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (hasBuiltInPresets) {
+                            TextButton(
+                                onClick = { viewModel.deleteAllBuiltInPresets() }
+                            ) {
+                                Text("Hapus Bawaan", color = PowerAmoledColors.GainHighOrange, fontSize = 12.sp)
+                            }
                         }
-                    ) {
-                        Text("+ Save Current", color = PowerAmoledColors.GainLowLime)
+                        TextButton(
+                            onClick = {
+                                showPresetSheet = false
+                                showSavePresetDialog = true
+                            }
+                        ) {
+                            Text("+ Save", color = PowerAmoledColors.GainLowLime, fontSize = 12.sp)
+                        }
                     }
                 }
 
                 Spacer(modifier = Modifier.height(6.dp))
+
+                if (presets.isEmpty()) {
+                    Text(
+                        text = "Semua preset kosong. Ketuk + Save untuk menyimpan settingan EQ Anda saat ini.",
+                        color = PowerAmoledColors.TextSecondary,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(vertical = 14.dp)
+                    )
+                }
 
                 presets.forEach { preset ->
                     val isCurrent = state.activePresetName.removeSuffix(" *") == preset.name
@@ -798,14 +819,18 @@ fun EqualizerMainScreen(
                                 fontSize = 11.sp
                             )
                         }
-                        if (!preset.isBuiltIn) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { viewModel.deletePreset(preset.id) }
+                                .padding(6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
                             Icon(
                                 imageVector = Icons.Default.Delete,
                                 contentDescription = "Delete Preset",
-                                tint = PowerAmoledColors.TextMuted,
-                                modifier = Modifier
-                                    .size(20.dp)
-                                    .clickable { viewModel.deleteCustomPreset(preset.id) }
+                                tint = PowerAmoledColors.GainHighOrange.copy(alpha = 0.85f),
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
