@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.KeyEvent
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -104,6 +105,12 @@ class MainActivity : ComponentActivity() {
         requestOptionalPermissionsAndStartEngine()
         captureControlPanelAudioSession(intent)
 
+        lifecycleScope.launch {
+            viewModel.eqState.collect { st ->
+                applyKeepScreenOnFlag(st.keepScreenOn)
+            }
+        }
+
         setContent {
             PureStereoRootApp(
                 viewModel = viewModel,
@@ -117,6 +124,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun applyKeepScreenOnFlag(keepOn: Boolean) {
+        if (keepOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
     override fun onStart() {
         super.onStart()
         viewModel.ensureEngineServiceStarted()
@@ -125,6 +140,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        applyKeepScreenOnFlag(viewModel.eqState.value.keepScreenOn)
         viewModel.refreshBatteryStatus()
         viewModel.refreshMasterVolume()
         lifecycleScope.launch {

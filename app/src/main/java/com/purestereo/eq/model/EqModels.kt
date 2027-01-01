@@ -99,6 +99,17 @@ enum class ThemeColorTarget(val label: String) {
     UI_ACCENT("Tombol & Aksen Menu")
 }
 
+@Serializable
+enum class ChannelPassFilterMode(
+    val badge: String,
+    val label: String,
+    val rangeDesc: String
+) {
+    NONE("Filter", "Nonaktif", "Normal"),
+    LOW_PASS("LPF", "Low Pass Filter", "250Hz – 20kHz ↓"),
+    HIGH_PASS("HPF", "High Pass Filter", "20Hz – 200Hz ↓")
+}
+
 @Immutable
 @Serializable
 data class EqBand(
@@ -120,7 +131,8 @@ data class ChannelProfile(
     val trebleToneDb: Double = 0.0,
     val trebleFreqHz: Double = 10000.0,
     val graphicBands: List<EqBand> = createDefaultGraphicBands(GraphicBandCount.BANDS_31),
-    val parametricBands: List<EqBand> = createDefaultParametricBands()
+    val parametricBands: List<EqBand> = createDefaultParametricBands(),
+    val passFilterMode: ChannelPassFilterMode = ChannelPassFilterMode.NONE
 ) {
     val isChannelMuted: Boolean
         get() = trimDb <= MUTE_THRESHOLD_DB
@@ -146,9 +158,52 @@ data class ChannelProfile(
         )
     }
 
+    fun withPassFilterApplied(
+        newMode: ChannelPassFilterMode,
+        minSliderDb: Double
+    ): ChannelProfile {
+        val prevMode = passFilterMode
+        val floorDb = (kotlin.math.round(minSliderDb * 10.0) / 10.0).coerceAtMost(0.0)
+        val updatedGraphic = graphicBands.map { band ->
+            val inLpfCut = isInLowPassCutRange(band.frequencyHz)
+            val inHpfCut = isInHighPassCutRange(band.frequencyHz)
+            val nextGain = when (newMode) {
+                ChannelPassFilterMode.LOW_PASS -> when {
+                    inLpfCut -> floorDb
+                    prevMode == ChannelPassFilterMode.HIGH_PASS && inHpfCut -> 0.0
+                    else -> band.gainDb
+                }
+                ChannelPassFilterMode.HIGH_PASS -> when {
+                    inHpfCut -> floorDb
+                    prevMode == ChannelPassFilterMode.LOW_PASS && inLpfCut -> 0.0
+                    else -> band.gainDb
+                }
+                ChannelPassFilterMode.NONE -> when {
+                    prevMode == ChannelPassFilterMode.LOW_PASS && inLpfCut -> 0.0
+                    prevMode == ChannelPassFilterMode.HIGH_PASS && inHpfCut -> 0.0
+                    else -> band.gainDb
+                }
+            }
+            if (nextGain == band.gainDb) band else band.copy(gainDb = nextGain)
+        }
+        return copy(
+            graphicBands = updatedGraphic,
+            passFilterMode = newMode
+        )
+    }
+
     companion object {
         const val VOL_MIN_DB = -60.0
         const val MUTE_THRESHOLD_DB = -59.5
+        const val LPF_CUT_MIN_HZ = 250.0
+        const val LPF_CUT_MAX_HZ = 20000.0
+        const val HPF_CUT_MIN_HZ = 20.0
+        const val HPF_CUT_MAX_HZ = 200.0
+
+        fun isInLowPassCutRange(freqHz: Double): Boolean = freqHz >= 249.5 && freqHz <= 20000.5
+
+        fun isInHighPassCutRange(freqHz: Double): Boolean = freqHz >= 19.5 && freqHz <= 200.5
+
         fun createDefaultGraphicBands(bandCount: GraphicBandCount): List<EqBand> {
             return bandCount.frequencies().mapIndexed { index, freq ->
                 EqBand(
@@ -200,6 +255,7 @@ data class StereoEqState(
     val headroomMarginDb: Double = -0.5,
     val maxGainRangeDb: Double = 15.0,
     val startOnBoot: Boolean = true,
+    val keepScreenOn: Boolean = false,
     val activePresetName: String = "Flat",
     val slidersLocked: Boolean = false,
     val eqScalePercent: Int = 100,

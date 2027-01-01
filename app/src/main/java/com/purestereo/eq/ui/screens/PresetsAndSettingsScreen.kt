@@ -167,9 +167,11 @@ fun PresetsAndSettingsScreen(
 
             Spacer(modifier = Modifier.height(10.dp))
 
+            val pureGlobalActive = state.globalMixFallback && telemetry.globalMixSupported
+
             SettingToggleRow(
                 title = "Output Global",
-                subtitle = "Proses suara otomatis saat pemutar musik tidak mengirim sesi khusus.",
+                subtitle = "Proses semua audio HP langsung tanpa sesi untuk menghindari kresek saat pause/percepat.",
                 checked = state.globalMixFallback,
                 accentColor = uiAccent,
                 onToggle = { viewModel.setGlobalMixFallback(it) }
@@ -184,145 +186,219 @@ fun PresetsAndSettingsScreen(
                 fontWeight = FontWeight.SemiBold
             )
 
-            if (telemetry.attachedSessions.isEmpty()) {
-                Text(
-                    text = "Belum ada pemutar musik aktif.",
-                    color = PowerAmoledColors.TextMuted,
-                    fontSize = 11.sp,
-                    modifier = Modifier.padding(top = 4.dp)
-                )
-            } else {
-                telemetry.attachedSessions.forEach { s ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 6.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(PowerAmoledColors.SurfaceCard)
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = s.appLabel,
-                                color = PowerAmoledColors.TextPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            val srInfo = if (s.streamSampleRateHz > 0) "${s.streamSampleRateHz / 1000} kHz" else "Aktif"
-                            Text(
-                                text = "Sesi #${s.sessionId} • $srInfo",
-                                color = curveColor,
-                                fontSize = 10.sp
-                            )
-                        }
-                        Text(
-                            text = "L & R",
-                            color = leftColor,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            SettingToggleRow(
-                title = if (telemetry.adbDumpGranted) "Deteksi Sesi ADB: Aktif ✓" else "Deteksi Sesi ADB: Belum Aktif",
-                subtitle = "Tangkap semua aplikasi musik & sample rate asli tanpa bentrok.",
-                checked = state.adbDumpTrackingEnabled,
-                accentColor = uiAccent,
-                onToggle = { viewModel.setAdbDumpTrackingEnabled(it) }
-            )
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            CommandCopyBox(
-                title = "Perintah Izin Sesi (Brevent / LADB):",
-                command = AdbAudioFlingerTracker.BREVENT_GRANT_DUMP_CMD,
-                accentColor = uiAccent,
-                onCopy = {
-                    clipboard.setText(AnnotatedString(AdbAudioFlingerTracker.BREVENT_GRANT_DUMP_CMD))
-                    copyFeedback = "Perintah izin DUMP disalin."
-                }
-            )
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            CommandCopyBox(
-                title = "Opsional Bluetooth (Matikan Absolute Volume):",
-                command = AdbAudioFlingerTracker.BREVENT_DISABLE_BT_ABS_VOL_CMD,
-                accentColor = uiAccent,
-                onCopy = {
-                    clipboard.setText(AnnotatedString(AdbAudioFlingerTracker.BREVENT_DISABLE_BT_ABS_VOL_CMD))
-                    copyFeedback = "Perintah Bluetooth disalin."
-                }
-            )
-
-            copyFeedback?.let { msg ->
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = msg,
-                    color = uiAccent,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Button(
-                onClick = {
-                    if (isScanning) return@Button
-                    isScanning = true
-                    scope.launch {
-                        val res = viewModel.scanAudioSessions()
-                        isScanning = false
-                        scanFeedback = when {
-                            !res.dumpPermissionGranted ->
-                                "Izin DUMP belum aktif. Jalankan perintah di atas terlebih dahulu." to false
-                            res.appSessions.isNotEmpty() -> {
-                                val names = res.appSessions.joinToString(", ") { it.appLabel }
-                                "Terdeteksi ${res.appSessions.size} sesi aktif: $names" to true
-                            }
-                            res.globalMixActive ->
-                                "Izin aktif • Belum ada musik diputar (Output Global siap)." to true
-                            else ->
-                                "Izin aktif • Putar lagu untuk mendeteksi sesi." to true
-                        }
-                    }
-                },
-                enabled = !isScanning,
-                colors = ButtonDefaults.buttonColors(containerColor = uiAccent),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = if (isScanning) "Memindai..." else "Scan Sesi Audio",
-                    color = PowerAmoledColors.BgPitchBlack,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp
-                )
-            }
-
-            scanFeedback?.let { (message, ok) ->
-                Spacer(modifier = Modifier.height(6.dp))
-                val col = if (ok) curveColor else PowerAmoledColors.HeadroomWarnYellow
-                Box(
+            if (pureGlobalActive) {
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .padding(top = 6.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(col.copy(alpha = 0.14f))
-                        .border(1.dp, col.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                        .background(PowerAmoledColors.SurfaceCard)
+                        .border(
+                            1.dp,
+                            if (telemetry.globalMixAttached) curveColor.copy(alpha = 0.45f)
+                            else PowerAmoledColors.BorderSubtle,
+                            RoundedCornerShape(10.dp)
+                        )
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Output Global (Semua Audio)",
+                            color = PowerAmoledColors.TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = if (telemetry.globalMixAttached) {
+                                "Aktif langsung tanpa sesi • ${telemetry.sampleRateHz / 1000} kHz"
+                            } else {
+                                "Siaga saat equalizer diaktifkan"
+                            },
+                            color = if (telemetry.globalMixAttached) curveColor else PowerAmoledColors.TextMuted,
+                            fontSize = 10.sp
+                        )
+                    }
                     Text(
-                        text = message,
-                        color = col,
+                        text = "L & R",
+                        color = leftColor,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                CommandCopyBox(
+                    title = "Opsional Bluetooth (Matikan Absolute Volume):",
+                    command = AdbAudioFlingerTracker.BREVENT_DISABLE_BT_ABS_VOL_CMD,
+                    accentColor = uiAccent,
+                    onCopy = {
+                        clipboard.setText(AnnotatedString(AdbAudioFlingerTracker.BREVENT_DISABLE_BT_ABS_VOL_CMD))
+                        copyFeedback = "Perintah Bluetooth disalin."
+                    }
+                )
+
+                copyFeedback?.let { msg ->
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = msg,
+                        color = uiAccent,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold
                     )
+                }
+            } else {
+                if (state.globalMixFallback && !telemetry.globalMixSupported) {
+                    Text(
+                        text = "Perangkat ini membatasi Output Global langsung; dialihkan otomatis ke deteksi sesi.",
+                        color = PowerAmoledColors.HeadroomWarnYellow,
+                        fontSize = 10.5.sp,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                }
+
+                if (telemetry.attachedSessions.isEmpty()) {
+                    Text(
+                        text = "Belum ada pemutar musik aktif.",
+                        color = PowerAmoledColors.TextMuted,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                } else {
+                    telemetry.attachedSessions.forEach { s ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(PowerAmoledColors.SurfaceCard)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = s.appLabel,
+                                    color = PowerAmoledColors.TextPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                val srInfo = if (s.streamSampleRateHz > 0) "${s.streamSampleRateHz / 1000} kHz" else "Aktif"
+                                Text(
+                                    text = "Sesi #${s.sessionId} • $srInfo",
+                                    color = curveColor,
+                                    fontSize = 10.sp
+                                )
+                            }
+                            Text(
+                                text = "L & R",
+                                color = leftColor,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                SettingToggleRow(
+                    title = if (telemetry.adbDumpGranted) "Deteksi Sesi ADB: Aktif ✓" else "Deteksi Sesi ADB: Belum Aktif",
+                    subtitle = "Tangkap semua aplikasi musik & sample rate asli tanpa bentrok.",
+                    checked = state.adbDumpTrackingEnabled,
+                    accentColor = uiAccent,
+                    onToggle = { viewModel.setAdbDumpTrackingEnabled(it) }
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                CommandCopyBox(
+                    title = "Perintah Izin Sesi (Brevent / LADB):",
+                    command = AdbAudioFlingerTracker.BREVENT_GRANT_DUMP_CMD,
+                    accentColor = uiAccent,
+                    onCopy = {
+                        clipboard.setText(AnnotatedString(AdbAudioFlingerTracker.BREVENT_GRANT_DUMP_CMD))
+                        copyFeedback = "Perintah izin DUMP disalin."
+                    }
+                )
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                CommandCopyBox(
+                    title = "Opsional Bluetooth (Matikan Absolute Volume):",
+                    command = AdbAudioFlingerTracker.BREVENT_DISABLE_BT_ABS_VOL_CMD,
+                    accentColor = uiAccent,
+                    onCopy = {
+                        clipboard.setText(AnnotatedString(AdbAudioFlingerTracker.BREVENT_DISABLE_BT_ABS_VOL_CMD))
+                        copyFeedback = "Perintah Bluetooth disalin."
+                    }
+                )
+
+                copyFeedback?.let { msg ->
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = msg,
+                        color = uiAccent,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Button(
+                    onClick = {
+                        if (isScanning) return@Button
+                        isScanning = true
+                        scope.launch {
+                            val res = viewModel.scanAudioSessions()
+                            isScanning = false
+                            scanFeedback = when {
+                                !res.dumpPermissionGranted ->
+                                    "Izin DUMP belum aktif. Jalankan perintah di atas terlebih dahulu." to false
+                                res.appSessions.isNotEmpty() -> {
+                                    val names = res.appSessions.joinToString(", ") { it.appLabel }
+                                    "Terdeteksi ${res.appSessions.size} sesi aktif: $names" to true
+                                }
+                                res.globalMixActive ->
+                                    "Izin aktif • Belum ada musik diputar (Output Global siap)." to true
+                                else ->
+                                    "Izin aktif • Putar lagu untuk mendeteksi sesi." to true
+                            }
+                        }
+                    },
+                    enabled = !isScanning,
+                    colors = ButtonDefaults.buttonColors(containerColor = uiAccent),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = if (isScanning) "Memindai..." else "Scan Sesi Audio",
+                        color = PowerAmoledColors.BgPitchBlack,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp
+                    )
+                }
+
+                scanFeedback?.let { (message, ok) ->
+                    Spacer(modifier = Modifier.height(6.dp))
+                    val col = if (ok) curveColor else PowerAmoledColors.HeadroomWarnYellow
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(col.copy(alpha = 0.14f))
+                            .border(1.dp, col.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Text(
+                            text = message,
+                            color = col,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
         }
@@ -887,6 +963,16 @@ fun PresetsAndSettingsScreen(
                 checked = state.startOnBoot,
                 accentColor = uiAccent,
                 onToggle = { viewModel.setStartOnBoot(it) }
+            )
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            SettingToggleRow(
+                title = "Kunci Layar Mati",
+                subtitle = "Jaga layar tetap menyala (standby tidak mati) saat aplikasi dibuka.",
+                checked = state.keepScreenOn,
+                accentColor = uiAccent,
+                onToggle = { viewModel.setKeepScreenOn(it) }
             )
         }
     }

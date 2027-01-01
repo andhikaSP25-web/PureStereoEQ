@@ -23,6 +23,7 @@ import com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer
 import com.purestereo.eq.audio.LiveRtaSnapshot
 import com.purestereo.eq.data.BuiltInPresets
 import com.purestereo.eq.data.TargetChannel
+import com.purestereo.eq.model.ChannelPassFilterMode
 import com.purestereo.eq.model.EqTopology
 import com.purestereo.eq.model.FftBlockSize
 import com.purestereo.eq.model.GraphicBandCount
@@ -379,6 +380,11 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     fun updateBandGain(index: Int, gainDb: Double, target: TargetChannel = TargetChannel.FOLLOW_MODE) =
         repository.updateBandGain(index, gainDb, target)
 
+    fun applyChannelPassFilter(
+        filterMode: ChannelPassFilterMode,
+        target: TargetChannel = TargetChannel.FOLLOW_MODE
+    ) = repository.applyChannelPassFilter(filterMode, target)
+
     fun updateBassTone(db: Double, target: TargetChannel = TargetChannel.FOLLOW_MODE) =
         repository.updateBassTone(db, null, target)
 
@@ -403,6 +409,7 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     fun setGlobalMixFallback(enabled: Boolean) = repository.setGlobalMixFallback(enabled)
     fun setMaxGainRange(rangeDb: Double) = repository.setMaxGainRangeDb(rangeDb)
     fun setStartOnBoot(enabled: Boolean) = repository.setStartOnBoot(enabled)
+    fun setKeepScreenOn(enabled: Boolean) = repository.setKeepScreenOn(enabled)
     fun setFftBlockSize(blockSize: FftBlockSize) = repository.setFftBlockSize(blockSize)
     fun setStageResolutionMode(mode: StageResolutionMode) = repository.setStageResolutionMode(mode)
     fun setAdbDumpTrackingEnabled(enabled: Boolean) = repository.setAdbDumpTrackingEnabled(enabled)
@@ -427,6 +434,7 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     fun findPresetByName(name: String): StereoPreset? = repository.findPresetByNameIgnoreCase(name)
     fun saveCustomPreset(name: String, replaceExisting: Boolean = false) =
         repository.saveCustomPreset(name, replaceExisting)
+    fun quickSaveCurrentPreset(): StereoPreset? = repository.quickSaveCurrentPreset()
     fun savePresetOrder(orderedIds: List<String>) = repository.savePresetOrder(orderedIds)
     fun deletePreset(id: String) = repository.deletePreset(id)
     fun deleteAllBuiltInPresets() = repository.deleteAllBuiltInPresets()

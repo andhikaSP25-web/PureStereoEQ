@@ -716,5 +716,73 @@ class BiquadDspAndAutoEqTest {
         assertTrue("Bluetooth" in labels)
         assertTrue("USB Audio / DAC" in labels)
     }
+
+    @Test
+    fun separateChannelPassFiltersPinExactFrequencyRangesAndSwitchCleanly() {
+        val base31 = ChannelProfile(
+            graphicBands = ChannelProfile.createDefaultGraphicBands(GraphicBandCount.BANDS_31).map { b ->
+                when (b.frequencyHz) {
+                    40.0 -> b.copy(gainDb = 6.0)
+                    4000.0 -> b.copy(gainDb = 3.0)
+                    else -> b
+                }
+            }
+        )
+
+        // 1. Low Pass Filter: 250 Hz .. 20 kHz all drop to bottom (-24.0 dB), 20..200 Hz preserved
+        val lpfLeft = base31.withPassFilterApplied(com.purestereo.eq.model.ChannelPassFilterMode.LOW_PASS, -24.0)
+        assertEquals(com.purestereo.eq.model.ChannelPassFilterMode.LOW_PASS, lpfLeft.passFilterMode)
+        val lpfCutBands = lpfLeft.graphicBands.filter { it.frequencyHz >= 250.0 }
+        val lpfPassBands = lpfLeft.graphicBands.filter { it.frequencyHz <= 200.0 }
+        assertEquals(20, lpfCutBands.size)
+        assertEquals(11, lpfPassBands.size)
+        assertTrue(lpfCutBands.all { it.gainDb == -24.0 })
+        assertEquals(6.0, lpfLeft.graphicBands.first { it.frequencyHz == 40.0 }.gainDb, 0.001)
+
+        // 2. High Pass Filter: 20 Hz .. 200 Hz all drop to bottom (-24.0 dB), 250..20k Hz preserved
+        val hpfRight = base31.withPassFilterApplied(com.purestereo.eq.model.ChannelPassFilterMode.HIGH_PASS, -24.0)
+        assertEquals(com.purestereo.eq.model.ChannelPassFilterMode.HIGH_PASS, hpfRight.passFilterMode)
+        val hpfCutBands = hpfRight.graphicBands.filter { it.frequencyHz <= 200.0 }
+        val hpfPassBands = hpfRight.graphicBands.filter { it.frequencyHz >= 250.0 }
+        assertEquals(11, hpfCutBands.size)
+        assertEquals(20, hpfPassBands.size)
+        assertTrue(hpfCutBands.all { it.gainDb == -24.0 })
+        assertEquals(3.0, hpfRight.graphicBands.first { it.frequencyHz == 4000.0 }.gainDb, 0.001)
+
+        // 3. Switching LPF -> HPF restores 250..20k Hz to 0.0 dB and drops 20..200 Hz to -15.0 dB
+        val switchedToHpf = lpfLeft.withPassFilterApplied(com.purestereo.eq.model.ChannelPassFilterMode.HIGH_PASS, -15.0)
+        assertTrue(switchedToHpf.graphicBands.filter { it.frequencyHz >= 250.0 }.all { it.gainDb == 0.0 })
+        assertTrue(switchedToHpf.graphicBands.filter { it.frequencyHz <= 200.0 }.all { it.gainDb == -15.0 })
+
+        // 4. Turning filter off restores cut zone to 0.0 dB while preserving passband edits
+        val restored = lpfLeft.withPassFilterApplied(com.purestereo.eq.model.ChannelPassFilterMode.NONE, -24.0)
+        assertEquals(com.purestereo.eq.model.ChannelPassFilterMode.NONE, restored.passFilterMode)
+        assertTrue(restored.graphicBands.filter { it.frequencyHz >= 250.0 }.all { it.gainDb == 0.0 })
+        assertEquals(6.0, restored.graphicBands.first { it.frequencyHz == 40.0 }.gainDb, 0.001)
+
+        // 5. Verify 10-band & 15-band coverage too
+        for (bandCount in listOf(GraphicBandCount.BANDS_10, GraphicBandCount.BANDS_15)) {
+            val p = ChannelProfile(graphicBands = ChannelProfile.createDefaultGraphicBands(bandCount))
+            val lpf = p.withPassFilterApplied(com.purestereo.eq.model.ChannelPassFilterMode.LOW_PASS, -24.0)
+            val hpf = p.withPassFilterApplied(com.purestereo.eq.model.ChannelPassFilterMode.HIGH_PASS, -24.0)
+            assertTrue(lpf.graphicBands.filter { it.frequencyHz >= 250.0 }.all { it.gainDb == -24.0 })
+            assertTrue(lpf.graphicBands.filter { it.frequencyHz <= 200.0 }.all { it.gainDb == 0.0 })
+            assertTrue(hpf.graphicBands.filter { it.frequencyHz <= 200.0 }.all { it.gainDb == -24.0 })
+            assertTrue(hpf.graphicBands.filter { it.frequencyHz >= 250.0 }.all { it.gainDb == 0.0 })
+        }
+
+        // 6. Verify 2-way stereo crossover DSP (Left=LPF Sub, Right=HPF Mid-High) solves cleanly
+        val (specL, specR) = BiquadDspMath.computeStereoDynamicsSpecs(
+            left = lpfLeft,
+            right = hpfRight,
+            mode = EqMode.GRAPHIC,
+            topology = EqTopology.CASCADE,
+            sampleRateHz = 48000.0,
+            stageMode = StageResolutionMode.TRIPLE_94
+        )
+        assertTrue("Left LPF should peak in low band (<=200 Hz), got ${specL.peakFreqHz}", specL.peakFreqHz <= 200.0)
+        assertTrue("Right HPF should peak in mid-high band (>=250 Hz), got ${specR.peakFreqHz}", specR.peakFreqHz >= 250.0)
+    }
 }
+
 

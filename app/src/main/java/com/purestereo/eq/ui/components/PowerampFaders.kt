@@ -566,6 +566,9 @@ fun LinearPrecisionBar(
     valueTextOverride: String? = null,
     valueColorOverride: Color? = null,
     enableDoubleTapReset: Boolean = true,
+    enableTapStep: Boolean = false,
+    tapStepAmount: Double = 1.0,
+    onValueLabelClick: (() -> Unit)? = null,
     onValueChange: (Double) -> Unit,
     onReset: () -> Unit,
     modifier: Modifier = Modifier
@@ -600,13 +603,38 @@ fun LinearPrecisionBar(
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold
             )
-            Text(
-                text = valueTextOverride ?: "${if (valueDb > 0.04) "+" else ""}${formatDbOneDecimal(valueDb)} $unitSuffix",
-                color = valueColorOverride
-                    ?: if (kotlin.math.abs(valueDb) > 0.05) accentColor else PowerAmoledColors.TextPrimary,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold
-            )
+            val displayText = valueTextOverride ?: "${if (valueDb > 0.04) "+" else ""}${formatDbOneDecimal(valueDb)} $unitSuffix"
+            val displayColor = valueColorOverride
+                ?: if (kotlin.math.abs(valueDb) > 0.05) accentColor else PowerAmoledColors.TextPrimary
+            if (onValueLabelClick != null) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(PowerAmoledColors.SurfaceCard)
+                        .border(
+                            width = 1.dp,
+                            color = if (!locked && kotlin.math.abs(valueDb) > 0.05) accentColor.copy(alpha = 0.45f)
+                            else PowerAmoledColors.BorderSubtle.copy(alpha = 0.7f),
+                            shape = RoundedCornerShape(6.dp)
+                        )
+                        .clickable(enabled = !locked) { onValueLabelClick() }
+                        .padding(horizontal = 6.dp, vertical = 1.dp)
+                ) {
+                    Text(
+                        text = displayText,
+                        color = displayColor,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            } else {
+                Text(
+                    text = displayText,
+                    color = displayColor,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
 
         Spacer(modifier = Modifier.height(5.dp))
@@ -619,12 +647,48 @@ fun LinearPrecisionBar(
             val baseMod = Modifier
                 .fillMaxWidth()
                 .height(22.dp)
-            val tapMod = if (enableDoubleTapReset) {
-                baseMod.pointerInput(minDb, maxDb) {
+            val tapMod = when {
+                enableTapStep -> baseMod.pointerInput(minDb, maxDb, tapStepAmount, enableDoubleTapReset) {
+                    var lastThumbTapMs = 0L
+                    detectTapGestures(
+                        onTap = { offset ->
+                            if (currentLocked) return@detectTapGestures
+                            val padX = 12.dp.toPx()
+                            val leftX = padX
+                            val rightX = (size.width - padX).coerceAtLeast(leftX + 10f)
+                            val norm = ((currentVal - minDb) / (maxDb - minDb)).toFloat().coerceIn(0f, 1f)
+                            val thumbX = leftX + norm * (rightX - leftX)
+                            val resetZonePx = 14.dp.toPx()
+                            val now = System.currentTimeMillis()
+                            when {
+                                kotlin.math.abs(offset.x - thumbX) <= resetZonePx -> {
+                                    if (enableDoubleTapReset && now - lastThumbTapMs <= 320L) {
+                                        lastThumbTapMs = 0L
+                                        currentOnReset()
+                                    } else {
+                                        lastThumbTapMs = now
+                                    }
+                                }
+                                offset.x > thumbX -> {
+                                    lastThumbTapMs = 0L
+                                    val next = (kotlin.math.round((currentVal + tapStepAmount) * 10.0) / 10.0)
+                                        .coerceIn(minDb, maxDb)
+                                    currentOnChange(next)
+                                }
+                                else -> {
+                                    lastThumbTapMs = 0L
+                                    val next = (kotlin.math.round((currentVal - tapStepAmount) * 10.0) / 10.0)
+                                        .coerceIn(minDb, maxDb)
+                                    currentOnChange(next)
+                                }
+                            }
+                        }
+                    )
+                }
+                enableDoubleTapReset -> baseMod.pointerInput(minDb, maxDb) {
                     detectTapGestures(onDoubleTap = { if (!currentLocked) currentOnReset() })
                 }
-            } else {
-                baseMod
+                else -> baseMod
             }
             tapMod.pointerInput(minDb, maxDb) {
                 var dragVal = currentVal

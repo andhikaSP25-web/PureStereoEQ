@@ -39,6 +39,7 @@ data class EngineTelemetry(
     val attachedSessions: List<ActiveAudioSessionInfo> = emptyList(),
     val primarySessionId: Int = 0,
     val globalMixAttached: Boolean = false,
+    val isPureGlobalMode: Boolean = true,
     val globalMixSuspendedForPerApp: Boolean = false,
     val globalMixSupported: Boolean = true,
     val adbDumpGranted: Boolean = false,
@@ -257,6 +258,14 @@ class DualChannelDynamicsEngine(
         )
     }
 
+    private fun isPureGlobalModeLocked(): Boolean {
+        return latestState.globalMixFallback && !globalMixBlockedByOem
+    }
+
+    fun isPureGlobalOutputActive(): Boolean {
+        return latestState.globalMixFallback && !globalMixBlockedByOem
+    }
+
     fun onAudioSessionOpened(
         sessionId: Int,
         packageName: String,
@@ -271,9 +280,26 @@ class DualChannelDynamicsEngine(
                 source = source,
                 sampleRateHz = effectiveSr
             )
+            // In Pure Global Output mode, all audio already flows through continuous Session 0
+            // without per-app session attach/detach churn (prevents crackle/stutter on seek & pause).
+            if (isPureGlobalOutputActive()) {
+                if (sessions.containsKey(0) || !latestState.masterEnabled) return
+                scope.launch {
+                    engineMutex.withLock {
+                        reconcileGlobalMixExclusivityLocked()
+                        publishTelemetryLocked()
+                    }
+                }
+                return
+            }
         }
         scope.launch {
             engineMutex.withLock {
+                if (sessionId > 0 && isPureGlobalModeLocked()) {
+                    reconcileGlobalMixExclusivityLocked()
+                    publishTelemetryLocked()
+                    return@withLock
+                }
                 attachSessionLocked(sessionId, packageName, source, effectiveSr)
                 reconcileGlobalMixExclusivityLocked()
                 applyLatestComputationToSessionLocked(sessionId, forceFullPush = true)
@@ -285,6 +311,8 @@ class DualChannelDynamicsEngine(
     fun onAudioSessionClosed(sessionId: Int, packageName: String? = null) {
         if (sessionId <= 0) return
         knownAppSessions.remove(sessionId)
+        // Fast path: in Pure Global Output mode, never lock or disturb Session 0 when an app closes/pauses.
+        if (isPureGlobalOutputActive() && !sessions.containsKey(sessionId)) return
         scope.launch {
             engineMutex.withLock {
                 releaseSessionLocked(sessionId)
@@ -295,6 +323,11 @@ class DualChannelDynamicsEngine(
     }
 
     fun syncAdbDumpedSessions(dumped: List<DumpedAudioSession>) {
+        if (isPureGlobalOutputActive() && sessions.keys.none { it > 0 } &&
+            (sessions.containsKey(0) || !latestState.masterEnabled)
+        ) {
+            return
+        }
         scope.launch {
             syncAdbDumpedSessionsAndAwait(dumped)
         }
@@ -302,6 +335,16 @@ class DualChannelDynamicsEngine(
 
     suspend fun syncAdbDumpedSessionsAndAwait(dumped: List<DumpedAudioSession>): List<ActiveAudioSessionInfo> {
         return engineMutex.withLock {
+            if (isPureGlobalModeLocked()) {
+                val hadPerApp = sessions.keys.any { it > 0 }
+                val hadGlobal = sessions.containsKey(0)
+                reconcileGlobalMixExclusivityLocked()
+                if (hadPerApp || hadGlobal != sessions.containsKey(0)) {
+                    publishTelemetryLocked()
+                }
+                return@withLock _telemetry.value.attachedSessions
+            }
+
             val activeIds = dumped.map { it.sessionId }.toSet()
 
             val toRemove = knownAppSessions.entries
@@ -365,13 +408,16 @@ class DualChannelDynamicsEngine(
                 rebuildAllSessionsLocked()
             }
 
-            for ((sid, meta) in knownAppSessions) {
-                if (!sessions.containsKey(sid)) {
-                    attachSessionLocked(sid, meta.packageName, meta.source, meta.sampleRateHz)
-                }
-            }
-
             reconcileGlobalMixExclusivityLocked()
+
+            if (!isPureGlobalModeLocked()) {
+                for ((sid, meta) in knownAppSessions) {
+                    if (!sessions.containsKey(sid)) {
+                        attachSessionLocked(sid, meta.packageName, meta.source, meta.sampleRateHz)
+                    }
+                }
+                reconcileGlobalMixExclusivityLocked()
+            }
 
             val sr = resolvePrimarySampleRateHzLocked().toDouble()
             val effectiveStageMode = sessions.values
@@ -446,6 +492,27 @@ class DualChannelDynamicsEngine(
     }
 
     private fun reconcileGlobalMixExclusivityLocked() {
+        if (isPureGlobalModeLocked()) {
+            // Pure Global Output mode: detach any per-app sessions so ALL audio flows through
+            // one continuous Session 0 mix without session teardown/recreation clicks on seek/pause.
+            for (sid in sessions.keys.toList()) {
+                if (sid > 0) {
+                    releaseSessionLocked(sid)
+                }
+            }
+            if (latestState.masterEnabled) {
+                if (!sessions.containsKey(0)) {
+                    attachSessionLocked(0, "android.global.mix", "Output Global", hardwareSampleRateHz)
+                }
+            } else {
+                if (sessions.containsKey(0)) {
+                    releaseSessionLocked(0)
+                }
+            }
+            return
+        }
+
+        // Fallback / explicit per-app session mode (when Output Global is disabled or blocked by OEM)
         val hasDedicatedPerApp = sessions.keys.any { it > 0 }
         val wantGlobalMix = latestState.globalMixFallback &&
             latestState.masterEnabled &&
@@ -454,7 +521,7 @@ class DualChannelDynamicsEngine(
 
         if (wantGlobalMix) {
             if (!sessions.containsKey(0)) {
-                attachSessionLocked(0, "android.global.mix", "Global Mix", _telemetry.value.sampleRateHz)
+                attachSessionLocked(0, "android.global.mix", "Output Global", hardwareSampleRateHz)
             }
         } else {
             if (sessions.containsKey(0)) {
@@ -939,11 +1006,13 @@ class DualChannelDynamicsEngine(
                     openedAtMillis = holder.openedAtMillis
                 )
             }
+        val pureGlobal = isPureGlobalModeLocked()
         _telemetry.value = _telemetry.value.copy(
             attachedSessions = list,
             primarySessionId = primarySid,
             globalMixAttached = sessions.containsKey(0),
-            globalMixSuspendedForPerApp = hasDedicatedPerApp && latestState.globalMixFallback,
+            isPureGlobalMode = pureGlobal,
+            globalMixSuspendedForPerApp = !pureGlobal && hasDedicatedPerApp && latestState.globalMixFallback,
             globalMixSupported = !globalMixBlockedByOem
         )
     }

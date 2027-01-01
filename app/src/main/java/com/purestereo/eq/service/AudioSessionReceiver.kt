@@ -29,9 +29,20 @@ class AudioSessionReceiver : BroadcastReceiver() {
                     receiverScope.launch {
                         try {
                             app.repository.awaitInitialLoad()
-                            app.engine.onAudioSessionOpened(sessionId, pkg)
-                            if (app.repository.state.value.masterEnabled) {
-                                EqualizerForegroundService.startOrSync(context.applicationContext, sessionId, pkg)
+                            val eqState = app.repository.state.value
+                            if (eqState.globalMixFallback && app.engine.isPureGlobalOutputActive()) {
+                                if (eqState.masterEnabled) {
+                                    if (!app.serviceRunning.value) {
+                                        EqualizerForegroundService.startOrSync(context.applicationContext)
+                                    } else if (!app.engine.telemetry.value.globalMixAttached) {
+                                        app.engine.updateState(eqState, immediate = true)
+                                    }
+                                }
+                            } else {
+                                app.engine.onAudioSessionOpened(sessionId, pkg)
+                                if (eqState.masterEnabled) {
+                                    EqualizerForegroundService.startOrSync(context.applicationContext, sessionId, pkg)
+                                }
                             }
                         } finally {
                             pending.finish()
@@ -43,7 +54,7 @@ class AudioSessionReceiver : BroadcastReceiver() {
             AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION -> {
                 val sessionId = intent.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, -1)
                 val pkg = intent.getStringExtra(AudioEffect.EXTRA_PACKAGE_NAME)
-                if (sessionId > 0) {
+                if (sessionId > 0 && !app.engine.isPureGlobalOutputActive()) {
                     app.engine.onAudioSessionClosed(sessionId, pkg)
                 }
             }

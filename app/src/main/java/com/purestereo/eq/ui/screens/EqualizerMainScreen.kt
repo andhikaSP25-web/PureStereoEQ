@@ -1,5 +1,6 @@
 package com.purestereo.eq.ui.screens
 
+import android.widget.Toast
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -69,6 +70,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -80,6 +82,7 @@ import androidx.compose.ui.zIndex
 import com.purestereo.eq.audio.EngineTelemetry
 import com.purestereo.eq.audio.LiveRtaSnapshot
 import com.purestereo.eq.data.TargetChannel
+import com.purestereo.eq.model.ChannelPassFilterMode
 import com.purestereo.eq.model.ChannelProfile
 import com.purestereo.eq.model.GraphicBandCount
 import com.purestereo.eq.model.StereoChannelMode
@@ -101,9 +104,16 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+private enum class PrecisionTargetKind {
+    PREAMP,
+    BAND,
+    BASS
+}
+
 private data class PrecisionDbTarget(
     val title: String,
-    val bandIndex: Int?, // null = Preamp
+    val kind: PrecisionTargetKind,
+    val bandIndex: Int? = null,
     val minDb: Double,
     val maxDb: Double
 )
@@ -123,11 +133,13 @@ fun EqualizerMainScreen(
     onRequestRtaPermission: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     var viewportPx by remember { mutableIntStateOf(1) }
 
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showBandMenu by remember { mutableStateOf(false) }
+    var showChannelFilterMenu by remember { mutableStateOf(false) }
     var showPresetSheet by remember { mutableStateOf(false) }
     var showSavePresetDialog by remember { mutableStateOf(false) }
     var pendingReplacePresetName by remember { mutableStateOf<String?>(null) }
@@ -170,6 +182,12 @@ fun EqualizerMainScreen(
         StereoChannelMode.RIGHT_ONLY -> rightColor
         else -> null
     }
+    val isSingleChannelMode =
+        state.channelMode == StereoChannelMode.LEFT_ONLY || state.channelMode == StereoChannelMode.RIGHT_ONLY
+
+    LaunchedEffect(isSingleChannelMode) {
+        if (!isSingleChannelMode) showChannelFilterMenu = false
+    }
 
     Column(
         modifier = modifier
@@ -177,7 +195,7 @@ fun EqualizerMainScreen(
             .background(PowerAmoledColors.BgPitchBlack)
             .padding(horizontal = 10.dp, vertical = 6.dp)
     ) {
-        // 1. Top Stereo Channel Mode & Band Count Selector
+        // 1. Top Stereo Channel Mode, LEFT/RIGHT Filter & Band Count Selector
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -210,20 +228,22 @@ fun EqualizerMainScreen(
                             .clip(RoundedCornerShape(16.dp))
                             .background(pillColor)
                             .clickable { viewModel.setChannelMode(mode) }
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                            .padding(horizontal = 8.dp, vertical = 5.dp)
                     ) {
                         Text(
                             text = mode.badge,
                             color = textColor,
                             fontSize = 11.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
             }
 
             Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (state.eqScalePercent != 100) {
@@ -233,31 +253,137 @@ fun EqualizerMainScreen(
                             .background(uiAccentColor.copy(alpha = 0.15f))
                             .border(1.dp, uiAccentColor.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
                             .clickable { onJumpToSettings() }
-                            .padding(horizontal = 7.dp, vertical = 4.dp)
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
                     ) {
                         Text(
                             text = "${state.eqScalePercent}%",
                             color = uiAccentColor,
                             fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
 
-                if (!state.isChannelsIdentical) {
+                if (!isSingleChannelMode && !state.isChannelsIdentical) {
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(12.dp))
                             .background(leftColor.copy(alpha = 0.14f))
                             .border(1.dp, leftColor.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
-                            .padding(horizontal = 7.dp, vertical = 4.dp)
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
                     ) {
                         Text(
                             text = "L≠R",
                             color = leftColor,
                             fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
                         )
+                    }
+                }
+
+                // Separate LEFT / RIGHT Low Pass & High Pass Filter (hidden on L+R and L | R)
+                if (isSingleChannelMode) {
+                    val activeFilter = activeChannelProfile.passFilterMode
+                    val filterAccent = channelAccent ?: uiAccentColor
+                    val isFilterActive = activeFilter != ChannelPassFilterMode.NONE
+                    Box {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(
+                                    if (isFilterActive) filterAccent.copy(alpha = 0.20f)
+                                    else PowerAmoledColors.SurfaceDark
+                                )
+                                .border(
+                                    1.dp,
+                                    if (isFilterActive) filterAccent.copy(alpha = 0.72f)
+                                    else PowerAmoledColors.BorderSubtle,
+                                    RoundedCornerShape(16.dp)
+                                )
+                                .clickable { showChannelFilterMenu = true }
+                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = activeFilter.badge,
+                                color = if (isFilterActive) filterAccent else PowerAmoledColors.TextPrimary,
+                                fontSize = 11.sp,
+                                fontWeight = if (isFilterActive) FontWeight.Bold else FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+
+                        DropdownMenu(
+                            expanded = showChannelFilterMenu,
+                            onDismissRequest = { showChannelFilterMenu = false },
+                            modifier = Modifier.background(PowerAmoledColors.SurfaceCard)
+                        ) {
+                            val filterTextColor = if (state.slidersLocked) PowerAmoledColors.TextMuted else PowerAmoledColors.TextPrimary
+                            DropdownMenuItem(
+                                text = {
+                                    Column {
+                                        Text(
+                                            text = "Low Pass Filter",
+                                            color = if (activeFilter == ChannelPassFilterMode.LOW_PASS) filterAccent else filterTextColor,
+                                            fontWeight = if (activeFilter == ChannelPassFilterMode.LOW_PASS) FontWeight.Bold else FontWeight.SemiBold,
+                                            fontSize = 13.sp
+                                        )
+                                        Text(
+                                            text = "250Hz – 20kHz turun mentok",
+                                            color = PowerAmoledColors.TextSecondary,
+                                            fontSize = 10.5.sp
+                                        )
+                                    }
+                                },
+                                enabled = !state.slidersLocked,
+                                onClick = {
+                                    viewModel.applyChannelPassFilter(ChannelPassFilterMode.LOW_PASS)
+                                    showChannelFilterMenu = false
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Column {
+                                        Text(
+                                            text = "High Pass Filter",
+                                            color = if (activeFilter == ChannelPassFilterMode.HIGH_PASS) filterAccent else filterTextColor,
+                                            fontWeight = if (activeFilter == ChannelPassFilterMode.HIGH_PASS) FontWeight.Bold else FontWeight.SemiBold,
+                                            fontSize = 13.sp
+                                        )
+                                        Text(
+                                            text = "20Hz – 200Hz turun mentok",
+                                            color = PowerAmoledColors.TextSecondary,
+                                            fontSize = 10.5.sp
+                                        )
+                                    }
+                                },
+                                enabled = !state.slidersLocked,
+                                onClick = {
+                                    viewModel.applyChannelPassFilter(ChannelPassFilterMode.HIGH_PASS)
+                                    showChannelFilterMenu = false
+                                }
+                            )
+                            HorizontalDivider(color = PowerAmoledColors.BorderSubtle)
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "Nonaktif (Normal)",
+                                        color = if (activeFilter == ChannelPassFilterMode.NONE) filterAccent else PowerAmoledColors.TextSecondary,
+                                        fontWeight = if (activeFilter == ChannelPassFilterMode.NONE) FontWeight.Bold else FontWeight.Normal,
+                                        fontSize = 12.5.sp
+                                    )
+                                },
+                                enabled = !state.slidersLocked,
+                                onClick = {
+                                    viewModel.applyChannelPassFilter(ChannelPassFilterMode.NONE)
+                                    showChannelFilterMenu = false
+                                }
+                            )
+                        }
                     }
                 }
 
@@ -269,13 +395,15 @@ fun EqualizerMainScreen(
                             .background(PowerAmoledColors.SurfaceDark)
                             .border(1.dp, PowerAmoledColors.BorderSubtle, RoundedCornerShape(16.dp))
                             .clickable { showBandMenu = true }
-                            .padding(horizontal = 11.dp, vertical = 5.dp)
+                            .padding(horizontal = 9.dp, vertical = 5.dp)
                     ) {
                         Text(
                             text = state.graphicBandCount.label,
                             color = PowerAmoledColors.TextPrimary,
                             fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
 
@@ -356,7 +484,7 @@ fun EqualizerMainScreen(
                     onValueChange = { viewModel.updatePreamp(it) },
                     onResetZero = { viewModel.updatePreamp(0.0) },
                     onValueLabelClick = {
-                        precisionTarget = PrecisionDbTarget("Preamp", null, -24.0, 12.0)
+                        precisionTarget = PrecisionDbTarget("Preamp", PrecisionTargetKind.PREAMP, null, -24.0, 12.0)
                     }
                 )
             }
@@ -418,7 +546,7 @@ fun EqualizerMainScreen(
                                 onValueChange = { viewModel.updateBandGain(index, it) },
                                 onResetZero = { viewModel.updateBandGain(index, 0.0) },
                                 onValueLabelClick = {
-                                    precisionTarget = PrecisionDbTarget("${freqText} Hz", index, -maxRange, maxRange)
+                                    precisionTarget = PrecisionDbTarget("${freqText} Hz", PrecisionTargetKind.BAND, index, -maxRange, maxRange)
                                 }
                             )
                         }
@@ -624,6 +752,22 @@ fun EqualizerMainScreen(
                             showSavePresetDialog = true
                         }
                     )
+                    DropdownMenuItem(
+                        text = { Text("Simpan", color = PowerAmoledColors.TextPrimary, fontWeight = FontWeight.SemiBold) },
+                        onClick = {
+                            showOverflowMenu = false
+                            val saved = viewModel.quickSaveCurrentPreset()
+                            if (saved == null) {
+                                showSavePresetDialog = true
+                            } else {
+                                Toast.makeText(
+                                    context,
+                                    "Preset \"${saved.name}\" disimpan",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    )
                     HorizontalDivider(color = PowerAmoledColors.BorderSubtle)
                     DropdownMenuItem(
                         text = { Text("Salin L → R", color = editColor) },
@@ -687,6 +831,17 @@ fun EqualizerMainScreen(
                 maxDb = 12.0,
                 accentColor = toneAccent,
                 locked = state.slidersLocked,
+                enableTapStep = true,
+                tapStepAmount = 1.0,
+                onValueLabelClick = {
+                    precisionTarget = PrecisionDbTarget(
+                        title = "Bass$chSuffix",
+                        kind = PrecisionTargetKind.BASS,
+                        bandIndex = null,
+                        minDb = 0.0,
+                        maxDb = 12.0
+                    )
+                },
                 onValueChange = { viewModel.updateBassTone(it) },
                 onReset = { viewModel.updateBassTone(0.0) },
                 modifier = Modifier.weight(1f)
@@ -1153,20 +1308,31 @@ fun EqualizerMainScreen(
         )
     }
 
-    // Precision ±0.1 dB Fine Step Dialog (opened by tapping dB number below any vertical fader)
+    // Precision ±0.1 dB Fine Step Dialog (opened by tapping dB number on Preamp, Band, or Bass)
     precisionTarget?.let { target ->
-        val liveValue = if (target.bandIndex == null) {
-            activeChannelProfile.preampDb
-        } else {
-            activeChannelProfile.graphicBands.getOrNull(target.bandIndex)?.gainDb ?: 0.0
+        val liveValue = when (target.kind) {
+            PrecisionTargetKind.PREAMP -> activeChannelProfile.preampDb
+            PrecisionTargetKind.BASS -> activeChannelProfile.bassToneDb
+            PrecisionTargetKind.BAND -> target.bandIndex?.let { idx ->
+                activeChannelProfile.graphicBands.getOrNull(idx)?.gainDb
+            } ?: 0.0
         }
         // Key ONLY on `target` so freeform typing (e.g. "-5.5" or "12.3") is never overwritten mid-keystroke
         var textVal by remember(target) { mutableStateOf(formatDbOneDecimal(liveValue)) }
 
+        fun commitTargetDb(clamped: Double) {
+            when (target.kind) {
+                PrecisionTargetKind.PREAMP -> viewModel.updatePreamp(clamped)
+                PrecisionTargetKind.BASS -> viewModel.updateBassTone(clamped)
+                PrecisionTargetKind.BAND -> target.bandIndex?.let { idx ->
+                    viewModel.updateBandGain(idx, clamped)
+                }
+            }
+        }
+
         fun applyDb(next: Double) {
             val clamped = (kotlin.math.round(next * 10.0) / 10.0).coerceIn(target.minDb, target.maxDb)
-            if (target.bandIndex == null) viewModel.updatePreamp(clamped)
-            else viewModel.updateBandGain(target.bandIndex, clamped)
+            commitTargetDb(clamped)
             textVal = formatDbOneDecimal(clamped)
         }
 
@@ -1218,8 +1384,7 @@ fun EqualizerMainScreen(
                             if (normalized != "-" && normalized != "+" && normalized != "." && normalized != "-.") {
                                 normalized.toDoubleOrNull()?.let { parsed ->
                                     val clamped = (kotlin.math.round(parsed * 10.0) / 10.0).coerceIn(target.minDb, target.maxDb)
-                                    if (target.bandIndex == null) viewModel.updatePreamp(clamped)
-                                    else viewModel.updateBandGain(target.bandIndex, clamped)
+                                    commitTargetDb(clamped)
                                 }
                             }
                         },
@@ -1607,7 +1772,7 @@ private fun AudioInfoDialog(
                     )
                 }
 
-                // Row E: Active Audio Sessions Card
+                // Row E: Output Global / Active Audio Sessions Card
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1617,29 +1782,60 @@ private fun AudioInfoDialog(
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
+                    val pureGlobalActive = state.globalMixFallback && telemetry.isPureGlobalMode
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "SESI AUDIO AKTIF (${telemetry.attachedSessions.size})",
+                            text = if (pureGlobalActive) "OUTPUT GLOBAL" else "SESI AUDIO AKTIF (${telemetry.attachedSessions.size})",
                             color = PowerAmoledColors.TextMuted,
                             fontSize = 9.5.sp,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = if (telemetry.adbDumpGranted) "ADB ✓" else "Global",
-                            color = if (telemetry.adbDumpGranted) curveMainColor else PowerAmoledColors.TextSecondary,
+                            text = when {
+                                pureGlobalActive && telemetry.globalMixAttached -> "Langsung ✓"
+                                pureGlobalActive -> "Siaga"
+                                telemetry.adbDumpGranted -> "ADB ✓"
+                                else -> "Global"
+                            },
+                            color = if ((pureGlobalActive && telemetry.globalMixAttached) || (!pureGlobalActive && telemetry.adbDumpGranted)) {
+                                curveMainColor
+                            } else PowerAmoledColors.TextSecondary,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
 
-                    if (telemetry.attachedSessions.isEmpty()) {
+                    if (pureGlobalActive) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (telemetry.globalMixAttached) "Semua Audio (Tanpa Sesi)" else "Siaga memproses output global.",
+                                color = if (telemetry.globalMixAttached) PowerAmoledColors.TextPrimary else PowerAmoledColors.TextSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = if (telemetry.globalMixAttached) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (telemetry.globalMixAttached) {
+                                Text(
+                                    text = "Global • $srKhzText",
+                                    color = curveMainColor,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                    } else if (telemetry.attachedSessions.isEmpty()) {
                         Text(
-                            text = if (state.globalMixFallback) "Siaga memproses output global."
-                            else "Belum ada pemutar musik aktif.",
+                            text = "Belum ada pemutar musik aktif.",
                             color = PowerAmoledColors.TextSecondary,
                             fontSize = 11.5.sp
                         )

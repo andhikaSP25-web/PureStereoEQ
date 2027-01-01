@@ -50,8 +50,16 @@ class PureStereoApp : Application() {
 
     private val appPlaybackCallback = object : AudioManager.AudioPlaybackCallback() {
         override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
-            engine.refreshHardwareAudioInfo()
             val eqState = repository.state.value
+            if (eqState.globalMixFallback && engine.isPureGlobalOutputActive()) {
+                // In Pure Global Output mode, Session 0 processes all audio continuously without
+                // per-app session switching or AudioFlinger dump lock stalls on pause/seek.
+                if (eqState.masterEnabled && !engine.telemetry.value.globalMixAttached) {
+                    engine.updateState(eqState)
+                }
+                return
+            }
+            engine.refreshHardwareAudioInfo()
             if (eqState.masterEnabled) {
                 if (adbTracker.isDumpPermissionGranted() && eqState.adbDumpTrackingEnabled) {
                     appScope.launch {
@@ -79,11 +87,13 @@ class PureStereoApp : Application() {
         audioManager.registerAudioPlaybackCallback(appPlaybackCallback, null)
         EngineKeepAliveJobService.schedulePeriodic(applicationContext)
 
-        // Immediately sync any active audio sessions at process startup
+        // Await persisted preferences first so Pure Global mode never attaches stray per-app sessions at startup
         appScope.launch {
+            repository.awaitInitialLoad()
             val granted = adbTracker.isDumpPermissionGranted()
             engine.setAdbDumpGranted(granted)
-            if (granted && repository.state.value.adbDumpTrackingEnabled) {
+            val eqState = repository.state.value
+            if (!engine.isPureGlobalOutputActive() && granted && eqState.adbDumpTrackingEnabled) {
                 val active = adbTracker.pollActivePlaybackSessions()
                 engine.syncAdbDumpedSessions(active)
             }
@@ -105,6 +115,18 @@ class PureStereoApp : Application() {
         engine.refreshHardwareAudioInfo()
         val granted = adbTracker.isDumpPermissionGranted()
         engine.setAdbDumpGranted(granted)
+        val eqState = repository.state.value
+        if (eqState.globalMixFallback && engine.isPureGlobalOutputActive()) {
+            if (eqState.masterEnabled && !engine.telemetry.value.globalMixAttached) {
+                engine.updateState(eqState, immediate = true)
+            }
+            val currentSessions = engine.telemetry.value.attachedSessions
+            return@withContext AudioScanResult(
+                dumpPermissionGranted = granted,
+                appSessions = emptyList(),
+                globalMixActive = currentSessions.any { it.sessionId == 0 }
+            )
+        }
         val sessions = if (granted) {
             val dumped = adbTracker.pollActivePlaybackSessions()
             engine.syncAdbDumpedSessionsAndAwait(dumped)

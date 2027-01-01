@@ -60,6 +60,7 @@ class EqualizerForegroundService : Service() {
     private val dynamicSessionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent?) {
             val action = intent?.action ?: return
+            if (app.engine.isPureGlobalOutputActive()) return
             val sessionId = intent.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, -1)
             val pkg = intent.getStringExtra(AudioEffect.EXTRA_PACKAGE_NAME).orEmpty()
             when (action) {
@@ -75,11 +76,18 @@ class EqualizerForegroundService : Service() {
 
     private val playbackCallback = object : AudioManager.AudioPlaybackCallback() {
         override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
-            app.engine.refreshHardwareAudioInfo()
             syncWakeLockState()
+            val eqState = app.repository.state.value
+            if (eqState.globalMixFallback && app.engine.isPureGlobalOutputActive()) {
+                if (eqState.masterEnabled && !app.engine.telemetry.value.globalMixAttached) {
+                    app.engine.updateState(eqState)
+                }
+                return
+            }
+            app.engine.refreshHardwareAudioInfo()
             triggerSingleAdbScan()
-            if (!configs.isNullOrEmpty() && app.repository.state.value.masterEnabled) {
-                app.engine.updateState(app.repository.state.value)
+            if (!configs.isNullOrEmpty() && eqState.masterEnabled) {
+                app.engine.updateState(eqState)
             }
         }
     }
@@ -119,6 +127,7 @@ class EqualizerForegroundService : Service() {
             combine(app.repository.state, app.engine.telemetry) { eqState, telemetry ->
                 val appSessions = telemetry.attachedSessions.filter { it.sessionId > 0 }
                 val sessionLabel = when {
+                    telemetry.isPureGlobalMode && telemetry.globalMixAttached -> "Output Global"
                     appSessions.size == 1 -> appSessions[0].appLabel
                     appSessions.size > 1 -> "${appSessions.size} aplikasi aktif"
                     telemetry.globalMixAttached -> "Output Global"
@@ -162,14 +171,21 @@ class EqualizerForegroundService : Service() {
         adbPollJob = serviceScope.launch(Dispatchers.IO) {
             while (isActive) {
                 syncWakeLockState()
-                val granted = app.adbTracker.isDumpPermissionGranted()
-                app.engine.setAdbDumpGranted(granted)
                 val eqState = app.repository.state.value
-                if (granted && eqState.masterEnabled && eqState.adbDumpTrackingEnabled) {
-                    val hasAdbSession = app.engine.telemetry.value.attachedSessions.any { it.source == "ADB DUMP" }
-                    if (audioManager.isMusicActive || hasAdbSession) {
-                        val active = app.adbTracker.pollActivePlaybackSessions()
-                        app.engine.syncAdbDumpedSessions(active)
+                val pureGlobal = eqState.globalMixFallback && app.engine.isPureGlobalOutputActive()
+                if (pureGlobal) {
+                    if (eqState.masterEnabled && !app.engine.telemetry.value.globalMixAttached) {
+                        app.engine.updateState(eqState)
+                    }
+                } else {
+                    val granted = app.adbTracker.isDumpPermissionGranted()
+                    app.engine.setAdbDumpGranted(granted)
+                    if (granted && eqState.masterEnabled && eqState.adbDumpTrackingEnabled) {
+                        val hasAdbSession = app.engine.telemetry.value.attachedSessions.any { it.source == "ADB DUMP" }
+                        if (audioManager.isMusicActive || hasAdbSession) {
+                            val active = app.adbTracker.pollActivePlaybackSessions()
+                            app.engine.syncAdbDumpedSessions(active)
+                        }
                     }
                 }
                 delay(if (audioManager.isMusicActive) 2500L else 5000L)
@@ -178,6 +194,7 @@ class EqualizerForegroundService : Service() {
     }
 
     private fun triggerSingleAdbScan() {
+        if (app.engine.isPureGlobalOutputActive()) return
         serviceScope.launch(Dispatchers.IO) {
             val granted = app.adbTracker.isDumpPermissionGranted()
             app.engine.setAdbDumpGranted(granted)
@@ -216,12 +233,20 @@ class EqualizerForegroundService : Service() {
                 explicitStopRequested = false
                 promoteToForeground()
                 EngineKeepAliveJobService.schedulePeriodic(this)
-                val sid = intent?.getIntExtra(EXTRA_SESSION_ID, -1) ?: -1
-                val pkg = intent?.getStringExtra(EXTRA_PACKAGE_NAME).orEmpty()
-                if (sid >= 0) {
-                    app.engine.onAudioSessionOpened(sid, pkg, source = "Broadcast")
+                val pureGlobal = app.engine.isPureGlobalOutputActive()
+                if (!pureGlobal) {
+                    val sid = intent?.getIntExtra(EXTRA_SESSION_ID, -1) ?: -1
+                    val pkg = intent?.getStringExtra(EXTRA_PACKAGE_NAME).orEmpty()
+                    if (sid >= 0) {
+                        app.engine.onAudioSessionOpened(sid, pkg, source = "Broadcast")
+                    }
+                    triggerSingleAdbScan()
+                } else {
+                    val eqState = app.repository.state.value
+                    if (eqState.masterEnabled && !app.engine.telemetry.value.globalMixAttached) {
+                        app.engine.updateState(eqState, immediate = true)
+                    }
                 }
-                triggerSingleAdbScan()
             }
         }
         syncWakeLockState()

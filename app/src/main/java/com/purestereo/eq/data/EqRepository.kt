@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.purestereo.eq.audio.BiquadDspMath
 import com.purestereo.eq.audio.DualChannelDynamicsEngine
+import com.purestereo.eq.model.ChannelPassFilterMode
 import com.purestereo.eq.model.ChannelProfile
 import com.purestereo.eq.model.EqBand
 import com.purestereo.eq.model.EqMode
@@ -292,10 +293,18 @@ class EqRepository(
             val sr = engine.telemetry.value.sampleRateHz.toDouble()
             val remappedL = remapGraphicBands(current.leftChannel, newCount, current.smoothnessQMultiplier, sr)
             val remappedR = remapGraphicBands(current.rightChannel, newCount, current.smoothnessQMultiplier, sr)
+            val nextLeftBase = current.leftChannel.copy(graphicBands = remappedL)
+            val nextRightBase = current.rightChannel.copy(graphicBands = remappedR)
+            val nextLeft = if (nextLeftBase.passFilterMode != ChannelPassFilterMode.NONE) {
+                nextLeftBase.withPassFilterApplied(nextLeftBase.passFilterMode, -current.maxGainRangeDb)
+            } else nextLeftBase
+            val nextRight = if (nextRightBase.passFilterMode != ChannelPassFilterMode.NONE) {
+                nextRightBase.withPassFilterApplied(nextRightBase.passFilterMode, -current.maxGainRangeDb)
+            } else nextRightBase
             current.copy(
                 graphicBandCount = newCount,
-                leftChannel = current.leftChannel.copy(graphicBands = remappedL),
-                rightChannel = current.rightChannel.copy(graphicBands = remappedR)
+                leftChannel = nextLeft,
+                rightChannel = nextRight
             )
         }
     }
@@ -416,8 +425,20 @@ class EqRepository(
                     EqMode.GRAPHIC -> {
                         if (bandIndex !in profile.graphicBands.indices) return profile
                         val copy = profile.graphicBands.toMutableList()
-                        copy[bandIndex] = copy[bandIndex].copy(gainDb = clamped)
-                        profile.copy(graphicBands = copy)
+                        val editedBand = copy[bandIndex]
+                        copy[bandIndex] = editedBand.copy(gainDb = clamped)
+                        val nextFilterMode = when (profile.passFilterMode) {
+                            ChannelPassFilterMode.LOW_PASS ->
+                                if (ChannelProfile.isInLowPassCutRange(editedBand.frequencyHz) && clamped > -limit + 0.05) {
+                                    ChannelPassFilterMode.NONE
+                                } else profile.passFilterMode
+                            ChannelPassFilterMode.HIGH_PASS ->
+                                if (ChannelProfile.isInHighPassCutRange(editedBand.frequencyHz) && clamped > -limit + 0.05) {
+                                    ChannelPassFilterMode.NONE
+                                } else profile.passFilterMode
+                            ChannelPassFilterMode.NONE -> ChannelPassFilterMode.NONE
+                        }
+                        profile.copy(graphicBands = copy, passFilterMode = nextFilterMode)
                     }
                     EqMode.PARAMETRIC -> {
                         if (bandIndex !in profile.parametricBands.indices) return profile
@@ -433,6 +454,40 @@ class EqRepository(
                 rightChannel = if (editR) updateProfile(current.rightChannel) else current.rightChannel,
                 activePresetName = markModifiedName(current.activePresetName)
             )
+        }
+    }
+
+    /**
+     * Applies separate Left or Right channel Low-Pass (250Hz–20kHz all the way down)
+     * or High-Pass (20Hz–200Hz all the way down) filter exclusively for LEFT / RIGHT mode.
+     */
+    fun applyChannelPassFilter(
+        filterMode: ChannelPassFilterMode,
+        target: TargetChannel = TargetChannel.FOLLOW_MODE
+    ) {
+        commitState { current ->
+            val editLeftOnly = when (target) {
+                TargetChannel.LEFT -> true
+                TargetChannel.RIGHT -> false
+                TargetChannel.FOLLOW_MODE -> when (current.channelMode) {
+                    StereoChannelMode.LEFT_ONLY -> true
+                    StereoChannelMode.RIGHT_ONLY -> false
+                    else -> return@commitState current
+                }
+                TargetChannel.BOTH -> return@commitState current
+            }
+            val minSliderDb = -current.maxGainRangeDb
+            if (editLeftOnly) {
+                current.copy(
+                    leftChannel = current.leftChannel.withPassFilterApplied(filterMode, minSliderDb),
+                    activePresetName = markModifiedName(current.activePresetName)
+                )
+            } else {
+                current.copy(
+                    rightChannel = current.rightChannel.withPassFilterApplied(filterMode, minSliderDb),
+                    activePresetName = markModifiedName(current.activePresetName)
+                )
+            }
         }
     }
 
@@ -516,16 +571,40 @@ class EqRepository(
     }
 
     fun setGlobalMixFallback(enabled: Boolean) {
-        commitState { it.copy(globalMixFallback = enabled) }
+        hasUserCommitted.set(true)
+        val updated = _state.updateAndGet { it.copy(globalMixFallback = enabled) }
+        engine.updateState(updated, immediate = true)
+        schedulePersist(updated)
     }
 
     fun setMaxGainRangeDb(rangeDb: Double) {
         val valid = if (rangeDb > 18.0) 24.0 else 15.0
-        commitState { it.copy(maxGainRangeDb = valid) }
+        commitState { cur ->
+            fun syncRange(profile: ChannelProfile): ChannelProfile {
+                val clampedBands = profile.graphicBands.map { b ->
+                    b.copy(gainDb = b.gainDb.coerceIn(-valid, valid))
+                }
+                val base = profile.copy(graphicBands = clampedBands)
+                return if (base.passFilterMode != ChannelPassFilterMode.NONE) {
+                    base.withPassFilterApplied(base.passFilterMode, -valid)
+                } else {
+                    base
+                }
+            }
+            cur.copy(
+                maxGainRangeDb = valid,
+                leftChannel = syncRange(cur.leftChannel),
+                rightChannel = syncRange(cur.rightChannel)
+            )
+        }
     }
 
     fun setStartOnBoot(enabled: Boolean) {
         commitState { it.copy(startOnBoot = enabled) }
+    }
+
+    fun setKeepScreenOn(enabled: Boolean) {
+        commitState { it.copy(keepScreenOn = enabled) }
     }
 
     fun setFftBlockSize(blockSize: FftBlockSize) {
@@ -872,6 +951,103 @@ class EqRepository(
                 (replaceExisting && existingBuiltIn != null && id == existingBuiltIn.id)
         }
         val updatedOrder = listOf(targetId) + prunedOrder
+
+        _customPresets.value = updatedCustom
+        _deletedBuiltInIds.value = updatedDeleted
+        _deviceBindings.value = updatedBindings
+        _presetOrderIds.value = updatedOrder
+
+        commitState { it.copy(activePresetName = preset.name) }
+        scope.launch {
+            try {
+                appContext.eqDataStore.edit { prefs ->
+                    prefs[keyCustomPresets] = json.encodeToString(updatedCustom)
+                    prefs[keyDeletedBuiltInIds] = json.encodeToString(updatedDeleted.toList())
+                    prefs[keyDeviceBindings] = json.encodeToString(updatedBindings)
+                    prefs[keyPresetOrder] = json.encodeToString(updatedOrder)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return preset
+    }
+
+    /**
+     * Immediately saves current EQ settings directly into the active preset without asking
+     * for a new name, preserving its list order and clearing the unsaved ("*") marker.
+     */
+    fun quickSaveCurrentPreset(): StereoPreset? {
+        val snap = _state.value
+        val baseName = snap.activePresetName.removeSuffix(" *").trim()
+        if (baseName.isBlank()) return null
+
+        val existingCustom = _customPresets.value.firstOrNull { it.name.equals(baseName, ignoreCase = true) }
+        val visibleBuiltIns = BuiltInPresets.all.filterNot { it.id in _deletedBuiltInIds.value }
+        val existingBuiltIn = visibleBuiltIns.firstOrNull { it.name.equals(baseName, ignoreCase = true) }
+
+        if (existingCustom == null && existingBuiltIn == null) {
+            return saveCustomPreset(baseName, replaceExisting = true)
+        }
+
+        val sanitizedL = sanitizeProfile(snap.leftChannel)
+        val sanitizedR = sanitizeProfile(snap.rightChannel)
+        val category = if (sanitizedL != sanitizedR) "Dual L/R Custom" else "Custom"
+        val canonicalName = existingCustom?.name ?: existingBuiltIn!!.name
+        val targetId = existingCustom?.id ?: "custom_${UUID.randomUUID()}"
+
+        val preset = StereoPreset(
+            id = targetId,
+            name = canonicalName,
+            category = category,
+            isBuiltIn = false,
+            eqMode = snap.eqMode,
+            graphicBandCount = snap.graphicBandCount,
+            leftChannel = sanitizedL,
+            rightChannel = sanitizedR,
+            smoothnessQMultiplier = snap.smoothnessQMultiplier
+        )
+
+        val updatedCustom = if (existingCustom != null) {
+            _customPresets.value.map { if (it.id == targetId) preset else it }
+        } else {
+            listOf(preset) + _customPresets.value
+        }
+
+        val updatedDeleted = if (existingBuiltIn != null) {
+            _deletedBuiltInIds.value + existingBuiltIn.id
+        } else {
+            _deletedBuiltInIds.value
+        }
+
+        var updatedBindings = _deviceBindings.value
+        if (existingBuiltIn != null) {
+            updatedBindings = updatedBindings.mapValues { (_, boundId) ->
+                if (boundId == existingBuiltIn.id) targetId else boundId
+            }
+        }
+        if (snap.autoDevicePresetEnabled) {
+            val activeRouteKey = engine.telemetry.value.outputDevice.routeCategory.routeKey
+            if (updatedBindings[activeRouteKey] != DEVICE_BINDING_MANUAL) {
+                updatedBindings = updatedBindings.toMutableMap().apply {
+                    put(activeRouteKey, targetId)
+                }
+            }
+        }
+
+        val oldIdToReplace = existingBuiltIn?.id
+        val currentOrder = _presetOrderIds.value
+        val updatedOrder = when {
+            oldIdToReplace != null && oldIdToReplace in currentOrder ->
+                currentOrder.map { if (it == oldIdToReplace) targetId else it }.distinct()
+            targetId in currentOrder ->
+                currentOrder
+            oldIdToReplace != null -> {
+                val baseVisibleIds = (_customPresets.value + visibleBuiltIns).map { it.id }
+                baseVisibleIds.map { if (it == oldIdToReplace) targetId else it }.distinct()
+            }
+            else ->
+                listOf(targetId) + currentOrder
+        }
 
         _customPresets.value = updatedCustom
         _deletedBuiltInIds.value = updatedDeleted
