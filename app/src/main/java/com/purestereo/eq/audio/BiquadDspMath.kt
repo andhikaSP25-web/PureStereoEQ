@@ -1,5 +1,6 @@
 package com.purestereo.eq.audio
 
+import com.purestereo.eq.model.ChannelPassFilterMode
 import com.purestereo.eq.model.ChannelProfile
 import com.purestereo.eq.model.EqBand
 import com.purestereo.eq.model.EqMode
@@ -52,6 +53,9 @@ object BiquadDspMath {
     private const val SUBSONIC_DSP_MIN_FREQ_HZ = 12.0
     private const val BUTTERWORTH_4TH_Q1 = 0.541196100146197 // 1 / (2 * cos(pi/8))
     private const val BUTTERWORTH_4TH_Q2 = 1.3065629638763765 // 1 / (2 * sin(pi/8))
+    /** Geometric midpoint between 200 Hz and 250 Hz for studio 2-way LR4 crossover (24 dB/oct). */
+    const val CROSSOVER_CORNER_HZ = 223.60679774997897 // sqrt(200 * 250)
+    private const val LINKWITZ_RILEY_4TH_Q = 0.7071067811865476 // 1 / sqrt(2) x 2 stages = LR4
     const val CURVE_POINT_COUNT = 240
     private const val PEAK_GRID_STEPS = 360
 
@@ -340,9 +344,45 @@ object BiquadDspMath {
     }
 
     /**
+     * Studio 4th-Order Linkwitz-Riley (LR4, 24 dB/octave) 2-way stereo crossover for separate-channel
+     * LPF (250 Hz – 20 kHz cut) and HPF (20 Hz – 200 Hz cut), centered at exact geometric midpoint
+     * 223.6 Hz (`sqrt(200 * 250)`):
+     * - Exact -6.02 dB at 223.6 Hz so L=LPF + R=HPF sum acoustically flat (0.00 dB) with zero dip.
+     * - Zero passband ripple and deep -24 dB/oct stopband rejection, immune to eqScalePercent / Q drift.
+     */
+    fun buildChannelPassFilterCascade(
+        passFilterMode: ChannelPassFilterMode,
+        sampleRateHz: Double
+    ): List<BiquadCoeffs> {
+        val filterType = when (passFilterMode) {
+            ChannelPassFilterMode.NONE -> return emptyList()
+            ChannelPassFilterMode.LOW_PASS -> FilterType.LOW_PASS
+            ChannelPassFilterMode.HIGH_PASS -> FilterType.HIGH_PASS
+        }
+        val stage = designBiquad(
+            EqBand(-30, CROSSOVER_CORNER_HZ, 0.0, LINKWITZ_RILEY_4TH_Q, filterType, true),
+            sampleRateHz,
+            1.0
+        )
+        return listOf(stage, stage)
+    }
+
+    fun needsExtendedLowGrid(
+        subsonicEnabled: Boolean,
+        left: ChannelProfile,
+        right: ChannelProfile
+    ): Boolean {
+        return subsonicEnabled ||
+            left.passFilterMode == ChannelPassFilterMode.HIGH_PASS ||
+            right.passFilterMode == ChannelPassFilterMode.HIGH_PASS
+    }
+
+    /**
      * Builds the true series 64-bit Biquad Cascade for a single channel (used for BOTH Graphic Cascade & Parametric PEQ).
      * For Graphic mode, always applies exact ISO fractional-octave Q (10-band=1.414, 15-band=2.145, 31-band=4.318)
      * scaled by [smoothnessQMultiplier] so saved presets and live edits stay 100% consistent with v3.2.4.
+     * When a separate-channel LPF or HPF crossover is active, pinned stopband sliders are replaced by
+     * a pure 4th-order Linkwitz-Riley (24 dB/oct) crossover so the passband stays ripple-free and uncolored.
      */
     fun buildChannelCascade(
         channel: ChannelProfile,
@@ -364,8 +404,15 @@ object BiquadDspMath {
         } else {
             null
         }
-        val filters = ArrayList<BiquadCoeffs>(bands.size + 4)
+        val activePassFilter = if (mode == EqMode.GRAPHIC) channel.passFilterMode else ChannelPassFilterMode.NONE
+        val filters = ArrayList<BiquadCoeffs>(bands.size + 6)
         for (band in bands) {
+            val skipPinnedStopband = when (activePassFilter) {
+                ChannelPassFilterMode.LOW_PASS -> ChannelProfile.isInLowPassCutRange(band.frequencyHz)
+                ChannelPassFilterMode.HIGH_PASS -> ChannelProfile.isInHighPassCutRange(band.frequencyHz)
+                ChannelPassFilterMode.NONE -> false
+            }
+            if (skipPinnedStopband) continue
             val effectiveBand = if (canonicalGraphicQ != null) band.copy(q = canonicalGraphicQ) else band
             val coeffs = designBiquad(effectiveBand, sampleRateHz, qMult)
             if (coeffs !== BiquadCoeffs.IDENTITY) {
@@ -373,6 +420,9 @@ object BiquadDspMath {
             }
         }
         filters.addAll(buildToneShelves(channel, sampleRateHz))
+        if (activePassFilter != ChannelPassFilterMode.NONE) {
+            filters.addAll(buildChannelPassFilterCascade(activePassFilter, sampleRateHz))
+        }
         if (subsonicEnabled) {
             filters.addAll(buildSubsonicHighPassCascade(true, subsonicFreqHz, sampleRateHz))
         }
@@ -399,7 +449,7 @@ object BiquadDspMath {
     /**
      * Evaluates a channel's exact composite dB response:
      * - CASCADE (default): True 64-bit RBJ Biquad series cascade (bold, significant, silky analog sum!)
-     * - ENVELOPE (optional): Non-overlapping PCHIP spline + tone shelves (+ optional Sub-Sonic HPF)
+     * - ENVELOPE (optional): Non-overlapping PCHIP spline + tone shelves (+ LR4 LPF/HPF & Sub-Sonic HPF)
      */
     fun createChannelEvaluator(
         channel: ChannelProfile,
@@ -412,8 +462,22 @@ object BiquadDspMath {
     ): (Double) -> Double {
         val fs = max(sampleRateHz, 44100.0)
         return if (mode == EqMode.GRAPHIC && topology == EqTopology.ENVELOPE) {
-            val spline = MonotoneLogSpline.build(channel.graphicBands)
+            val activePassFilter = channel.passFilterMode
+            val splineBands = if (activePassFilter == ChannelPassFilterMode.NONE) {
+                channel.graphicBands
+            } else {
+                channel.graphicBands.map { b ->
+                    val inCut = when (activePassFilter) {
+                        ChannelPassFilterMode.LOW_PASS -> ChannelProfile.isInLowPassCutRange(b.frequencyHz)
+                        ChannelPassFilterMode.HIGH_PASS -> ChannelProfile.isInHighPassCutRange(b.frequencyHz)
+                        ChannelPassFilterMode.NONE -> false
+                    }
+                    if (inCut) b.copy(gainDb = 0.0) else b
+                }
+            }
+            val spline = MonotoneLogSpline.build(splineBands)
             val extraFilters = buildToneShelves(channel, fs) +
+                buildChannelPassFilterCascade(activePassFilter, fs) +
                 buildSubsonicHighPassCascade(subsonicEnabled, subsonicFreqHz, fs)
             val evaluator: (Double) -> Double = { freqHz ->
                 (spline.evaluateAt(freqHz) + evaluateCascadeDb(extraFilters, freqHz, fs)).coerceIn(-48.0, 42.0)
@@ -620,9 +684,13 @@ object BiquadDspMath {
             StageResolutionMode.SINGLE_32 -> STAGE_BAND_COUNT
         }
 
-        // Extend hardware sub-band grid down to 12 Hz ONLY when Sub-Sonic Filter is active so
-        // Android DynamicsProcessing's lowest FFT stages physically attenuate 0–35 Hz sub-sonic rumble.
-        val dspMinFreqHz = if (subsonicEnabled) SUBSONIC_DSP_MIN_FREQ_HZ else MIN_FREQ_HZ
+        // Extend hardware sub-band grid down to 12 Hz when Sub-Sonic Filter or per-channel HPF is active
+        // so Android DynamicsProcessing's lowest FFT stages physically attenuate sub-bass cleanly.
+        val dspMinFreqHz = if (needsExtendedLowGrid(subsonicEnabled, left, right)) {
+            SUBSONIC_DSP_MIN_FREQ_HZ
+        } else {
+            MIN_FREQ_HZ
+        }
         val logMin = ln(dspMinFreqHz)
         val upperEdgeMax = min(20480.0, fs * 0.485)
         val logMax = ln(upperEdgeMax)

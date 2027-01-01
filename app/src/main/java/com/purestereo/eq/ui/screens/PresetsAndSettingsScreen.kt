@@ -76,6 +76,7 @@ fun PresetsAndSettingsScreen(
     scrollState: ScrollState,
     viewModel: EqViewModel,
     onRequestBatteryUnrestricted: () -> Unit,
+    onOpenBackgroundPrioritySettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -137,16 +138,16 @@ fun PresetsAndSettingsScreen(
             ) {
                 Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                     Text(
-                        text = if (batteryUnrestricted) "Berjalan di Latar Belakang: Aktif ✓" else "Izinkan Berjalan di Latar Belakang",
+                        text = if (batteryUnrestricted) "Prioritas Latar Belakang: Aktif ✓" else "Izinkan Berjalan di Latar Belakang",
                         color = if (batteryUnrestricted) uiAccent else warnColor,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
                         text = if (batteryUnrestricted)
-                            "Equalizer tetap aktif meski aplikasi ditutup atau layar dikunci."
+                            "Prioritas audio tinggi & perlindungan anti-kill aktif saat layar dikunci."
                         else
-                            "Aktifkan agar equalizer tidak mati otomatis saat layar dikunci.",
+                            "Aktifkan agar equalizer tidak dimatikan sistem saat layar dikunci.",
                         color = PowerAmoledColors.TextSecondary,
                         fontSize = 11.sp
                     )
@@ -166,6 +167,40 @@ fun PresetsAndSettingsScreen(
                         )
                     }
                 }
+            }
+
+            Spacer(modifier = Modifier.height(7.dp))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(PowerAmoledColors.SurfaceCard)
+                    .border(1.dp, PowerAmoledColors.BorderSubtle, RoundedCornerShape(10.dp))
+                    .clickable { onOpenBackgroundPrioritySettings() }
+                    .padding(horizontal = 11.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                    Text(
+                        text = "Prioritas Sistem / Mulai Otomatis (OEM)",
+                        color = PowerAmoledColors.TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Buka setelan AutoStart atau Baterai Tidak Dibatasi agar aman di HP Xiaomi, Samsung, Oppo, Vivo.",
+                        color = PowerAmoledColors.TextSecondary,
+                        fontSize = 10.5.sp
+                    )
+                }
+                Text(
+                    text = "Atur",
+                    color = uiAccent,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold
+                )
             }
 
             Spacer(modifier = Modifier.height(10.dp))

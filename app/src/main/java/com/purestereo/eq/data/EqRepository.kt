@@ -315,8 +315,27 @@ class EqRepository(
         smoothness: Double,
         sampleRateHz: Double
     ): List<EqBand> {
+        // Strip active LPF/HPF stopband pinning while remapping so the crossover rolloff never
+        // gets baked into passband sliders when switching 10 / 15 / 31 bands.
+        val cleanSourceBands = if (profile.passFilterMode == ChannelPassFilterMode.NONE) {
+            profile.graphicBands
+        } else {
+            profile.graphicBands.map { b ->
+                val inCut = when (profile.passFilterMode) {
+                    ChannelPassFilterMode.LOW_PASS -> ChannelProfile.isInLowPassCutRange(b.frequencyHz)
+                    ChannelPassFilterMode.HIGH_PASS -> ChannelProfile.isInHighPassCutRange(b.frequencyHz)
+                    ChannelPassFilterMode.NONE -> false
+                }
+                if (inCut) b.copy(gainDb = 0.0) else b
+            }
+        }
         val evaluator = BiquadDspMath.createChannelEvaluator(
-            channel = profile.copy(bassToneDb = 0.0, trebleToneDb = 0.0),
+            channel = profile.copy(
+                bassToneDb = 0.0,
+                trebleToneDb = 0.0,
+                graphicBands = cleanSourceBands,
+                passFilterMode = ChannelPassFilterMode.NONE
+            ),
             mode = EqMode.GRAPHIC,
             topology = _state.value.eqTopology,
             sampleRateHz = sampleRateHz,

@@ -968,7 +968,62 @@ class BiquadDspAndAutoEqTest {
         }
         assertTrue("Empty JSON object must be rejected as invalid StereoPreset", invalidRejected)
     }
+
+    @Test
+    fun linkwitzRiley4thOrderChannelCrossoverDeliversExactFlatPassbandAndMinus6DbAcousticSum() {
+        val base15 = ChannelProfile(
+            graphicBands = ChannelProfile.createDefaultGraphicBands(GraphicBandCount.BANDS_15)
+        )
+        val lpf = base15.withPassFilterApplied(com.purestereo.eq.model.ChannelPassFilterMode.LOW_PASS, -15.0)
+        val hpf = base15.withPassFilterApplied(com.purestereo.eq.model.ChannelPassFilterMode.HIGH_PASS, -15.0)
+
+        for (topology in listOf(EqTopology.CASCADE, EqTopology.ENVELOPE)) {
+            val evalLpf = BiquadDspMath.createChannelEvaluator(lpf, EqMode.GRAPHIC, topology, 48000.0, 1.0)
+            val evalHpf = BiquadDspMath.createChannelEvaluator(hpf, EqMode.GRAPHIC, topology, 48000.0, 1.0)
+
+            val lpfAtFc = evalLpf(BiquadDspMath.CROSSOVER_CORNER_HZ)
+            val hpfAtFc = evalHpf(BiquadDspMath.CROSSOVER_CORNER_HZ)
+
+            // Exact -6.02 dB Linkwitz-Riley 4th-order corner for both LPF & HPF
+            assertEquals("[$topology] LPF at 223.6Hz must be -6.02 dB", -6.0206, lpfAtFc, 0.08)
+            assertEquals("[$topology] HPF at 223.6Hz must be -6.02 dB", -6.0206, hpfAtFc, 0.08)
+
+            // Exact 0.00 dB acoustic linear amplitude sum at crossover corner (0.5 + 0.5 = 1.0)
+            val linearSum = Math.pow(10.0, lpfAtFc / 20.0) + Math.pow(10.0, hpfAtFc / 20.0)
+            assertEquals("[$topology] LR4 LPF+HPF acoustic sum at crossover must equal 1.00", 1.0, linearSum, 0.015)
+
+            // Zero passband bleed / flat passband
+            assertTrue("[$topology] LPF 63 Hz passband should be >= -0.1 dB, got ${evalLpf(63.0)}", evalLpf(63.0) >= -0.1)
+            assertTrue("[$topology] HPF 1000 Hz passband should be >= -0.1 dB, got ${evalHpf(1000.0)}", evalHpf(1000.0) >= -0.1)
+
+            // Steep 24 dB/oct stopband rejection even with ±15 dB slider range
+            assertTrue("[$topology] LPF at 1000 Hz should be <= -46 dB, got ${evalLpf(1000.0)}", evalLpf(1000.0) <= -46.0)
+            assertTrue("[$topology] HPF at 50 Hz should be <= -46 dB, got ${evalHpf(50.0)}", evalHpf(50.0) <= -46.0)
+        }
+
+        // LR4 crossover corner remains immune to eqScalePercent (160%)
+        val lpfScaled160 = lpf.scaledForDsp(160)
+        val evalScaled = BiquadDspMath.createChannelEvaluator(lpfScaled160, EqMode.GRAPHIC, EqTopology.CASCADE, 48000.0, 1.0)
+        assertEquals(-6.0206, evalScaled(BiquadDspMath.CROSSOVER_CORNER_HZ), 0.08)
+
+        // Extended 12 Hz low-end DSP grid engages automatically for HPF even when Sub-Sonic is OFF
+        assertTrue(BiquadDspMath.needsExtendedLowGrid(false, lpf, hpf))
+        assertTrue(!BiquadDspMath.needsExtendedLowGrid(false, base15, base15))
+        val (specL, specR) = BiquadDspMath.computeStereoDynamicsSpecs(
+            left = lpf,
+            right = hpf,
+            mode = EqMode.GRAPHIC,
+            topology = EqTopology.CASCADE,
+            sampleRateHz = 48000.0,
+            stageMode = StageResolutionMode.SINGLE_32,
+            subsonicEnabled = false
+        )
+        assertTrue("Expected extended low grid < 15 Hz for HPF, got ${specR.fineCenterFreqsHz.first()}", specR.fineCenterFreqsHz.first() < 15.0)
+        assertTrue("Left LPF peak should remain <= 200 Hz, got ${specL.peakFreqHz}", specL.peakFreqHz <= 200.0)
+        assertTrue("Right HPF peak should remain >= 250 Hz, got ${specR.peakFreqHz}", specR.peakFreqHz >= 250.0)
+    }
 }
+
 
 
 

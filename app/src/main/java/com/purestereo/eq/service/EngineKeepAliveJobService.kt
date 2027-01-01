@@ -6,6 +6,7 @@ import android.app.job.JobScheduler
 import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
+import android.os.Build
 import android.util.Log
 import com.purestereo.eq.PureStereoApp
 import kotlinx.coroutines.CoroutineScope
@@ -37,11 +38,12 @@ class EngineKeepAliveJobService : JobService() {
                 app.engine.refreshHardwareAudioInfo()
                 val granted = app.adbTracker.isDumpPermissionGranted()
                 app.engine.setAdbDumpGranted(granted)
-                if (granted && state.adbDumpTrackingEnabled) {
+                if (!app.engine.isPureGlobalOutputActive() && granted && state.adbDumpTrackingEnabled) {
                     val sessions = app.adbTracker.pollActivePlaybackSessions()
                     app.engine.syncAdbDumpedSessions(sessions)
                 }
                 app.engine.updateState(state, immediate = true)
+                app.engine.verifyAttachedSessionsHealthy()
                 if (!app.serviceRunning.value) {
                     EqualizerForegroundService.startOrSync(applicationContext)
                 }
@@ -88,9 +90,20 @@ class EngineKeepAliveJobService : JobService() {
         }
 
         fun scheduleQuickRevive(context: Context, delayMs: Long = 1500L) {
+            val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+            val component = ComponentName(context, EngineKeepAliveJobService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                try {
+                    val expeditedInfo = JobInfo.Builder(JOB_ID_IMMEDIATE_REVIVE, component)
+                        .setExpedited(true)
+                        .build()
+                    if (scheduler.schedule(expeditedInfo) == JobScheduler.RESULT_SUCCESS) {
+                        return
+                    }
+                } catch (_: Throwable) {
+                }
+            }
             try {
-                val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
-                val component = ComponentName(context, EngineKeepAliveJobService::class.java)
                 val info = JobInfo.Builder(JOB_ID_IMMEDIATE_REVIVE, component)
                     .setMinimumLatency(delayMs)
                     .setOverrideDeadline(delayMs + 3500L)

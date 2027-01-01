@@ -97,6 +97,9 @@ class PureStereoApp : Application() {
                 val active = adbTracker.pollActivePlaybackSessions()
                 engine.syncAdbDumpedSessions(active)
             }
+            if (eqState.masterEnabled && !serviceRunning.value) {
+                com.purestereo.eq.service.EqualizerForegroundService.startOrSync(applicationContext)
+            }
         }
     }
 

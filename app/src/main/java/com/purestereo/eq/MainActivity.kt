@@ -2,6 +2,7 @@ package com.purestereo.eq
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.audiofx.AudioEffect
@@ -119,6 +120,9 @@ class MainActivity : ComponentActivity() {
                 },
                 onRequestBatteryUnrestricted = {
                     requestIgnoreBatteryOptimizations()
+                },
+                onOpenBackgroundPrioritySettings = {
+                    openOemBackgroundPrioritySettings()
                 }
             )
         }
@@ -193,6 +197,45 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * Opens vendor-specific AutoStart / Background Priority settings (Xiaomi/HyperOS, Oppo/Realme,
+     * Vivo, Samsung, Huawei/Honor, OnePlus, ASUS) when present, falling back to Android App Details
+     * so users can set Battery = Unrestricted & AutoStart in one tap.
+     */
+    private fun openOemBackgroundPrioritySettings() {
+        val oemTargets = listOf(
+            ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"),
+            ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"),
+            ComponentName("com.oplus.safecenter", "com.oplus.safecenter.permission.startup.StartupAppListActivity"),
+            ComponentName("com.oppo.safe", "com.oppo.safe.permission.startup.StartupAppListActivity"),
+            ComponentName("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity"),
+            ComponentName("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"),
+            ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"),
+            ComponentName("com.samsung.android.lool", "com.samsung.android.sm.battery.ui.BatteryActivity"),
+            ComponentName("com.oneplus.security", "com.oneplus.security.chainlaunch.view.ChainLaunchAppListActivity"),
+            ComponentName("com.asus.mobilemanager", "com.asus.mobilemanager.autostart.AutoStartActivity")
+        )
+        for (cn in oemTargets) {
+            try {
+                val intent = Intent().setComponent(cn)
+                if (packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY) != null) {
+                    startActivity(intent)
+                    return
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        try {
+            startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName")
+                )
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun captureControlPanelAudioSession(intent: Intent?) {
         if (intent?.action == AudioEffect.ACTION_DISPLAY_AUDIO_EFFECT_CONTROL_PANEL) {
             val sessionId = intent.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, -1)
@@ -238,7 +281,8 @@ class MainActivity : ComponentActivity() {
 private fun PureStereoRootApp(
     viewModel: EqViewModel,
     onRequestRtaPermission: () -> Unit,
-    onRequestBatteryUnrestricted: () -> Unit
+    onRequestBatteryUnrestricted: () -> Unit,
+    onOpenBackgroundPrioritySettings: () -> Unit
 ) {
     val eqState by viewModel.eqState.collectAsState()
     val telemetry by viewModel.telemetry.collectAsState()
@@ -301,7 +345,8 @@ private fun PureStereoRootApp(
                         batteryUnrestricted = batteryUnrestricted,
                         scrollState = settingsScrollState,
                         viewModel = viewModel,
-                        onRequestBatteryUnrestricted = onRequestBatteryUnrestricted
+                        onRequestBatteryUnrestricted = onRequestBatteryUnrestricted,
+                        onOpenBackgroundPrioritySettings = onOpenBackgroundPrioritySettings
                     )
                 }
             }

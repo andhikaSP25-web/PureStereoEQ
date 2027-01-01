@@ -7,6 +7,8 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.audiofx.DynamicsProcessing
 import android.os.Build
+import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.Immutable
 import com.purestereo.eq.model.ActiveAudioSessionInfo
@@ -17,9 +19,9 @@ import com.purestereo.eq.model.StageResolutionMode
 import com.purestereo.eq.model.StereoEqState
 import com.purestereo.eq.service.DumpedAudioSession
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -28,6 +30,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import kotlin.math.abs
 
 @Immutable
@@ -75,7 +78,22 @@ class DualChannelDynamicsEngine(
 ) {
     private val tag = "DualChannelDynamics"
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val dspDispatcher = Executors.newSingleThreadExecutor { runnable ->
+        Thread({
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            } catch (_: Throwable) {
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+                } catch (_: Throwable) {
+                }
+            }
+            runnable.run()
+        }, "EqualizerSP-DSP").apply {
+            isDaemon = true
+        }
+    }.asCoroutineDispatcher()
+    private val scope = CoroutineScope(SupervisorJob() + dspDispatcher)
     private val engineMutex = Mutex()
 
     private val stageBandCount = BiquadDspMath.STAGE_BAND_COUNT // 32 per stage (Android 14-16 AIDL safe)
@@ -105,7 +123,8 @@ class DualChannelDynamicsEngine(
         var lastInputGainR: Float = Float.NaN,
         var lastEnabled: Boolean = false,
         var lastLimiterEnabled: Boolean = false,
-        var lastSubsonicGridActive: Boolean = false,
+        var lastExtendedLowGridActive: Boolean = false,
+        var lastReclaimElapsedMs: Long = 0L,
         val openedAtMillis: Long = System.currentTimeMillis()
     )
 
@@ -448,7 +467,8 @@ class DualChannelDynamicsEngine(
             latestComputation = computed
             val (leftSpec, rightSpec) = computed
 
-            for (holder in sessions.values) {
+            val failedSessions = ArrayList<SessionHolder>(2)
+            for (holder in sessions.values.toList()) {
                 // Recompute specifically if a session fell back to a different stage mode or sample rate
                 val (hLeft, hRight) = if (holder.actualStageMode == effectiveStageMode &&
                     holder.streamSampleRateHz == sr.toInt()
@@ -469,7 +489,16 @@ class DualChannelDynamicsEngine(
                         subsonicFreqHz = subHz
                     )
                 }
-                pushSpecDiffToHolderLocked(holder, hLeft, hRight, state, forceFullPush = structuralChange)
+                val ok = pushSpecDiffToHolderLocked(holder, hLeft, hRight, state, forceFullPush = structuralChange)
+                if (!ok) failedSessions.add(holder)
+            }
+
+            if (failedSessions.isNotEmpty()) {
+                for (dead in failedSessions) {
+                    Log.w(tag, "Auto-healing invalidated DP handle on session=${dead.sessionId}")
+                    releaseSessionLocked(dead.sessionId)
+                    attachSessionLocked(dead.sessionId, dead.packageName, dead.source, dead.streamSampleRateHz)
+                }
             }
 
             _telemetry.value = _telemetry.value.copy(
@@ -488,6 +517,49 @@ class DualChannelDynamicsEngine(
                 isPureUncompressed = !state.safetyCeilingLimiter
             )
             publishTelemetryLocked()
+        }
+    }
+
+    /**
+     * Periodic anti-kill & priority watchdog invoked by the Foreground Service:
+     * ensures attached DynamicsProcessing instances were not silently disabled or preempted
+     * by OEM audio managers, Bluetooth handoffs, or audioserver resets.
+     */
+    fun verifyAttachedSessionsHealthy() {
+        val state = latestState
+        if (!state.masterEnabled) return
+        scope.launch {
+            engineMutex.withLock {
+                if (!latestState.masterEnabled) return@withLock
+                reconcileGlobalMixExclusivityLocked()
+                val nowMs = SystemClock.elapsedRealtime()
+                var changed = false
+                for (holder in sessions.values.toList()) {
+                    try {
+                        val dpEnabled = holder.dp.enabled
+                        val hasControl = holder.dp.hasControl()
+                        if (!hasControl && nowMs - holder.lastReclaimElapsedMs >= 2000L) {
+                            Log.w(tag, "Reclaiming DSP priority control on session=${holder.sessionId}")
+                            releaseSessionLocked(holder.sessionId)
+                            attachSessionLocked(holder.sessionId, holder.packageName, holder.source, holder.streamSampleRateHz)
+                            sessions[holder.sessionId]?.lastReclaimElapsedMs = nowMs
+                            changed = true
+                        } else if (!dpEnabled) {
+                            holder.dp.enabled = true
+                            holder.lastEnabled = true
+                            applyLatestComputationToSessionLocked(holder.sessionId, forceFullPush = true)
+                        }
+                    } catch (t: Throwable) {
+                        Log.w(tag, "Dead DP session=${holder.sessionId} detected during health check: ${t.message}")
+                        releaseSessionLocked(holder.sessionId)
+                        attachSessionLocked(holder.sessionId, holder.packageName, holder.source, holder.streamSampleRateHz)
+                        changed = true
+                    }
+                }
+                if (changed) {
+                    publishTelemetryLocked()
+                }
+            }
         }
     }
 
@@ -684,6 +756,30 @@ class DualChannelDynamicsEngine(
                 }
             }
 
+            createdDp.setControlStatusListener { _, controlGranted ->
+                if (!controlGranted && latestState.masterEnabled) {
+                    scope.launch {
+                        delay(350L)
+                        engineMutex.withLock {
+                            val h = sessions[sessionId] ?: return@withLock
+                            val nowMs = SystemClock.elapsedRealtime()
+                            if (latestState.masterEnabled && nowMs - h.lastReclaimElapsedMs >= 2000L) {
+                                Log.w(tag, "Control preempted on session=$sessionId; reclaiming priority")
+                                releaseSessionLocked(sessionId)
+                                attachSessionLocked(sessionId, h.packageName, h.source, h.streamSampleRateHz)
+                                sessions[sessionId]?.lastReclaimElapsedMs = nowMs
+                                publishTelemetryLocked()
+                            }
+                        }
+                    }
+                }
+            }
+
+            val extendedLowGrid = BiquadDspMath.needsExtendedLowGrid(
+                latestState.subsonicEnabled,
+                latestState.leftChannel,
+                latestState.rightChannel
+            )
             val appLabel = resolveAppLabel(sessionId, packageName)
             sessions[sessionId] = SessionHolder(
                 sessionId = sessionId,
@@ -710,7 +806,7 @@ class DualChannelDynamicsEngine(
                 lastInputGainR = rightSpec.effectiveInputGainDb,
                 lastEnabled = latestState.masterEnabled,
                 lastLimiterEnabled = latestState.safetyCeilingLimiter,
-                lastSubsonicGridActive = latestState.subsonicEnabled
+                lastExtendedLowGridActive = extendedLowGrid
             )
             Log.i(tag, "Attached $actualMode (${actualMode.steps}-step) DP session=$sessionId ($appLabel) sr=${effectiveSr}Hz block=$blockSize")
         } catch (t: Throwable) {
@@ -766,7 +862,11 @@ class DualChannelDynamicsEngine(
             .setPreferredFrameDuration(preferredFrameDurationMs)
             .build()
 
-        return DynamicsProcessing(1000, sessionId, config)
+        return try {
+            DynamicsProcessing(Int.MAX_VALUE, sessionId, config)
+        } catch (_: Throwable) {
+            DynamicsProcessing(1000, sessionId, config)
+        }
     }
 
     private fun handleAttachFailureLocked(sessionId: Int, packageName: String, t: Throwable) {
@@ -803,11 +903,16 @@ class DualChannelDynamicsEngine(
         rightSpec: BiquadDspMath.EffectiveChannelComputation,
         state: StereoEqState,
         forceFullPush: Boolean
-    ) {
+    ): Boolean {
         try {
             val inL = leftSpec.effectiveInputGainDb
             val inR = rightSpec.effectiveInputGainDb
-            val cutoffGridChanged = holder.lastSubsonicGridActive != state.subsonicEnabled
+            val extendedLowGrid = BiquadDspMath.needsExtendedLowGrid(
+                state.subsonicEnabled,
+                state.leftChannel,
+                state.rightChannel
+            )
+            val cutoffGridChanged = holder.lastExtendedLowGridActive != extendedLowGrid
             val reducingHeadroom = (!holder.lastInputGainL.isNaN() && inL < holder.lastInputGainL) ||
                 (!holder.lastInputGainR.isNaN() && inR < holder.lastInputGainR)
 
@@ -866,7 +971,7 @@ class DualChannelDynamicsEngine(
                     holder.dp.setPostEqByChannelIndex(0, holder.postEqLeft)
                     holder.dp.setPostEqByChannelIndex(1, holder.postEqRight)
                 }
-                holder.lastSubsonicGridActive = state.subsonicEnabled
+                holder.lastExtendedLowGridActive = extendedLowGrid
             } else {
                 // 1. PreEQ diff-only update
                 for (i in 0 until stageBandCount) {
@@ -948,8 +1053,10 @@ class DualChannelDynamicsEngine(
                 holder.dp.enabled = state.masterEnabled
                 holder.lastEnabled = state.masterEnabled
             }
+            return true
         } catch (t: Throwable) {
             Log.w(tag, "Error pushing diff gains to session ${holder.sessionId}: ${t.message}")
+            return false
         }
     }
 
@@ -1041,6 +1148,10 @@ class DualChannelDynamicsEngine(
         audioManager.unregisterAudioDeviceCallback(deviceCallback)
         for (sid in sessions.keys.toList()) {
             releaseSessionLocked(sid)
+        }
+        try {
+            dspDispatcher.close()
+        } catch (_: Throwable) {
         }
     }
 }

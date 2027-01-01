@@ -56,10 +56,26 @@ class EqualizerForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var adbPollJob: Job? = null
     private var explicitStopRequested = false
+    @Volatile
+    private var lastAudioActiveElapsedMs: Long = 0L
 
     private val dynamicSessionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent?) {
             val action = intent?.action ?: return
+            when (action) {
+                Intent.ACTION_USER_PRESENT,
+                AudioManager.ACTION_AUDIO_BECOMING_NOISY,
+                "android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED" -> {
+                    app.engine.refreshHardwareAudioInfo()
+                    if (app.repository.state.value.masterEnabled) {
+                        promoteToForeground()
+                        app.engine.verifyAttachedSessionsHealthy()
+                        triggerSingleAdbScan()
+                    }
+                    syncWakeLockState()
+                    return
+                }
+            }
             if (app.engine.isPureGlobalOutputActive()) return
             val sessionId = intent.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, -1)
             val pkg = intent.getStringExtra(AudioEffect.EXTRA_PACKAGE_NAME).orEmpty()
@@ -76,11 +92,18 @@ class EqualizerForegroundService : Service() {
 
     private val playbackCallback = object : AudioManager.AudioPlaybackCallback() {
         override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+            if (!configs.isNullOrEmpty()) {
+                lastAudioActiveElapsedMs = SystemClock.elapsedRealtime()
+            }
             syncWakeLockState()
             val eqState = app.repository.state.value
             if (eqState.globalMixFallback && app.engine.isPureGlobalOutputActive()) {
-                if (eqState.masterEnabled && !app.engine.telemetry.value.globalMixAttached) {
-                    app.engine.updateState(eqState)
+                if (eqState.masterEnabled) {
+                    if (!app.engine.telemetry.value.globalMixAttached) {
+                        app.engine.updateState(eqState, immediate = true)
+                    } else {
+                        app.engine.verifyAttachedSessionsHealthy()
+                    }
                 }
                 return
             }
@@ -113,6 +136,9 @@ class EqualizerForegroundService : Service() {
         val filter = IntentFilter().apply {
             addAction(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION)
             addAction(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION)
+            addAction(Intent.ACTION_USER_PRESENT)
+            addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+            addAction("android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED")
         }
         ContextCompat.registerReceiver(
             this,
@@ -153,8 +179,16 @@ class EqualizerForegroundService : Service() {
     private fun syncWakeLockState() {
         try {
             val eqEnabled = app.repository.state.value.masterEnabled
-            val hasAppSessions = app.engine.telemetry.value.attachedSessions.any { it.sessionId > 0 }
-            val shouldHold = eqEnabled && (audioManager.isMusicActive || hasAppSessions)
+            val tel = app.engine.telemetry.value
+            val hasAppSessions = tel.attachedSessions.any { it.sessionId > 0 }
+            val nowMs = SystemClock.elapsedRealtime()
+            val musicActive = audioManager.isMusicActive
+            if (musicActive || hasAppSessions) {
+                lastAudioActiveElapsedMs = nowMs
+            }
+            // Hold a 90-second grace window after pause/track change so Doze never stalls DSP mid-playlist
+            val withinGraceWindow = lastAudioActiveElapsedMs > 0L && (nowMs - lastAudioActiveElapsedMs) < 90_000L
+            val shouldHold = eqEnabled && (musicActive || hasAppSessions || withinGraceWindow)
             val wl = wakeLock ?: return
             if (shouldHold) {
                 // Renew bounded 20-minute partial wakelock during active audio so Doze never stalls DSP
@@ -169,26 +203,36 @@ class EqualizerForegroundService : Service() {
     private fun startAdbAudioFlingerPollingLoop() {
         adbPollJob?.cancel()
         adbPollJob = serviceScope.launch(Dispatchers.IO) {
+            var tickCount = 0
             while (isActive) {
+                tickCount++
                 syncWakeLockState()
                 val eqState = app.repository.state.value
+                val musicActive = audioManager.isMusicActive
                 val pureGlobal = eqState.globalMixFallback && app.engine.isPureGlobalOutputActive()
                 if (pureGlobal) {
-                    if (eqState.masterEnabled && !app.engine.telemetry.value.globalMixAttached) {
-                        app.engine.updateState(eqState)
+                    if (eqState.masterEnabled) {
+                        if (!app.engine.telemetry.value.globalMixAttached) {
+                            app.engine.updateState(eqState, immediate = true)
+                        } else if (musicActive || tickCount % 3 == 0) {
+                            app.engine.verifyAttachedSessionsHealthy()
+                        }
                     }
                 } else {
                     val granted = app.adbTracker.isDumpPermissionGranted()
                     app.engine.setAdbDumpGranted(granted)
                     if (granted && eqState.masterEnabled && eqState.adbDumpTrackingEnabled) {
                         val hasAdbSession = app.engine.telemetry.value.attachedSessions.any { it.source == "ADB DUMP" }
-                        if (audioManager.isMusicActive || hasAdbSession) {
+                        if (musicActive || hasAdbSession) {
                             val active = app.adbTracker.pollActivePlaybackSessions()
                             app.engine.syncAdbDumpedSessions(active)
                         }
                     }
+                    if (eqState.masterEnabled && (musicActive || tickCount % 3 == 0)) {
+                        app.engine.verifyAttachedSessionsHealthy()
+                    }
                 }
-                delay(if (audioManager.isMusicActive) 2500L else 5000L)
+                delay(if (musicActive) 2500L else 5000L)
             }
         }
     }
@@ -229,6 +273,12 @@ class EqualizerForegroundService : Service() {
                 promoteToForeground()
                 triggerSingleAdbScan()
             }
+            ACTION_REPOST_NOTIFICATION -> {
+                if (!explicitStopRequested && app.repository.state.value.masterEnabled) {
+                    promoteToForeground()
+                    app.engine.verifyAttachedSessionsHealthy()
+                }
+            }
             else -> {
                 explicitStopRequested = false
                 promoteToForeground()
@@ -247,6 +297,9 @@ class EqualizerForegroundService : Service() {
                         app.engine.updateState(eqState, immediate = true)
                     }
                 }
+                if (app.repository.state.value.masterEnabled) {
+                    app.engine.verifyAttachedSessionsHealthy()
+                }
             }
         }
         syncWakeLockState()
@@ -254,11 +307,11 @@ class EqualizerForegroundService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Keep equalizer alive when user swipes app card away from Recent Apps!
+        // Keep equalizer alive at top foreground priority when user swipes app from Recent Apps!
         if (!explicitStopRequested && app.repository.state.value.masterEnabled) {
             promoteToForeground()
             scheduleSelfHealAlarm(1500L)
-            EngineKeepAliveJobService.scheduleQuickRevive(this, 2000L)
+            EngineKeepAliveJobService.scheduleQuickRevive(this, 1800L)
         }
         super.onTaskRemoved(rootIntent)
     }
@@ -278,8 +331,8 @@ class EqualizerForegroundService : Service() {
         } catch (_: Throwable) {
         }
         if (shouldRevive) {
-            scheduleSelfHealAlarm(1800L)
-            EngineKeepAliveJobService.scheduleQuickRevive(this, 2200L)
+            scheduleSelfHealAlarm(1500L)
+            EngineKeepAliveJobService.scheduleQuickRevive(this, 1800L)
         }
         super.onDestroy()
     }
@@ -305,11 +358,12 @@ class EqualizerForegroundService : Service() {
                 reviveIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            alarmManager.set(
-                AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                SystemClock.elapsedRealtime() + delayMs,
-                pi
-            )
+            val triggerAt = SystemClock.elapsedRealtime() + delayMs
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            } else {
+                alarmManager.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            }
         } catch (t: Throwable) {
             Log.w(tag, "Self-heal alarm skipped: ${t.message}")
         }
@@ -337,6 +391,7 @@ class EqualizerForegroundService : Service() {
         val tel = app.engine.telemetry.value
         val appSessions = tel.attachedSessions.filter { it.sessionId > 0 }
         val sessionLabel = when {
+            tel.isPureGlobalMode && tel.globalMixAttached -> "Output Global"
             appSessions.size == 1 -> appSessions[0].appLabel
             appSessions.size > 1 -> "${appSessions.size} aplikasi aktif"
             tel.globalMixAttached -> "Output Global"
@@ -393,6 +448,15 @@ class EqualizerForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val repostIntent = PendingIntent.getService(
+            this,
+            103,
+            Intent(this, EqualizerForegroundService::class.java).apply {
+                action = ACTION_REPOST_NOTIFICATION
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val stereoTag = if (snap.channelsLinked) "Stereo L+R" else "Stereo L≠R"
         val srKhz = if (snap.sampleRateHz % 1000 == 0) {
             "${snap.sampleRateHz / 1000} kHz"
@@ -407,6 +471,7 @@ class EqualizerForegroundService : Service() {
             .setContentTitle(title)
             .setContentText(subtitle)
             .setContentIntent(openAppIntent)
+            .setDeleteIntent(repostIntent)
             .setOngoing(true)
             .setAutoCancel(false)
             .setOnlyAlertOnce(true)
@@ -428,6 +493,7 @@ class EqualizerForegroundService : Service() {
 
         const val ACTION_TOGGLE_MASTER = "com.purestereo.eq.ACTION_TOGGLE_MASTER"
         const val ACTION_FORCE_ADB_SCAN = "com.purestereo.eq.ACTION_FORCE_ADB_SCAN"
+        const val ACTION_REPOST_NOTIFICATION = "com.purestereo.eq.ACTION_REPOST_NOTIFICATION"
         const val ACTION_STOP_ENGINE = "com.purestereo.eq.ACTION_STOP_ENGINE"
         const val EXTRA_SESSION_ID = "extra_session_id"
         const val EXTRA_PACKAGE_NAME = "extra_package_name"

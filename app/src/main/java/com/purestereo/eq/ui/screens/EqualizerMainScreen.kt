@@ -4,12 +4,18 @@ import android.content.Intent
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -42,18 +49,16 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Speaker
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -73,13 +78,17 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -124,7 +133,6 @@ private data class PrecisionDbTarget(
     val maxDb: Double
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun EqualizerMainScreen(
     state: StereoEqState,
@@ -244,46 +252,13 @@ fun EqualizerMainScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(PowerAmoledColors.SurfaceDark)
-                    .border(1.dp, PowerAmoledColors.BorderSubtle, RoundedCornerShape(20.dp))
-                    .padding(2.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                StereoChannelMode.entries.forEach { mode ->
-                    val selected = state.channelMode == mode
-                    val pillColor = when {
-                        !selected -> Color.Transparent
-                        mode == StereoChannelMode.LEFT_ONLY -> leftColor.copy(alpha = 0.22f)
-                        mode == StereoChannelMode.RIGHT_ONLY -> rightColor.copy(alpha = 0.22f)
-                        else -> uiAccentColor.copy(alpha = 0.20f)
-                    }
-                    val textColor = when {
-                        !selected -> PowerAmoledColors.TextSecondary
-                        mode == StereoChannelMode.LEFT_ONLY -> leftColor
-                        mode == StereoChannelMode.RIGHT_ONLY -> rightColor
-                        else -> uiAccentColor
-                    }
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(pillColor)
-                            .clickable { viewModel.setChannelMode(mode) }
-                            .padding(horizontal = 8.dp, vertical = 5.dp)
-                    ) {
-                        Text(
-                            text = mode.badge,
-                            color = textColor,
-                            fontSize = 11.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                }
-            }
+            ChannelModeSlidingPillBar(
+                selectedMode = state.channelMode,
+                uiAccentColor = uiAccentColor,
+                leftColor = leftColor,
+                rightColor = rightColor,
+                onSelectMode = { viewModel.setChannelMode(it) }
+            )
 
             Row(
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -661,30 +636,11 @@ fun EqualizerMainScreen(
                     )
                 }
 
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(
-                            if (state.masterEnabled) uiAccentColor.copy(alpha = 0.18f)
-                            else PowerAmoledColors.SurfaceDark
-                        )
-                        .border(
-                            1.dp,
-                            if (state.masterEnabled) uiAccentColor.copy(alpha = 0.75f)
-                            else PowerAmoledColors.BorderSubtle,
-                            RoundedCornerShape(20.dp)
-                        )
-                        .clickable { showMasterToggleConfirmDialog = true }
-                        .padding(horizontal = 9.dp, vertical = 6.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.GraphicEq,
-                        contentDescription = if (state.masterEnabled) "Matikan EQ" else "Hidupkan EQ",
-                        tint = if (state.masterEnabled) uiAccentColor else PowerAmoledColors.TextMuted,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
+                PowerAnimatedToggleSwitch(
+                    enabled = state.masterEnabled,
+                    accentColor = uiAccentColor,
+                    onClick = { showMasterToggleConfirmDialog = true }
+                )
 
                 // Slider Lock Toggle (prevents accidental EQ slider touches)
                 Box(
@@ -1014,299 +970,32 @@ fun EqualizerMainScreen(
         )
     }
 
-    // Draggable / Reorderable Preset Picker Bottom Sheet (newest at top, share/import, persistent drag order, all deletable)
+    // Floating Preset Dialog (styled like AudioInfoDialog: drag-to-reorder, share/import, all deletable)
     if (showPresetSheet) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        val sheetScrollState = rememberScrollState()
-        val hasBuiltInPresets = presets.any { it.isBuiltIn }
-
-        var orderedPresets by remember { mutableStateOf(presets) }
-        var draggedPresetId by remember { mutableStateOf<String?>(null) }
-        var dragOffsetY by remember { mutableFloatStateOf(0f) }
-        var pendingSavedOrderIds by remember { mutableStateOf<List<String>?>(null) }
-        val itemHeightsPx = remember { mutableStateMapOf<String, Int>() }
-        var showOrderSavedBadge by remember { mutableStateOf(false) }
-
-        LaunchedEffect(presets, draggedPresetId) {
-            if (draggedPresetId == null) {
-                val incomingIds = presets.map { it.id }
-                val pending = pendingSavedOrderIds
-                if (pending != null) {
-                    if (incomingIds == pending || presets.size != orderedPresets.size) {
-                        orderedPresets = presets
-                        pendingSavedOrderIds = null
-                    }
-                } else {
-                    orderedPresets = presets
-                }
+        FloatingPresetDialog(
+            presets = presets,
+            activePresetName = state.activePresetName,
+            slidersLocked = state.slidersLocked,
+            uiAccentColor = uiAccentColor,
+            leftColor = leftColor,
+            onDismiss = { showPresetSheet = false },
+            onSelectPreset = { preset ->
+                viewModel.applyPreset(preset)
+                showPresetSheet = false
+            },
+            onSaveOrder = { orderedIds -> viewModel.savePresetOrder(orderedIds) },
+            onSharePreset = { preset -> shareTargetPreset = preset },
+            onDeletePreset = { presetId -> viewModel.deletePreset(presetId) },
+            onDeleteAllBuiltIns = { viewModel.deleteAllBuiltInPresets() },
+            onImportClick = {
+                showPresetSheet = false
+                showImportPresetDialog = true
+            },
+            onSaveNewClick = {
+                showPresetSheet = false
+                showSavePresetDialog = true
             }
-        }
-
-        LaunchedEffect(showOrderSavedBadge) {
-            if (showOrderSavedBadge) {
-                delay(1800L)
-                showOrderSavedBadge = false
-            }
-        }
-
-        ModalBottomSheet(
-            onDismissRequest = { showPresetSheet = false },
-            sheetState = sheetState,
-            containerColor = PowerAmoledColors.SurfaceCard
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(sheetScrollState, enabled = draggedPresetId == null)
-                    .padding(horizontal = 16.dp, vertical = 8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (state.slidersLocked) "Preset (Terkunci)" else "Preset",
-                            color = PowerAmoledColors.TextPrimary,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        if (orderedPresets.size > 1) {
-                            Text(
-                                text = if (showOrderSavedBadge) "Urutan preset tersimpan ✓"
-                                else "Geser ikon ≡ di kiri untuk atur urutan",
-                                color = if (showOrderSavedBadge) uiAccentColor else PowerAmoledColors.TextMuted,
-                                fontSize = 10.5.sp,
-                                fontWeight = if (showOrderSavedBadge) FontWeight.SemiBold else FontWeight.Normal
-                            )
-                        }
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        if (hasBuiltInPresets) {
-                            TextButton(onClick = { viewModel.deleteAllBuiltInPresets() }) {
-                                Text("Hapus Bawaan", color = PowerAmoledColors.TextSecondary, fontSize = 11.sp)
-                            }
-                        }
-                        TextButton(
-                            onClick = {
-                                showPresetSheet = false
-                                showImportPresetDialog = true
-                            }
-                        ) {
-                            Text("Impor", color = uiAccentColor, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                        TextButton(
-                            onClick = {
-                                showPresetSheet = false
-                                showSavePresetDialog = true
-                            }
-                        ) {
-                            Text("+ Simpan", color = uiAccentColor, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-
-                if (state.slidersLocked) {
-                    Text(
-                        text = "Buka kunci slider dulu untuk mengganti preset.",
-                        color = PowerAmoledColors.HeadroomWarnYellow,
-                        fontSize = 11.sp,
-                        modifier = Modifier.padding(top = 4.dp, bottom = 6.dp)
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(6.dp))
-
-                if (orderedPresets.isEmpty()) {
-                    Text(
-                        text = "Belum ada preset. Ketuk + Simpan untuk menyimpan setelan atau Impor preset dari teman.",
-                        color = PowerAmoledColors.TextSecondary,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(vertical = 14.dp)
-                    )
-                }
-
-                orderedPresets.forEach { preset ->
-                    key(preset.id) {
-                        val isCurrent = state.activePresetName.removeSuffix(" *") == preset.name
-                        val isDualAsymmetric = preset.leftChannel != preset.rightChannel
-                        val isDragging = draggedPresetId == preset.id
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .zIndex(if (isDragging) 10f else 0f)
-                                .graphicsLayer {
-                                    translationY = if (isDragging) dragOffsetY else 0f
-                                    scaleX = if (isDragging) 1.02f else 1f
-                                    scaleY = if (isDragging) 1.02f else 1f
-                                    shadowElevation = if (isDragging) 14f else 0f
-                                }
-                                .onSizeChanged { sz ->
-                                    if (sz.height > 0) itemHeightsPx[preset.id] = sz.height
-                                }
-                                .padding(vertical = 3.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(
-                                    when {
-                                        isDragging -> uiAccentColor.copy(alpha = 0.24f)
-                                        isCurrent -> uiAccentColor.copy(alpha = 0.15f)
-                                        else -> PowerAmoledColors.SurfaceDark
-                                    }
-                                )
-                                .border(
-                                    width = if (isDragging) 1.5.dp else 1.dp,
-                                    color = when {
-                                        isDragging -> uiAccentColor
-                                        isCurrent -> uiAccentColor.copy(alpha = 0.6f)
-                                        else -> PowerAmoledColors.BorderSubtle
-                                    },
-                                    shape = RoundedCornerShape(12.dp)
-                                )
-                                .clickable(enabled = !state.slidersLocked && draggedPresetId == null) {
-                                    viewModel.applyPreset(preset)
-                                    showPresetSheet = false
-                                }
-                                .padding(start = 4.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            // Dedicated drag handle for smooth vertical reordering without triggering sheet dismiss
-                            Box(
-                                modifier = Modifier
-                                    .size(width = 34.dp, height = 38.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .pointerInput(preset.id) {
-                                        detectVerticalDragGestures(
-                                            onDragStart = {
-                                                draggedPresetId = preset.id
-                                                dragOffsetY = 0f
-                                            },
-                                            onVerticalDrag = { change, dragAmount ->
-                                                change.consume()
-                                                dragOffsetY += dragAmount
-                                                val rowHeight = (itemHeightsPx[preset.id] ?: 140).toFloat().coerceAtLeast(60f)
-                                                val swapThreshold = rowHeight * 0.65f
-
-                                                while (dragOffsetY > swapThreshold) {
-                                                    val currentList = orderedPresets
-                                                    val currentIndex = currentList.indexOfFirst { it.id == preset.id }
-                                                    if (currentIndex !in 0 until currentList.lastIndex) break
-                                                    val mutable = currentList.toMutableList()
-                                                    val moved = mutable.removeAt(currentIndex)
-                                                    mutable.add(currentIndex + 1, moved)
-                                                    orderedPresets = mutable
-                                                    dragOffsetY -= rowHeight
-                                                }
-                                                while (dragOffsetY < -swapThreshold) {
-                                                    val currentList = orderedPresets
-                                                    val currentIndex = currentList.indexOfFirst { it.id == preset.id }
-                                                    if (currentIndex <= 0) break
-                                                    val mutable = currentList.toMutableList()
-                                                    val moved = mutable.removeAt(currentIndex)
-                                                    mutable.add(currentIndex - 1, moved)
-                                                    orderedPresets = mutable
-                                                    dragOffsetY += rowHeight
-                                                }
-                                            },
-                                            onDragEnd = {
-                                                val finalIds = orderedPresets.map { it.id }
-                                                pendingSavedOrderIds = finalIds
-                                                viewModel.savePresetOrder(finalIds)
-                                                draggedPresetId = null
-                                                dragOffsetY = 0f
-                                                showOrderSavedBadge = true
-                                            },
-                                            onDragCancel = {
-                                                val finalIds = orderedPresets.map { it.id }
-                                                pendingSavedOrderIds = finalIds
-                                                viewModel.savePresetOrder(finalIds)
-                                                draggedPresetId = null
-                                                dragOffsetY = 0f
-                                            }
-                                        )
-                                    },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.DragHandle,
-                                    contentDescription = "Geser Urutan",
-                                    tint = if (isDragging) uiAccentColor else PowerAmoledColors.TextMuted,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(horizontal = 4.dp)
-                            ) {
-                                Text(
-                                    text = preset.name,
-                                    color = if (state.slidersLocked) PowerAmoledColors.TextSecondary else PowerAmoledColors.TextPrimary,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = "${preset.category} • ${preset.graphicBandCount.label}" +
-                                        if (isDualAsymmetric) " • L≠R" else "",
-                                    color = if (isDualAsymmetric) leftColor else PowerAmoledColors.TextSecondary,
-                                    fontSize = 11.sp,
-                                    maxLines = 1
-                                )
-                            }
-
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .clickable {
-                                            shareTargetPreset = preset
-                                        }
-                                        .padding(6.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Share,
-                                        contentDescription = "Bagikan Preset",
-                                        tint = uiAccentColor.copy(alpha = 0.85f),
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .clickable {
-                                            pendingSavedOrderIds = null
-                                            viewModel.deletePreset(preset.id)
-                                        }
-                                        .padding(6.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Delete,
-                                        contentDescription = "Hapus Preset",
-                                        tint = PowerAmoledColors.TextMuted,
-                                        modifier = Modifier.size(19.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                Spacer(modifier = Modifier.height(20.dp))
-            }
-        }
+        )
     }
 
     // Share Preset Dialog (Copy Text / Share to Apps / Save .json File)
@@ -2295,5 +1984,595 @@ private fun AudioInfoStatusChip(
         )
     }
 }
+
+/**
+ * Top-left stereo channel selector (`L+R`, `LEFT`, `RIGHT`, `L | R`) with spring-animated
+ * variable-width sliding pill indicator and smooth per-channel accent transitions (60–120 FPS).
+ */
+@Composable
+private fun ChannelModeSlidingPillBar(
+    selectedMode: StereoChannelMode,
+    uiAccentColor: Color,
+    leftColor: Color,
+    rightColor: Color,
+    onSelectMode: (StereoChannelMode) -> Unit
+) {
+    val entries = StereoChannelMode.entries
+    val selectedIndex = entries.indexOf(selectedMode).coerceIn(0, entries.lastIndex)
+    val density = LocalDensity.current
+
+    val slotX = remember { FloatArray(entries.size) }
+    val slotW = remember { FloatArray(entries.size) }
+    var layoutVersion by remember { mutableIntStateOf(0) }
+    var pillHeightPx by remember { mutableIntStateOf(0) }
+
+    val pillXAnim = remember { Animatable(0f) }
+    val pillWAnim = remember { Animatable(0f) }
+    var hasSnapped by remember { mutableStateOf(false) }
+
+    val targetAccent = when (selectedMode) {
+        StereoChannelMode.LEFT_ONLY -> leftColor
+        StereoChannelMode.RIGHT_ONLY -> rightColor
+        else -> uiAccentColor
+    }
+    val animatedAccent by animateColorAsState(
+        targetValue = targetAccent,
+        animationSpec = tween(durationMillis = 180),
+        label = "channel_mode_pill_accent"
+    )
+
+    LaunchedEffect(selectedIndex, layoutVersion) {
+        val targetX = slotX[selectedIndex]
+        val targetW = slotW[selectedIndex]
+        if (targetW > 0f) {
+            if (!hasSnapped) {
+                pillXAnim.snapTo(targetX)
+                pillWAnim.snapTo(targetW)
+                hasSnapped = true
+            } else {
+                val spec = spring<Float>(dampingRatio = 0.78f, stiffness = 460f)
+                launch { pillXAnim.animateTo(targetX, spec) }
+                launch { pillWAnim.animateTo(targetW, spec) }
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(20.dp))
+            .background(PowerAmoledColors.SurfaceDark)
+            .border(1.dp, PowerAmoledColors.BorderSubtle, RoundedCornerShape(20.dp))
+            .padding(2.dp)
+    ) {
+        if (hasSnapped && pillHeightPx > 0 && pillWAnim.value > 0f) {
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(pillXAnim.value.roundToInt(), 0) }
+                    .size(
+                        width = with(density) { pillWAnim.value.toDp() },
+                        height = with(density) { pillHeightPx.toDp() }
+                    )
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(animatedAccent.copy(alpha = 0.21f))
+                    .border(1.dp, animatedAccent.copy(alpha = 0.50f), RoundedCornerShape(16.dp))
+            )
+        }
+
+        Row(
+            modifier = Modifier.onSizeChanged { sz ->
+                if (sz.height > 0 && sz.height != pillHeightPx) {
+                    pillHeightPx = sz.height
+                }
+            },
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            entries.forEachIndexed { index, mode ->
+                val selected = index == selectedIndex
+                val targetTextColor = when {
+                    !selected -> PowerAmoledColors.TextSecondary
+                    mode == StereoChannelMode.LEFT_ONLY -> leftColor
+                    mode == StereoChannelMode.RIGHT_ONLY -> rightColor
+                    else -> uiAccentColor
+                }
+                val textColor by animateColorAsState(
+                    targetValue = targetTextColor,
+                    animationSpec = tween(durationMillis = 160),
+                    label = "channel_mode_text_$index"
+                )
+                val interactionSource = remember { MutableInteractionSource() }
+                Box(
+                    modifier = Modifier
+                        .onGloballyPositioned { coords ->
+                            val x = coords.positionInParent().x
+                            val w = coords.size.width.toFloat()
+                            if (w > 0f && (abs(slotX[index] - x) > 0.5f || abs(slotW[index] - w) > 0.5f)) {
+                                slotX[index] = x
+                                slotW[index] = w
+                                layoutVersion++
+                            }
+                        }
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable(
+                            interactionSource = interactionSource,
+                            indication = null
+                        ) { onSelectMode(mode) }
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = mode.badge,
+                        color = textColor,
+                        fontSize = 11.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Compact spring-animated EQ Power toggle switch placed beside the Slider Lock button.
+ * Tap invokes the existing confirmation dialog; once confirmed, track color and sliding thumb
+ * transition smoothly with spring physics.
+ */
+@Composable
+private fun PowerAnimatedToggleSwitch(
+    enabled: Boolean,
+    accentColor: Color,
+    onClick: () -> Unit
+) {
+    val trackBg by animateColorAsState(
+        targetValue = if (enabled) accentColor.copy(alpha = 0.24f) else PowerAmoledColors.SurfaceDark,
+        animationSpec = tween(durationMillis = 200),
+        label = "eq_power_track_bg"
+    )
+    val trackBorder by animateColorAsState(
+        targetValue = if (enabled) accentColor.copy(alpha = 0.82f) else PowerAmoledColors.BorderSubtle,
+        animationSpec = tween(durationMillis = 200),
+        label = "eq_power_track_border"
+    )
+    val thumbColor by animateColorAsState(
+        targetValue = if (enabled) accentColor else PowerAmoledColors.TextMuted,
+        animationSpec = tween(durationMillis = 200),
+        label = "eq_power_thumb_color"
+    )
+    val thumbIconTint by animateColorAsState(
+        targetValue = if (enabled) PowerAmoledColors.BgPitchBlack else PowerAmoledColors.SurfaceCard,
+        animationSpec = tween(durationMillis = 200),
+        label = "eq_power_thumb_icon"
+    )
+    val thumbOffsetX by animateDpAsState(
+        targetValue = if (enabled) 21.dp else 3.dp,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 480f),
+        label = "eq_power_thumb_offset"
+    )
+    val interactionSource = remember { MutableInteractionSource() }
+
+    Box(
+        modifier = Modifier
+            .size(width = 42.dp, height = 24.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(trackBg)
+            .border(1.dp, trackBorder, RoundedCornerShape(12.dp))
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            ),
+        contentAlignment = Alignment.CenterStart
+    ) {
+        Box(
+            modifier = Modifier
+                .offset { IntOffset(thumbOffsetX.roundToPx(), 0) }
+                .size(18.dp)
+                .clip(CircleShape)
+                .background(thumbColor),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Default.GraphicEq,
+                contentDescription = if (enabled) "Matikan EQ" else "Aktifkan EQ",
+                tint = thumbIconTint,
+                modifier = Modifier.size(11.dp)
+            )
+        }
+    }
+}
+
+/**
+ * Floating Preset Picker Dialog styled to match [AudioInfoDialog]:
+ * rounded floating AMOLED card with drag-to-reorder handles, share/import actions, and quick delete.
+ */
+@Composable
+private fun FloatingPresetDialog(
+    presets: List<StereoPreset>,
+    activePresetName: String,
+    slidersLocked: Boolean,
+    uiAccentColor: Color,
+    leftColor: Color,
+    onDismiss: () -> Unit,
+    onSelectPreset: (StereoPreset) -> Unit,
+    onSaveOrder: (List<String>) -> Unit,
+    onSharePreset: (StereoPreset) -> Unit,
+    onDeletePreset: (String) -> Unit,
+    onDeleteAllBuiltIns: () -> Unit,
+    onImportClick: () -> Unit,
+    onSaveNewClick: () -> Unit
+) {
+    val listScrollState = rememberScrollState()
+    val hasBuiltInPresets = presets.any { it.isBuiltIn }
+
+    var orderedPresets by remember { mutableStateOf(presets) }
+    var draggedPresetId by remember { mutableStateOf<String?>(null) }
+    var dragOffsetY by remember { mutableFloatStateOf(0f) }
+    var pendingSavedOrderIds by remember { mutableStateOf<List<String>?>(null) }
+    val itemHeightsPx = remember { mutableStateMapOf<String, Int>() }
+    var showOrderSavedBadge by remember { mutableStateOf(false) }
+
+    LaunchedEffect(presets, draggedPresetId) {
+        if (draggedPresetId == null) {
+            val incomingIds = presets.map { it.id }
+            val pending = pendingSavedOrderIds
+            if (pending != null) {
+                if (incomingIds == pending || presets.size != orderedPresets.size) {
+                    orderedPresets = presets
+                    pendingSavedOrderIds = null
+                }
+            } else {
+                orderedPresets = presets
+            }
+        }
+    }
+
+    LaunchedEffect(showOrderSavedBadge) {
+        if (showOrderSavedBadge) {
+            delay(1800L)
+            showOrderSavedBadge = false
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .heightIn(max = 580.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(PowerAmoledColors.SurfaceCard)
+                .border(1.dp, uiAccentColor.copy(alpha = 0.35f), RoundedCornerShape(24.dp))
+                .padding(16.dp)
+        ) {
+            // 1. Floating Header (matching AudioInfoDialog design language)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(uiAccentColor.copy(alpha = 0.16f))
+                            .border(1.dp, uiAccentColor.copy(alpha = 0.5f), RoundedCornerShape(11.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Tune,
+                            contentDescription = null,
+                            tint = uiAccentColor,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Column {
+                        Text(
+                            text = if (slidersLocked) "Preset (Terkunci)" else "Preset Equalizer",
+                            color = PowerAmoledColors.TextPrimary,
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = when {
+                                showOrderSavedBadge -> "Urutan preset tersimpan ✓"
+                                orderedPresets.size > 1 -> "Geser ikon ≡ untuk atur urutan"
+                                else -> "${orderedPresets.size} preset tersimpan"
+                            },
+                            color = if (showOrderSavedBadge) uiAccentColor else PowerAmoledColors.TextMuted,
+                            fontSize = 10.5.sp,
+                            fontWeight = if (showOrderSavedBadge) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(PowerAmoledColors.SurfaceDark)
+                            .border(1.dp, PowerAmoledColors.BorderSubtle, RoundedCornerShape(12.dp))
+                            .clickable { onImportClick() }
+                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Impor",
+                            color = uiAccentColor,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(uiAccentColor.copy(alpha = 0.16f))
+                            .border(1.dp, uiAccentColor.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                            .clickable { onSaveNewClick() }
+                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "+ Simpan",
+                            color = uiAccentColor,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+
+            if (slidersLocked) {
+                Text(
+                    text = "Buka kunci slider dulu untuk mengganti preset.",
+                    color = PowerAmoledColors.HeadroomWarnYellow,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // 2. Scrollable Reorderable Preset List
+            Column(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .verticalScroll(listScrollState, enabled = draggedPresetId == null),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (orderedPresets.isEmpty()) {
+                    Text(
+                        text = "Belum ada preset. Ketuk + Simpan untuk menyimpan setelan atau Impor preset dari teman.",
+                        color = PowerAmoledColors.TextSecondary,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(vertical = 14.dp)
+                    )
+                }
+
+                orderedPresets.forEach { preset ->
+                    key(preset.id) {
+                        val isCurrent = activePresetName.removeSuffix(" *") == preset.name
+                        val isDualAsymmetric = preset.leftChannel != preset.rightChannel
+                        val hasLpfOrHpf = preset.leftChannel.passFilterMode != ChannelPassFilterMode.NONE ||
+                            preset.rightChannel.passFilterMode != ChannelPassFilterMode.NONE
+                        val filterSuffix = if (hasLpfOrHpf) {
+                            val lTag = if (preset.leftChannel.passFilterMode == ChannelPassFilterMode.NONE) "" else "L:${preset.leftChannel.passFilterMode.badge}"
+                            val rTag = if (preset.rightChannel.passFilterMode == ChannelPassFilterMode.NONE) "" else "R:${preset.rightChannel.passFilterMode.badge}"
+                            val joined = listOf(lTag, rTag).filter { it.isNotEmpty() }.joinToString("/")
+                            if (joined.isNotEmpty()) " • $joined" else ""
+                        } else ""
+                        val isDragging = draggedPresetId == preset.id
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .zIndex(if (isDragging) 10f else 0f)
+                                .graphicsLayer {
+                                    translationY = if (isDragging) dragOffsetY else 0f
+                                    scaleX = if (isDragging) 1.02f else 1f
+                                    scaleY = if (isDragging) 1.02f else 1f
+                                    shadowElevation = if (isDragging) 14f else 0f
+                                }
+                                .onSizeChanged { sz ->
+                                    if (sz.height > 0) itemHeightsPx[preset.id] = sz.height
+                                }
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(
+                                    when {
+                                        isDragging -> uiAccentColor.copy(alpha = 0.24f)
+                                        isCurrent -> uiAccentColor.copy(alpha = 0.15f)
+                                        else -> PowerAmoledColors.SurfaceDark
+                                    }
+                                )
+                                .border(
+                                    width = if (isDragging) 1.5.dp else 1.dp,
+                                    color = when {
+                                        isDragging -> uiAccentColor
+                                        isCurrent -> uiAccentColor.copy(alpha = 0.6f)
+                                        else -> PowerAmoledColors.BorderSubtle.copy(alpha = 0.7f)
+                                    },
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                                .clickable(enabled = !slidersLocked && draggedPresetId == null) {
+                                    onSelectPreset(preset)
+                                }
+                                .padding(start = 4.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(width = 34.dp, height = 38.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .pointerInput(preset.id) {
+                                        detectVerticalDragGestures(
+                                            onDragStart = {
+                                                draggedPresetId = preset.id
+                                                dragOffsetY = 0f
+                                            },
+                                            onVerticalDrag = { change, dragAmount ->
+                                                change.consume()
+                                                dragOffsetY += dragAmount
+                                                val rowHeight = (itemHeightsPx[preset.id] ?: 140).toFloat().coerceAtLeast(60f)
+                                                val swapThreshold = rowHeight * 0.65f
+
+                                                while (dragOffsetY > swapThreshold) {
+                                                    val currentList = orderedPresets
+                                                    val currentIndex = currentList.indexOfFirst { it.id == preset.id }
+                                                    if (currentIndex !in 0 until currentList.lastIndex) break
+                                                    val mutable = currentList.toMutableList()
+                                                    val moved = mutable.removeAt(currentIndex)
+                                                    mutable.add(currentIndex + 1, moved)
+                                                    orderedPresets = mutable
+                                                    dragOffsetY -= rowHeight
+                                                }
+                                                while (dragOffsetY < -swapThreshold) {
+                                                    val currentList = orderedPresets
+                                                    val currentIndex = currentList.indexOfFirst { it.id == preset.id }
+                                                    if (currentIndex <= 0) break
+                                                    val mutable = currentList.toMutableList()
+                                                    val moved = mutable.removeAt(currentIndex)
+                                                    mutable.add(currentIndex - 1, moved)
+                                                    orderedPresets = mutable
+                                                    dragOffsetY += rowHeight
+                                                }
+                                            },
+                                            onDragEnd = {
+                                                val finalIds = orderedPresets.map { it.id }
+                                                pendingSavedOrderIds = finalIds
+                                                onSaveOrder(finalIds)
+                                                draggedPresetId = null
+                                                dragOffsetY = 0f
+                                                showOrderSavedBadge = true
+                                            },
+                                            onDragCancel = {
+                                                val finalIds = orderedPresets.map { it.id }
+                                                pendingSavedOrderIds = finalIds
+                                                onSaveOrder(finalIds)
+                                                draggedPresetId = null
+                                                dragOffsetY = 0f
+                                            }
+                                        )
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DragHandle,
+                                    contentDescription = "Geser Urutan",
+                                    tint = if (isDragging) uiAccentColor else PowerAmoledColors.TextMuted,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 4.dp)
+                            ) {
+                                Text(
+                                    text = preset.name,
+                                    color = if (slidersLocked) PowerAmoledColors.TextSecondary else PowerAmoledColors.TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${preset.category} • ${preset.graphicBandCount.label}" +
+                                        (if (isDualAsymmetric) " • L≠R" else "") +
+                                        filterSuffix,
+                                    color = if (isDualAsymmetric) leftColor else PowerAmoledColors.TextSecondary,
+                                    fontSize = 10.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { onSharePreset(preset) }
+                                        .padding(6.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Share,
+                                        contentDescription = "Bagikan Preset",
+                                        tint = uiAccentColor.copy(alpha = 0.85f),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            pendingSavedOrderIds = null
+                                            onDeletePreset(preset.id)
+                                        }
+                                        .padding(6.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Delete,
+                                        contentDescription = "Hapus Preset",
+                                        tint = PowerAmoledColors.TextMuted,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // 3. Footer Row (matching AudioInfoDialog)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = if (hasBuiltInPresets) Arrangement.SpaceBetween else Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (hasBuiltInPresets) {
+                    TextButton(onClick = onDeleteAllBuiltIns) {
+                        Text(
+                            text = "Hapus Bawaan",
+                            color = PowerAmoledColors.TextSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+                TextButton(onClick = onDismiss) {
+                    Text(
+                        text = "Tutup",
+                        color = uiAccentColor,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp
+                    )
+                }
+            }
+        }
+    }
+}
+
 
 
