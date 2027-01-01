@@ -1,6 +1,9 @@
 package com.purestereo.eq.ui.screens
 
+import android.content.Intent
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -37,6 +40,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Speaker
 import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material3.AlertDialog
@@ -70,7 +74,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -134,6 +140,7 @@ fun EqualizerMainScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val coroutineScope = rememberCoroutineScope()
     var viewportPx by remember { mutableIntStateOf(1) }
 
@@ -142,10 +149,46 @@ fun EqualizerMainScreen(
     var showChannelFilterMenu by remember { mutableStateOf(false) }
     var showPresetSheet by remember { mutableStateOf(false) }
     var showSavePresetDialog by remember { mutableStateOf(false) }
+    var showImportPresetDialog by remember { mutableStateOf(false) }
+    var shareTargetPreset by remember { mutableStateOf<StereoPreset?>(null) }
+    var pendingExportJson by remember { mutableStateOf<String?>(null) }
     var pendingReplacePresetName by remember { mutableStateOf<String?>(null) }
     var showMasterToggleConfirmDialog by remember { mutableStateOf(false) }
     var showAudioInfoDialog by remember { mutableStateOf(false) }
     var precisionTarget by remember { mutableStateOf<PrecisionDbTarget?>(null) }
+
+    val importPresetFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        try {
+            val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+            val imported = raw?.let { viewModel.importPresetJson(it) }
+            if (imported != null) {
+                showImportPresetDialog = false
+                showPresetSheet = false
+                Toast.makeText(context, "Preset \"${imported.name}\" berhasil diimpor", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, "File preset tidak valid atau rusak", Toast.LENGTH_SHORT).show()
+            }
+        } catch (_: Throwable) {
+            Toast.makeText(context, "Gagal membaca file preset", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val exportPresetFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        val payload = pendingExportJson
+        pendingExportJson = null
+        if (uri == null || payload == null) return@rememberLauncherForActivityResult
+        try {
+            context.contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(payload) }
+            Toast.makeText(context, "File preset berhasil disimpan", Toast.LENGTH_SHORT).show()
+        } catch (_: Throwable) {
+            Toast.makeText(context, "Gagal menyimpan file preset", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     // User's 5 independent 12-color non-red palette selections
     val faderColor = PowerAmoledColors.paletteColor(state.eqFaderColorIndex)
@@ -557,12 +600,13 @@ fun EqualizerMainScreen(
 
         Spacer(modifier = Modifier.height(5.dp))
 
-        // 3. EQ Curve + Isolated 60 FPS Combined L+R RTA + Side-by-Side RTA L & RTA R
+        // 3. EQ Curve + Isolated 60 FPS Total Output Peak Meter + Combined/Split RTA
         StereoCurveOverviewBox(
             curveDataFlow = curveDataFlow,
             rtaSnapshotFlow = rtaSnapshotFlow,
             combinedRtaEnabled = state.combinedRtaEnabled,
             splitRtaEnabled = state.liveSpectrumEnabled,
+            outputPeakMeterEnabled = state.outputPeakMeterEnabled,
             curveMainColor = curveMainColor,
             leftColor = leftColor,
             rightColor = rightColor,
@@ -597,12 +641,12 @@ fun EqualizerMainScreen(
                     modifier = Modifier
                         .clip(RoundedCornerShape(20.dp))
                         .background(
-                            if (state.autoPreampHeadroom) curveMainColor.copy(alpha = 0.16f)
+                            if (state.autoPreampHeadroom) uiAccentColor.copy(alpha = 0.16f)
                             else PowerAmoledColors.SurfaceDark
                         )
                         .border(
                             1.dp,
-                            if (state.autoPreampHeadroom) curveMainColor.copy(alpha = 0.65f)
+                            if (state.autoPreampHeadroom) uiAccentColor.copy(alpha = 0.65f)
                             else PowerAmoledColors.BorderSubtle,
                             RoundedCornerShape(20.dp)
                         )
@@ -611,7 +655,7 @@ fun EqualizerMainScreen(
                 ) {
                     Text(
                         text = if (state.autoPreampHeadroom) "Auto 0dB" else "Manual",
-                        color = if (state.autoPreampHeadroom) curveMainColor else PowerAmoledColors.TextSecondary,
+                        color = if (state.autoPreampHeadroom) uiAccentColor else PowerAmoledColors.TextSecondary,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -918,14 +962,14 @@ fun EqualizerMainScreen(
             containerColor = PowerAmoledColors.SurfaceCard,
             title = {
                 Text(
-                    text = if (turningOff) "Matikan Equalizer" else "Hidupkan Equalizer",
+                    text = if (turningOff) "Matikan Equalizer" else "Aktifkan Equalizer",
                     color = PowerAmoledColors.TextPrimary,
                     fontWeight = FontWeight.Bold
                 )
             },
             text = {
                 Text(
-                    text = if (turningOff) "Apakah dimatikan?" else "Apakah dihidupkan?",
+                    text = if (turningOff) "Matikan equalizer sekarang?" else "Aktifkan equalizer sekarang?",
                     color = PowerAmoledColors.TextSecondary,
                     fontSize = 14.sp
                 )
@@ -938,7 +982,7 @@ fun EqualizerMainScreen(
                     }
                 ) {
                     Text(
-                        text = if (turningOff) "Matikan" else "Hidupkan",
+                        text = if (turningOff) "Matikan" else "Aktifkan",
                         color = if (turningOff) PowerAmoledColors.HeadroomWarnYellow else uiAccentColor,
                         fontWeight = FontWeight.Bold
                     )
@@ -970,7 +1014,7 @@ fun EqualizerMainScreen(
         )
     }
 
-    // Draggable / Reorderable Preset Picker Bottom Sheet (newest at top, persistent drag order, all deletable)
+    // Draggable / Reorderable Preset Picker Bottom Sheet (newest at top, share/import, persistent drag order, all deletable)
     if (showPresetSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         val sheetScrollState = rememberScrollState()
@@ -1021,7 +1065,7 @@ fun EqualizerMainScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = if (state.slidersLocked) "Preset (Terkunci)" else "Preset",
                             color = PowerAmoledColors.TextPrimary,
@@ -1031,18 +1075,29 @@ fun EqualizerMainScreen(
                         if (orderedPresets.size > 1) {
                             Text(
                                 text = if (showOrderSavedBadge) "Urutan preset tersimpan ✓"
-                                else "Geser ikon ≡ di kiri untuk mengatur urutan",
-                                color = if (showOrderSavedBadge) curveMainColor else PowerAmoledColors.TextMuted,
+                                else "Geser ikon ≡ di kiri untuk atur urutan",
+                                color = if (showOrderSavedBadge) uiAccentColor else PowerAmoledColors.TextMuted,
                                 fontSize = 10.5.sp,
                                 fontWeight = if (showOrderSavedBadge) FontWeight.SemiBold else FontWeight.Normal
                             )
                         }
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
                         if (hasBuiltInPresets) {
                             TextButton(onClick = { viewModel.deleteAllBuiltInPresets() }) {
-                                Text("Hapus Bawaan", color = PowerAmoledColors.TextSecondary, fontSize = 12.sp)
+                                Text("Hapus Bawaan", color = PowerAmoledColors.TextSecondary, fontSize = 11.sp)
                             }
+                        }
+                        TextButton(
+                            onClick = {
+                                showPresetSheet = false
+                                showImportPresetDialog = true
+                            }
+                        ) {
+                            Text("Impor", color = uiAccentColor, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                         }
                         TextButton(
                             onClick = {
@@ -1050,14 +1105,14 @@ fun EqualizerMainScreen(
                                 showSavePresetDialog = true
                             }
                         ) {
-                            Text("+ Simpan", color = uiAccentColor, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text("+ Simpan", color = uiAccentColor, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
 
                 if (state.slidersLocked) {
                     Text(
-                        text = "Buka ikon gembok terlebih dahulu untuk mengganti preset.",
+                        text = "Buka kunci slider dulu untuk mengganti preset.",
                         color = PowerAmoledColors.HeadroomWarnYellow,
                         fontSize = 11.sp,
                         modifier = Modifier.padding(top = 4.dp, bottom = 6.dp)
@@ -1068,7 +1123,7 @@ fun EqualizerMainScreen(
 
                 if (orderedPresets.isEmpty()) {
                     Text(
-                        text = "Belum ada preset. Ketuk + Simpan untuk menyimpan setelan Anda.",
+                        text = "Belum ada preset. Ketuk + Simpan untuk menyimpan setelan atau Impor preset dari teman.",
                         color = PowerAmoledColors.TextSecondary,
                         fontSize = 12.sp,
                         modifier = Modifier.padding(vertical = 14.dp)
@@ -1116,7 +1171,7 @@ fun EqualizerMainScreen(
                                     viewModel.applyPreset(preset)
                                     showPresetSheet = false
                                 }
-                                .padding(start = 4.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+                                .padding(start = 4.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -1207,22 +1262,44 @@ fun EqualizerMainScreen(
                                 )
                             }
 
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        pendingSavedOrderIds = null
-                                        viewModel.deletePreset(preset.id)
-                                    }
-                                    .padding(6.dp),
-                                contentAlignment = Alignment.Center
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Delete,
-                                    contentDescription = "Hapus Preset",
-                                    tint = PowerAmoledColors.TextMuted,
-                                    modifier = Modifier.size(20.dp)
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            shareTargetPreset = preset
+                                        }
+                                        .padding(6.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Share,
+                                        contentDescription = "Bagikan Preset",
+                                        tint = uiAccentColor.copy(alpha = 0.85f),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            pendingSavedOrderIds = null
+                                            viewModel.deletePreset(preset.id)
+                                        }
+                                        .padding(6.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Delete,
+                                        contentDescription = "Hapus Preset",
+                                        tint = PowerAmoledColors.TextMuted,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -1230,6 +1307,218 @@ fun EqualizerMainScreen(
                 Spacer(modifier = Modifier.height(20.dp))
             }
         }
+    }
+
+    // Share Preset Dialog (Copy Text / Share to Apps / Save .json File)
+    shareTargetPreset?.let { presetToShare ->
+        AlertDialog(
+            onDismissRequest = { shareTargetPreset = null },
+            containerColor = PowerAmoledColors.SurfaceCard,
+            title = {
+                Text(
+                    text = "Bagikan Preset",
+                    color = PowerAmoledColors.TextPrimary,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Pilih cara membagikan preset \"${presetToShare.name}\":",
+                        color = PowerAmoledColors.TextSecondary,
+                        fontSize = 12.5.sp
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(PowerAmoledColors.SurfaceDark)
+                            .border(1.dp, uiAccentColor.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                            .clickable {
+                                val jsonText = viewModel.exportPresetJson(presetToShare)
+                                clipboard.setText(AnnotatedString(jsonText))
+                                shareTargetPreset = null
+                                Toast.makeText(
+                                    context,
+                                    "Teks preset \"${presetToShare.name}\" disalin",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Column {
+                            Text("Salin Teks Preset", color = uiAccentColor, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                            Text("Salin ke clipboard untuk langsung dikirim lewat chat.", color = PowerAmoledColors.TextSecondary, fontSize = 11.sp)
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(PowerAmoledColors.SurfaceDark)
+                            .border(1.dp, PowerAmoledColors.BorderSubtle, RoundedCornerShape(10.dp))
+                            .clickable {
+                                val jsonText = viewModel.exportPresetJson(presetToShare)
+                                shareTargetPreset = null
+                                try {
+                                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_SUBJECT, "EqualizerSP Preset: ${presetToShare.name}")
+                                        putExtra(Intent.EXTRA_TEXT, jsonText)
+                                    }
+                                    context.startActivity(Intent.createChooser(sendIntent, "Bagikan Preset"))
+                                } catch (_: Throwable) {
+                                    Toast.makeText(context, "Gagal membuka menu berbagi", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Column {
+                            Text("Bagikan ke Aplikasi Lain", color = PowerAmoledColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text("Kirim langsung ke WhatsApp, Telegram, atau catatan.", color = PowerAmoledColors.TextSecondary, fontSize = 11.sp)
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(PowerAmoledColors.SurfaceDark)
+                            .border(1.dp, PowerAmoledColors.BorderSubtle, RoundedCornerShape(10.dp))
+                            .clickable {
+                                val jsonText = viewModel.exportPresetJson(presetToShare)
+                                val safeFile = presetToShare.name
+                                    .replace(Regex("[^a-zA-Z0-9._-]+"), "_")
+                                    .trim('_')
+                                    .ifBlank { "EqualizerSP_Preset" }
+                                pendingExportJson = jsonText
+                                shareTargetPreset = null
+                                exportPresetFileLauncher.launch("$safeFile.json")
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Column {
+                            Text("Simpan sebagai File (.json)", color = PowerAmoledColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text("Simpan ke penyimpanan HP agar mudah dibagikan ulang.", color = PowerAmoledColors.TextSecondary, fontSize = 11.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { shareTargetPreset = null }) {
+                    Text("Tutup", color = PowerAmoledColors.TextSecondary)
+                }
+            }
+        )
+    }
+
+    // Import Preset Dialog (Paste Text/Clipboard or Pick .json File)
+    if (showImportPresetDialog) {
+        var importText by remember { mutableStateOf("") }
+        var importError by remember { mutableStateOf<String?>(null) }
+
+        AlertDialog(
+            onDismissRequest = { showImportPresetDialog = false },
+            containerColor = PowerAmoledColors.SurfaceCard,
+            title = {
+                Text(
+                    text = "Impor Preset",
+                    color = PowerAmoledColors.TextPrimary,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Tempel teks preset dari teman atau pilih file preset (.json).",
+                        color = PowerAmoledColors.TextSecondary,
+                        fontSize = 12.sp
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(PowerAmoledColors.SurfaceDark)
+                                .border(1.dp, uiAccentColor.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
+                                .clickable {
+                                    val clipText = clipboard.getText()?.text.orEmpty()
+                                    if (clipText.isNotBlank()) {
+                                        importText = clipText
+                                        importError = null
+                                    } else {
+                                        importError = "Clipboard kosong."
+                                    }
+                                }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("Tempel Clipboard", color = uiAccentColor, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(PowerAmoledColors.SurfaceDark)
+                                .border(1.dp, PowerAmoledColors.BorderSubtle, RoundedCornerShape(10.dp))
+                                .clickable {
+                                    importPresetFileLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                                }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("Pilih File (.json)", color = PowerAmoledColors.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = importText,
+                        onValueChange = {
+                            importText = it
+                            importError = null
+                        },
+                        label = { Text("Teks Preset (JSON)") },
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    importError?.let { err ->
+                        Text(
+                            text = err,
+                            color = PowerAmoledColors.ClipRed,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val imported = viewModel.importPresetJson(importText)
+                        if (imported != null) {
+                            showImportPresetDialog = false
+                            Toast.makeText(
+                                context,
+                                "Preset \"${imported.name}\" berhasil diimpor",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            importError = "Format teks preset tidak valid."
+                        }
+                    }
+                ) {
+                    Text("Impor", color = uiAccentColor, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showImportPresetDialog = false }) {
+                    Text("Batal", color = PowerAmoledColors.TextSecondary)
+                }
+            }
+        )
     }
 
     // Save Preset Dialog with Duplicate Name Detection
@@ -1278,14 +1567,14 @@ fun EqualizerMainScreen(
             containerColor = PowerAmoledColors.SurfaceCard,
             title = {
                 Text(
-                    text = "Preset Sudah Tersedia",
+                    text = "Preset Sudah Ada",
                     color = PowerAmoledColors.TextPrimary,
                     fontWeight = FontWeight.Bold
                 )
             },
             text = {
                 Text(
-                    text = "Preset \"$duplicateName\" sudah tersedia, replace?",
+                    text = "Preset \"$duplicateName\" sudah ada. Timpa dengan setelan terbaru?",
                     color = PowerAmoledColors.TextSecondary,
                     fontSize = 13.sp
                 )
@@ -1297,7 +1586,7 @@ fun EqualizerMainScreen(
                         pendingReplacePresetName = null
                     }
                 ) {
-                    Text("Replace", color = uiAccentColor, fontWeight = FontWeight.Bold)
+                    Text("Timpa", color = uiAccentColor, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
@@ -1539,14 +1828,14 @@ private fun AudioInfoDialog(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(
-                                        if (state.masterEnabled) curveMainColor.copy(alpha = 0.18f)
+                                        if (state.masterEnabled) uiAccentColor.copy(alpha = 0.18f)
                                         else PowerAmoledColors.SurfaceDark
                                     )
                                     .padding(horizontal = 6.dp, vertical = 1.dp)
                             ) {
                                 Text(
                                     text = if (state.masterEnabled) "EQ AKTIF" else "EQ NONAKTIF",
-                                    color = if (state.masterEnabled) curveMainColor else PowerAmoledColors.TextMuted,
+                                    color = if (state.masterEnabled) uiAccentColor else PowerAmoledColors.TextMuted,
                                     fontSize = 9.5.sp,
                                     fontWeight = FontWeight.ExtraBold
                                 )
@@ -1615,7 +1904,7 @@ private fun AudioInfoDialog(
                                 modifier = Modifier.size(14.dp)
                             )
                             Text(
-                                text = "OUTPUT DEVICE",
+                                text = "PERANGKAT OUTPUT",
                                 color = PowerAmoledColors.TextMuted,
                                 fontSize = 9.5.sp,
                                 fontWeight = FontWeight.Bold
@@ -1657,7 +1946,7 @@ private fun AudioInfoDialog(
                         )
                         Text(
                             text = srKhzText,
-                            color = curveMainColor,
+                            color = uiAccentColor,
                             fontSize = 16.sp,
                             fontWeight = FontWeight.ExtraBold
                         )
@@ -1670,6 +1959,20 @@ private fun AudioInfoDialog(
                 }
 
                 // Row B: Core Equalizer & Preamp Spec Card
+                val leftFilterMode = state.leftChannel.passFilterMode
+                val rightFilterMode = state.rightChannel.passFilterMode
+                val hasChannelFilter = leftFilterMode != ChannelPassFilterMode.NONE ||
+                    rightFilterMode != ChannelPassFilterMode.NONE
+                val channelFilterText = when {
+                    !hasChannelFilter -> "Nonaktif"
+                    leftFilterMode == rightFilterMode -> "L & R • ${leftFilterMode.label}"
+                    else -> {
+                        val lTag = if (leftFilterMode == ChannelPassFilterMode.NONE) "Normal" else leftFilterMode.badge
+                        val rTag = if (rightFilterMode == ChannelPassFilterMode.NONE) "Normal" else rightFilterMode.badge
+                        "L: $lTag • R: $rTag"
+                    }
+                }
+
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1703,9 +2006,14 @@ private fun AudioInfoDialog(
                         value = "${state.channelMode.badge} (${if (state.isChannelsIdentical) "L=R" else "L≠R"}) • ${state.eqScalePercent}%"
                     )
                     AudioInfoMetricRow(
+                        label = "Filter Jalur",
+                        value = channelFilterText,
+                        valueColor = if (hasChannelFilter) uiAccentColor else PowerAmoledColors.TextSecondary
+                    )
+                    AudioInfoMetricRow(
                         label = "Filter Sub-Sonic",
                         value = if (state.subsonicEnabled) "${state.subsonicFreqHz} Hz • 24 dB/okt" else "Nonaktif",
-                        valueColor = if (state.subsonicEnabled) curveMainColor else PowerAmoledColors.TextSecondary
+                        valueColor = if (state.subsonicEnabled) uiAccentColor else PowerAmoledColors.TextSecondary
                     )
                     AudioInfoMetricRow(
                         label = "Peak EQ",
@@ -1728,7 +2036,7 @@ private fun AudioInfoDialog(
                         title = "BASS",
                         primary = bassPrimaryText,
                         secondary = "${state.leftChannel.bassFreqHz.roundToInt()}Hz • $bassPct%",
-                        accent = curveMainColor,
+                        accent = uiAccentColor,
                         modifier = Modifier.weight(1f)
                     )
                     AudioInfoMiniCard(
@@ -1755,13 +2063,13 @@ private fun AudioInfoDialog(
                     AudioInfoStatusChip(
                         label = "Compressor",
                         status = "Nonaktif",
-                        statusColor = curveMainColor,
+                        statusColor = uiAccentColor,
                         modifier = Modifier.weight(1f)
                     )
                     AudioInfoStatusChip(
                         label = "Limiter",
                         status = if (state.safetyCeilingLimiter) "Aktif" else "Nonaktif",
-                        statusColor = if (state.safetyCeilingLimiter) PowerAmoledColors.HeadroomWarnYellow else curveMainColor,
+                        statusColor = if (state.safetyCeilingLimiter) PowerAmoledColors.HeadroomWarnYellow else uiAccentColor,
                         modifier = Modifier.weight(1f)
                     )
                     AudioInfoStatusChip(
@@ -1802,7 +2110,7 @@ private fun AudioInfoDialog(
                                 else -> "Global"
                             },
                             color = if ((pureGlobalActive && telemetry.globalMixAttached) || (!pureGlobalActive && telemetry.adbDumpGranted)) {
-                                curveMainColor
+                                uiAccentColor
                             } else PowerAmoledColors.TextSecondary,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold
@@ -1827,7 +2135,7 @@ private fun AudioInfoDialog(
                             if (telemetry.globalMixAttached) {
                                 Text(
                                     text = "Global • $srKhzText",
-                                    color = curveMainColor,
+                                    color = uiAccentColor,
                                     fontSize = 10.5.sp,
                                     fontWeight = FontWeight.Medium
                                 )
@@ -1862,7 +2170,7 @@ private fun AudioInfoDialog(
                                 )
                                 Text(
                                     text = "#${s.sessionId} • $sSr",
-                                    color = curveMainColor,
+                                    color = uiAccentColor,
                                     fontSize = 10.5.sp,
                                     fontWeight = FontWeight.Medium
                                 )

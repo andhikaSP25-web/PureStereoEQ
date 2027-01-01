@@ -783,6 +783,192 @@ class BiquadDspAndAutoEqTest {
         assertTrue("Left LPF should peak in low band (<=200 Hz), got ${specL.peakFreqHz}", specL.peakFreqHz <= 200.0)
         assertTrue("Right HPF should peak in mid-high band (>=250 Hz), got ${specR.peakFreqHz}", specR.peakFreqHz >= 250.0)
     }
+
+    @Test
+    fun freshInstallDefaultsAndBuiltInPresetsMatchUserSpec() {
+        val def = com.purestereo.eq.model.StereoEqState()
+        assertTrue(!def.masterEnabled)
+        assertTrue(!def.globalMixFallback)
+        assertTrue(def.adbDumpTrackingEnabled)
+        assertEquals(GraphicBandCount.BANDS_15, def.graphicBandCount)
+        assertEquals(15, def.leftChannel.graphicBands.size)
+        assertEquals(15, def.rightChannel.graphicBands.size)
+        assertEquals(com.purestereo.eq.model.StereoChannelMode.LINKED, def.channelMode)
+        assertEquals("Flat", def.activePresetName)
+        assertEquals(EqTopology.CASCADE, def.eqTopology)
+        assertEquals(100, def.eqScalePercent)
+        assertEquals(1.0, def.smoothnessQMultiplier, 0.001)
+        assertTrue(!def.subsonicEnabled)
+        assertTrue(!def.combinedRtaEnabled)
+        assertTrue(!def.liveSpectrumEnabled)
+        assertTrue(def.outputPeakMeterEnabled)
+        assertTrue(!def.autoDevicePresetEnabled)
+        assertEquals(StageResolutionMode.SINGLE_32, def.stageResolutionMode)
+        assertTrue(!def.dualStageStaggeredEq)
+        assertEquals(com.purestereo.eq.model.FftBlockSize.FAST_2048, def.fftBlockSize)
+        assertTrue(!def.autoPreampHeadroom)
+        assertTrue(!def.slidersLocked)
+        assertTrue(!def.safetyCeilingLimiter)
+        assertEquals(15.0, def.maxGainRangeDb, 0.001)
+        assertTrue(!def.startOnBoot)
+        assertTrue(!def.keepScreenOn)
+
+        // Exact 5 default palette indices and human-readable Indonesian names
+        val palette = com.purestereo.eq.ui.theme.PowerAmoledColors.Palette36
+        assertEquals(0, def.eqFaderColorIndex)
+        assertEquals(1, def.leftChannelColorIndex)
+        assertEquals(11, def.rightChannelColorIndex)
+        assertEquals(9, def.curveAndMainRtaColorIndex)
+        assertEquals(24, def.uiAccentColorIndex)
+        assertEquals("Biru Muda", palette[def.eqFaderColorIndex].name)
+        assertEquals("Biru", palette[def.leftChannelColorIndex].name)
+        assertEquals("Putih", palette[def.rightChannelColorIndex].name)
+        assertEquals("Kuning", palette[def.curveAndMainRtaColorIndex].name)
+        assertEquals("Biru Langit", palette[def.uiAccentColorIndex].name)
+
+        // All built-in presets must be synchronized to 15-band ISO frequencies
+        val iso15 = GraphicBandCount.BANDS_15.frequencies()
+        assertTrue(com.purestereo.eq.data.BuiltInPresets.all.isNotEmpty())
+        for (preset in com.purestereo.eq.data.BuiltInPresets.all) {
+            assertEquals("Built-in '${preset.name}' must be BANDS_15", GraphicBandCount.BANDS_15, preset.graphicBandCount)
+            assertEquals(15, preset.leftChannel.graphicBands.size)
+            assertEquals(15, preset.rightChannel.graphicBands.size)
+            assertEquals(iso15, preset.leftChannel.graphicBands.map { it.frequencyHz })
+            assertEquals(iso15, preset.rightChannel.graphicBands.map { it.frequencyHz })
+        }
+    }
+
+    @Test
+    fun broadbandTotalOutputPeakMeterTracksParsevalSumAndClipThreshold() {
+        val binCount = 64
+        val rawBinsFlat = FloatArray(binCount) { -96.0f }
+        rawBinsFlat[8] = -12.0f
+        rawBinsFlat[16] = -12.0f
+        val zeroGains = FloatArray(binCount) { 0.0f }
+
+        // 1. Flat 0 dB EQ preserves exact hardware broadband waveform peak (-8.5 dBFS)
+        val flatPeak = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.computeBroadbandPostEqPeakDbfs(
+            rawBroadbandPeakDbfs = -8.5f,
+            rawBinsDb = rawBinsFlat,
+            binGainOffsetDb = zeroGains,
+            binCount = binCount,
+            maxSingleBinPostEqDb = -12.0f,
+            channelMuted = false
+        )
+        assertEquals(-8.5f, flatPeak, 0.05f)
+
+        // 2. Single sine -6.0 dBFS with +6.0 dB boost hits exact 0.0 dBFS (no clip)
+        val sineBins = FloatArray(binCount) { -96.0f }.apply { this[10] = -6.0f }
+        val boost6 = FloatArray(binCount) { 6.0f }
+        val sineZero = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.computeBroadbandPostEqPeakDbfs(
+            rawBroadbandPeakDbfs = -6.0f,
+            rawBinsDb = sineBins,
+            binGainOffsetDb = boost6,
+            binCount = binCount,
+            maxSingleBinPostEqDb = 0.0f,
+            channelMuted = false
+        )
+        assertEquals(0.0f, sineZero, 0.05f)
+        assertTrue(sineZero <= 0.05f)
+
+        // 3. Multi-tone broadband clip: 2 tones at -6 dBFS each -> waveform peak 0.0 dBFS; +3 dB boost -> +3.0 dBFS clip
+        //    even though every single FFT bin is still only -3.0 dBFS!
+        val dualToneBins = FloatArray(binCount) { -96.0f }.apply {
+            this[6] = -6.0f
+            this[22] = -6.0f
+        }
+        val boost3 = FloatArray(binCount) { 3.0f }
+        val broadbandClip = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.computeBroadbandPostEqPeakDbfs(
+            rawBroadbandPeakDbfs = 0.0f,
+            rawBinsDb = dualToneBins,
+            binGainOffsetDb = boost3,
+            binCount = binCount,
+            maxSingleBinPostEqDb = -3.0f,
+            channelMuted = false
+        )
+        assertEquals(3.0f, broadbandClip, 0.05f)
+        assertTrue("Expected broadband clip > 0.05 dBFS, got $broadbandClip", broadbandClip > 0.05f)
+
+        // 4. Narrow single-bin peak floor guarantees broadband meter never under-reads an individual bin
+        val narrowPeak = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.computeBroadbandPostEqPeakDbfs(
+            rawBroadbandPeakDbfs = -10.0f,
+            rawBinsDb = dualToneBins,
+            binGainOffsetDb = zeroGains,
+            binCount = binCount,
+            maxSingleBinPostEqDb = 2.5f,
+            channelMuted = false
+        )
+        assertEquals(2.5f, narrowPeak, 0.05f)
+
+        // 5. Muted channel and silence return -96.0 dBFS
+        val mutedPeak = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.computeBroadbandPostEqPeakDbfs(
+            rawBroadbandPeakDbfs = 0.0f,
+            rawBinsDb = dualToneBins,
+            binGainOffsetDb = boost6,
+            binCount = binCount,
+            maxSingleBinPostEqDb = 0.0f,
+            channelMuted = true
+        )
+        assertEquals(-96.0f, mutedPeak, 0.01f)
+
+        val silencePeak = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.computeBroadbandPostEqPeakDbfs(
+            rawBroadbandPeakDbfs = -96.0f,
+            rawBinsDb = FloatArray(binCount) { -96.0f },
+            binGainOffsetDb = boost6,
+            binCount = binCount,
+            maxSingleBinPostEqDb = -96.0f,
+            channelMuted = false
+        )
+        assertEquals(-96.0f, silencePeak, 0.01f)
+    }
+
+    @Test
+    fun presetJsonRoundTripPreservesDualChannelAndPassFilterMetadata() {
+        val left = ChannelProfile(
+            preampDb = -4.5,
+            trimDb = -1.5,
+            bassToneDb = 3.0,
+            passFilterMode = com.purestereo.eq.model.ChannelPassFilterMode.LOW_PASS,
+            graphicBands = ChannelProfile.createDefaultGraphicBands(GraphicBandCount.BANDS_15)
+        ).withPassFilterApplied(com.purestereo.eq.model.ChannelPassFilterMode.LOW_PASS, -15.0)
+
+        val right = ChannelProfile(
+            preampDb = -4.5,
+            trimDb = 0.0,
+            bassToneDb = 0.0,
+            passFilterMode = com.purestereo.eq.model.ChannelPassFilterMode.HIGH_PASS,
+            graphicBands = ChannelProfile.createDefaultGraphicBands(GraphicBandCount.BANDS_15)
+        ).withPassFilterApplied(com.purestereo.eq.model.ChannelPassFilterMode.HIGH_PASS, -15.0)
+
+        val preset = com.purestereo.eq.model.StereoPreset(
+            id = "custom_test_1",
+            name = "2-Way Crossover",
+            category = "Dual L/R Custom",
+            isBuiltIn = false,
+            eqMode = EqMode.GRAPHIC,
+            graphicBandCount = GraphicBandCount.BANDS_15,
+            leftChannel = left,
+            rightChannel = right,
+            smoothnessQMultiplier = 1.0
+        )
+
+        val jsonCodec = kotlinx.serialization.json.Json {
+            ignoreUnknownKeys = true
+            encodeDefaults = true
+        }
+        val encoded = jsonCodec.encodeToString(com.purestereo.eq.model.StereoPreset.serializer(), preset)
+        val decoded = jsonCodec.decodeFromString(com.purestereo.eq.model.StereoPreset.serializer(), encoded)
+        assertEquals(preset, decoded)
+
+        var invalidRejected = false
+        try {
+            jsonCodec.decodeFromString(com.purestereo.eq.model.StereoPreset.serializer(), "{}")
+        } catch (_: Throwable) {
+            invalidRejected = true
+        }
+        assertTrue("Empty JSON object must be rejected as invalid StereoPreset", invalidRejected)
+    }
 }
+
 
 

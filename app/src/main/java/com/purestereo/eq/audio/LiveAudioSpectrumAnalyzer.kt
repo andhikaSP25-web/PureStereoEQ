@@ -59,7 +59,16 @@ data class LiveRtaSnapshot(
     val rightPeakFreqHz: Double = 0.0,
     val rightPeakDbfs: Float = -96.0f,
     val isRightClipping: Boolean = false,
-    val isRightMuted: Boolean = false
+    val isRightMuted: Boolean = false,
+    /** Broadband post-EQ Total Output Peak Meter (all frequencies summed, -60 .. 0 dBFS) */
+    val outputTotalNormLeft: Float = 0f,
+    val outputTotalPeakHoldNormLeft: Float = 0f,
+    val outputTotalDbfsLeft: Float = -96.0f,
+    val isOutputTotalClippingLeft: Boolean = false,
+    val outputTotalNormRight: Float = 0f,
+    val outputTotalPeakHoldNormRight: Float = 0f,
+    val outputTotalDbfsRight: Float = -96.0f,
+    val isOutputTotalClippingRight: Boolean = false
 )
 
 /**
@@ -282,6 +291,13 @@ class LiveAudioSpectrumAnalyzer(
         var heldPeakFreqL = 0.0
         var heldPeakDbR = -96.0f
         var heldPeakFreqR = 0.0
+        var lastRawBroadbandPeakDbfs = -96.0f
+        var smoothedTotalL = 0f
+        var peakHoldTotalL = 0f
+        var heldTotalDbL = -96.0f
+        var smoothedTotalR = 0f
+        var peakHoldTotalR = 0f
+        var heldTotalDbR = -96.0f
         var wasIdleSilent = false
 
         _snapshot.value = _snapshot.value.copy(
@@ -302,6 +318,10 @@ class LiveAudioSpectrumAnalyzer(
                         heldPeakFreqL = 0.0
                         heldPeakDbR = -96.0f
                         heldPeakFreqR = 0.0
+                        peakHoldTotalL = 0f
+                        heldTotalDbL = -96.0f
+                        peakHoldTotalR = 0f
+                        heldTotalDbR = -96.0f
                         wasIdleSilent = false
                     }
 
@@ -351,7 +371,11 @@ class LiveAudioSpectrumAnalyzer(
                             if (maxAbsInt == 0) {
                                 validRingSamples = 0
                                 rawLinearBinsDb.fill(-74.0f)
+                                lastRawBroadbandPeakDbfs = if (hasHwPeak) hwPeakDbfs else -96.0f
                             } else {
+                                val wavePeakDbfs = (20.0 * log10(maxAbsInt / 127.5)).toFloat().coerceIn(-74.0f, 0.0f)
+                                lastRawBroadbandPeakDbfs = if (hasHwPeak) hwPeakDbfs else wavePeakDbfs
+
                                 val isContiguous = validRingSamples > 0 && dtFlip <= expectedBlockMs * 1.65
                                 if (isContiguous && captureSize < FFT_SIZE) {
                                     val keep = min(validRingSamples, FFT_SIZE - captureSize)
@@ -427,6 +451,7 @@ class LiveAudioSpectrumAnalyzer(
                                 }
                             }
                         }
+                        lastRawBroadbandPeakDbfs = if (hasHwPeak) hwPeakDbfs else maxRawBinDb
                         spectrumUpdated = true
                     }
 
@@ -775,7 +800,73 @@ class LiveAudioSpectrumAnalyzer(
                         val showSignalR = !muteR && heldPeakFreqR > 0.0 && heldPeakDbR > -72.0f
                         val isClipL = anySignalL && anyClipL
                         val isClipR = anySignalR && anyClipR
-                        val currentlyIdle = !anySignalL && !anySignalR && !anyVisibleBars && !showSignalL && !showSignalR
+
+                        // Broadband post-EQ Total Output Peak (Parseval energy-weighted shift on hardware mPeak)
+                        val frameTotalDbL = computeBroadbandPostEqPeakDbfs(
+                            rawBroadbandPeakDbfs = lastRawBroadbandPeakDbfs,
+                            rawBinsDb = rawLinearBinsDb,
+                            binGainOffsetDb = if (has240Curves) binEffGainL else ZERO_BINS_2048,
+                            binCount = activeBinCount,
+                            maxSingleBinPostEqDb = if (anySignalL) frameMaxDbL else -96.0f,
+                            channelMuted = muteL
+                        )
+                        val frameTotalDbR = if (has240Curves && curCurveL240 === curCurveR240 && muteL == muteR) {
+                            frameTotalDbL
+                        } else {
+                            computeBroadbandPostEqPeakDbfs(
+                                rawBroadbandPeakDbfs = lastRawBroadbandPeakDbfs,
+                                rawBinsDb = rawLinearBinsDb,
+                                binGainOffsetDb = if (has240Curves) binEffGainR else ZERO_BINS_2048,
+                                binCount = activeBinCount,
+                                maxSingleBinPostEqDb = if (anySignalR) frameMaxDbR else -96.0f,
+                                channelMuted = muteR
+                            )
+                        }
+
+                        val totalNormTargetL = if (muteL || frameTotalDbL <= -60.0f) 0f
+                        else ((frameTotalDbL.coerceIn(-TOTAL_METER_FLOOR_DB, 0.0f) + TOTAL_METER_FLOOR_DB) / TOTAL_METER_FLOOR_DB).coerceIn(0f, 1f)
+                        val totalNormTargetR = if (muteR || frameTotalDbR <= -60.0f) 0f
+                        else ((frameTotalDbR.coerceIn(-TOTAL_METER_FLOOR_DB, 0.0f) + TOTAL_METER_FLOOR_DB) / TOTAL_METER_FLOOR_DB).coerceIn(0f, 1f)
+
+                        smoothedTotalL = if (totalNormTargetL >= smoothedTotalL) {
+                            smoothedTotalL + (totalNormTargetL - smoothedTotalL) * 0.55f
+                        } else {
+                            max(0f, smoothedTotalL - 0.026f)
+                        }
+                        peakHoldTotalL = if (smoothedTotalL >= peakHoldTotalL) smoothedTotalL else max(smoothedTotalL, peakHoldTotalL - 0.005f)
+
+                        smoothedTotalR = if (totalNormTargetR >= smoothedTotalR) {
+                            smoothedTotalR + (totalNormTargetR - smoothedTotalR) * 0.55f
+                        } else {
+                            max(0f, smoothedTotalR - 0.026f)
+                        }
+                        peakHoldTotalR = if (smoothedTotalR >= peakHoldTotalR) smoothedTotalR else max(smoothedTotalR, peakHoldTotalR - 0.005f)
+
+                        if (muteL) {
+                            heldTotalDbL = -96.0f
+                        } else if (frameTotalDbL > -70.0f && frameTotalDbL >= heldTotalDbL - 0.25f) {
+                            heldTotalDbL = frameTotalDbL
+                        } else {
+                            heldTotalDbL = max(-96.0f, heldTotalDbL - 0.25f)
+                            if (heldTotalDbL <= -70.0f) heldTotalDbL = -96.0f
+                        }
+
+                        if (muteR) {
+                            heldTotalDbR = -96.0f
+                        } else if (frameTotalDbR > -70.0f && frameTotalDbR >= heldTotalDbR - 0.25f) {
+                            heldTotalDbR = frameTotalDbR
+                        } else {
+                            heldTotalDbR = max(-96.0f, heldTotalDbR - 0.25f)
+                            if (heldTotalDbR <= -70.0f) heldTotalDbR = -96.0f
+                        }
+
+                        val isTotalClipL = !muteL && (frameTotalDbL > 0.05f || isClipL)
+                        val isTotalClipR = !muteR && (frameTotalDbR > 0.05f || isClipR)
+                        val anyTotalVisible = peakHoldTotalL > 0.001f || peakHoldTotalR > 0.001f ||
+                            heldTotalDbL > -70.0f || heldTotalDbR > -70.0f
+
+                        val currentlyIdle = !anySignalL && !anySignalR && !anyVisibleBars &&
+                            !showSignalL && !showSignalR && !anyTotalVisible
 
                         isSilentRest = currentlyIdle && wasIdleSilent
                         if (!isSilentRest || _snapshot.value.isLeftMuted != muteL || _snapshot.value.isRightMuted != muteR) {
@@ -801,7 +892,15 @@ class LiveAudioSpectrumAnalyzer(
                                 rightPeakFreqHz = if (showSignalR) heldPeakFreqR else 0.0,
                                 rightPeakDbfs = if (showSignalR) heldPeakDbR.coerceIn(-96.0f, 12.0f) else -96.0f,
                                 isRightClipping = isClipR,
-                                isRightMuted = muteR
+                                isRightMuted = muteR,
+                                outputTotalNormLeft = if (muteL) 0f else smoothedTotalL,
+                                outputTotalPeakHoldNormLeft = if (muteL) 0f else peakHoldTotalL,
+                                outputTotalDbfsLeft = if (!muteL && heldTotalDbL > -70.0f) heldTotalDbL.coerceIn(-96.0f, 18.0f) else -96.0f,
+                                isOutputTotalClippingLeft = isTotalClipL,
+                                outputTotalNormRight = if (muteR) 0f else smoothedTotalR,
+                                outputTotalPeakHoldNormRight = if (muteR) 0f else peakHoldTotalR,
+                                outputTotalDbfsRight = if (!muteR && heldTotalDbR > -70.0f) heldTotalDbR.coerceIn(-96.0f, 18.0f) else -96.0f,
+                                isOutputTotalClippingRight = isTotalClipR
                             )
                         }
                     }
@@ -883,11 +982,13 @@ class LiveAudioSpectrumAnalyzer(
         const val FFT_BIN_COUNT = FFT_SIZE / 2
         const val AOSP_FFT_FULL_SCALE = 128.0
         const val RTA_FLOOR_DB = 66.0f
+        const val TOTAL_METER_FLOOR_DB = 60.0f
         private const val NO_SIGNAL_SENTINEL_DB = -999.0f
 
         private val ZERO_32 = FloatArray(SPLIT_BAR_COUNT)
         private val ZERO_64 = FloatArray(COMBINED_BAR_COUNT)
         private val ZERO_240 = FloatArray(CURVE_240_COUNT)
+        private val ZERO_BINS_2048 = FloatArray(FFT_BIN_COUNT)
 
         /** Precomputed canonical 20 Hz – 20 kHz logarithmic RTA bar center tables (zero drag allocations). */
         val SPLIT_CENTERS_HZ: DoubleArray = computeBarCentersHz(SPLIT_BAR_COUNT)
@@ -1366,6 +1467,51 @@ class LiveAudioSpectrumAnalyzer(
             val dL = if (leftMuted) -120.0f else (gainLeftDb - mixDb).coerceIn(-60.0f, 6.02f)
             val dR = if (rightMuted) -120.0f else (gainRightDb - mixDb).coerceIn(-60.0f, 6.02f)
             return dL to dR
+        }
+
+        /**
+         * Estimates broadband post-EQ total output peak (dBFS) across all active FFT bins:
+         * Applies Parseval spectral energy weighting `10 * log10(Σ P_raw[k] * 10^(gain[k]/10) / Σ P_raw[k])`
+         * onto the hardware broadband waveform peak [rawBroadbandPeakDbfs], floored by [maxSingleBinPostEqDb]
+         * so narrow high-Q boosts never under-read below any single RTA bin.
+         */
+        internal fun computeBroadbandPostEqPeakDbfs(
+            rawBroadbandPeakDbfs: Float,
+            rawBinsDb: FloatArray,
+            binGainOffsetDb: FloatArray,
+            binCount: Int,
+            maxSingleBinPostEqDb: Float,
+            channelMuted: Boolean
+        ): Float {
+            if (channelMuted) return -96.0f
+            val hasWaveSignal = rawBroadbandPeakDbfs > -70.0f
+            val hasBinSignal = maxSingleBinPostEqDb > -72.0f
+            if (!hasWaveSignal && !hasBinSignal) return -96.0f
+
+            val safeCount = min(binCount, min(rawBinsDb.size, binGainOffsetDb.size))
+            var sumRawPower = 0.0
+            var sumPostPower = 0.0
+            for (k in 1 until safeCount) {
+                val rawDb = rawBinsDb[k]
+                if (rawDb <= -70.0f) continue
+                val gDb = binGainOffsetDb[k].toDouble().coerceIn(-96.0, 36.0)
+                val pRaw = 10.0.pow(rawDb.toDouble().coerceIn(-74.0, 0.0) / 10.0)
+                val pPost = pRaw * 10.0.pow(gDb / 10.0)
+                sumRawPower += pRaw
+                sumPostPower += pPost
+            }
+
+            val broadbandDb = if (hasWaveSignal && sumRawPower > 1e-12) {
+                val deltaDb = 10.0 * log10(max(sumPostPower, 1e-15) / sumRawPower)
+                (rawBroadbandPeakDbfs.coerceAtMost(0.0f) + deltaDb.toFloat()).coerceIn(-96.0f, 18.0f)
+            } else if (hasWaveSignal) {
+                rawBroadbandPeakDbfs.coerceIn(-96.0f, 0.0f)
+            } else {
+                -96.0f
+            }
+
+            val peakEstimate = if (hasBinSignal) max(broadbandDb, maxSingleBinPostEqDb) else broadbandDb
+            return peakEstimate.coerceIn(-96.0f, 18.0f)
         }
     }
 }

@@ -636,6 +636,10 @@ class EqRepository(
         commitState { it.copy(liveSpectrumEnabled = enabled) }
     }
 
+    fun setOutputPeakMeterEnabled(enabled: Boolean) {
+        commitState { it.copy(outputPeakMeterEnabled = enabled) }
+    }
+
     fun setSlidersLocked(locked: Boolean) {
         commitState { it.copy(slidersLocked = locked) }
     }
@@ -683,13 +687,25 @@ class EqRepository(
     fun resetThemeColors() {
         commitState {
             it.copy(
-                eqFaderColorIndex = 6,
-                leftChannelColorIndex = 0,
-                rightChannelColorIndex = 10,
-                curveAndMainRtaColorIndex = 5,
-                uiAccentColorIndex = 0
+                eqFaderColorIndex = StereoEqState.DEFAULT_FADER_COLOR_INDEX,
+                leftChannelColorIndex = StereoEqState.DEFAULT_LEFT_COLOR_INDEX,
+                rightChannelColorIndex = StereoEqState.DEFAULT_RIGHT_COLOR_INDEX,
+                curveAndMainRtaColorIndex = StereoEqState.DEFAULT_CURVE_COLOR_INDEX,
+                uiAccentColorIndex = StereoEqState.DEFAULT_UI_ACCENT_COLOR_INDEX
             )
         }
+    }
+
+    /**
+     * Restores all app settings, audio quality options, and theme colors back to fresh-install
+     * defaults without deleting any saved user presets.
+     */
+    fun resetAppSettingsToDefaults() {
+        hasUserCommitted.set(true)
+        val defaults = StereoEqState()
+        _state.value = defaults
+        engine.updateState(defaults, immediate = true)
+        schedulePersist(defaults)
     }
 
     fun setAdbDumpTrackingEnabled(enabled: Boolean) {
@@ -1191,26 +1207,80 @@ class EqRepository(
         return parsed.summary
     }
 
+    fun exportPresetJson(preset: StereoPreset): String {
+        val clean = preset.copy(
+            isBuiltIn = false,
+            leftChannel = sanitizeProfile(preset.leftChannel),
+            rightChannel = sanitizeProfile(preset.rightChannel)
+        )
+        return compactShareJson.encodeToString(clean)
+    }
+
     fun exportCurrentPresetJson(): String {
         val snap = _state.value
         val exportObj = StereoPreset(
             id = "export_${System.currentTimeMillis()}",
             name = snap.activePresetName.removeSuffix(" *"),
-            category = "Exported Stereo",
+            category = if (snap.isChannelsIdentical) "Custom" else "Dual L/R Custom",
             isBuiltIn = false,
             eqMode = snap.eqMode,
             graphicBandCount = snap.graphicBandCount,
-            leftChannel = snap.leftChannel,
-            rightChannel = snap.rightChannel,
+            leftChannel = sanitizeProfile(snap.leftChannel),
+            rightChannel = sanitizeProfile(snap.rightChannel),
             smoothnessQMultiplier = snap.smoothnessQMultiplier
         )
-        return json.encodeToString(exportObj)
+        return compactShareJson.encodeToString(exportObj)
     }
 
-    fun importStereoPresetJson(rawJson: String): Boolean {
+    fun importPresetJson(rawInput: String): StereoPreset? {
         return try {
-            val imported = json.decodeFromString<StereoPreset>(rawJson)
-                .copy(id = "custom_${UUID.randomUUID()}", isBuiltIn = false)
+            val trimmed = rawInput.trim()
+            val startIdx = trimmed.indexOf('{')
+            val endIdx = trimmed.lastIndexOf('}')
+            if (startIdx < 0 || endIdx <= startIdx) return null
+            val jsonPayload = trimmed.substring(startIdx, endIdx + 1)
+
+            val decoded = json.decodeFromString<StereoPreset>(jsonPayload)
+            val safeLeft = sanitizeProfile(decoded.leftChannel)
+            val safeRight = sanitizeProfile(decoded.rightChannel)
+            if (safeLeft.graphicBands.isEmpty() || safeRight.graphicBands.isEmpty()) return null
+
+            val inferredCount = when (safeLeft.graphicBands.size) {
+                GraphicBandCount.BANDS_10.count -> GraphicBandCount.BANDS_10
+                GraphicBandCount.BANDS_15.count -> GraphicBandCount.BANDS_15
+                GraphicBandCount.BANDS_31.count -> GraphicBandCount.BANDS_31
+                else -> decoded.graphicBandCount
+            }
+
+            val baseName = decoded.name.removeSuffix(" *").trim().ifBlank { "Preset Impor" }
+            var uniqueName = baseName
+            if (findPresetByNameIgnoreCase(uniqueName) != null) {
+                uniqueName = "$baseName (Impor)"
+                var suffix = 2
+                while (findPresetByNameIgnoreCase(uniqueName) != null && suffix <= 99) {
+                    uniqueName = "$baseName (Impor $suffix)"
+                    suffix++
+                }
+            }
+
+            val imported = StereoPreset(
+                id = "custom_${UUID.randomUUID()}",
+                name = uniqueName,
+                category = if (safeLeft != safeRight) "Dual L/R Impor" else "Impor",
+                isBuiltIn = false,
+                eqMode = EqMode.GRAPHIC,
+                graphicBandCount = inferredCount,
+                leftChannel = safeLeft,
+                rightChannel = safeRight,
+                smoothnessQMultiplier = decoded.smoothnessQMultiplier.coerceIn(0.65, 1.50)
+            )
+
+            val maxAbsBandGain = (safeLeft.graphicBands + safeRight.graphicBands)
+                .maxOfOrNull { kotlin.math.abs(it.gainDb) } ?: 0.0
+            if (maxAbsBandGain > 15.05 && _state.value.maxGainRangeDb < 24.0) {
+                commitState { it.copy(maxGainRangeDb = 24.0) }
+            }
+
             val updatedList = listOf(imported) + _customPresets.value
             val updatedOrder = listOf(imported.id) + _presetOrderIds.value.filterNot { it == imported.id }
             _customPresets.value = updatedList
@@ -1225,14 +1295,22 @@ class EqRepository(
                 }
             }
             applyPreset(imported)
-            true
+            imported
         } catch (_: Throwable) {
-            false
+            null
         }
     }
 
+    fun importStereoPresetJson(rawJson: String): Boolean = importPresetJson(rawJson) != null
+
     private fun markModifiedName(name: String): String {
         return if (name.endsWith(" *")) name else "$name *"
+    }
+
+    private val compactShareJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        prettyPrint = false
     }
 
     companion object {

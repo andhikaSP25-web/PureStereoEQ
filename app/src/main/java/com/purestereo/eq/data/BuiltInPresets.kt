@@ -9,8 +9,8 @@ import com.purestereo.eq.model.StereoPreset
 
 object BuiltInPresets {
 
-    private fun build31Bands(gainByFreq: Map<Double, Double>): List<EqBand> {
-        return GraphicBandCount.BANDS_31.frequencies().mapIndexed { index, freq ->
+    private fun build15Bands(gainByFreq: Map<Double, Double>): List<EqBand> {
+        return GraphicBandCount.BANDS_15.frequencies().mapIndexed { index, freq ->
             val matchedGain = gainByFreq.entries.minByOrNull { kotlin.math.abs(it.key - freq) }
                 ?.takeIf { kotlin.math.abs(it.key - freq) / freq < 0.08 }
                 ?.value ?: 0.0
@@ -18,7 +18,7 @@ object BuiltInPresets {
                 id = index,
                 frequencyHz = freq,
                 gainDb = matchedGain,
-                q = GraphicBandCount.BANDS_31.baseQ,
+                q = GraphicBandCount.BANDS_15.baseQ,
                 filterType = FilterType.PEAKING,
                 enabled = true
             )
@@ -26,52 +26,66 @@ object BuiltInPresets {
     }
 
     val all: List<StereoPreset> by lazy {
-        val flatProfile = ChannelProfile()
+        val flatProfile = ChannelProfile(
+            graphicBands = ChannelProfile.createDefaultGraphicBands(GraphicBandCount.BANDS_15)
+        )
 
-        val bassBands = build31Bands(
+        val bassBands = build15Bands(
             mapOf(
-                25.0 to 7.5,
-                31.5 to 8.0,
+                25.0 to 7.0,
                 40.0 to 6.5,
-                50.0 to 5.0,
-                63.0 to 3.5,
-                80.0 to 2.0,
-                100.0 to 1.0,
-                200.0 to -1.2,
+                63.0 to 4.0,
+                100.0 to 1.5,
                 250.0 to -1.2,
                 4000.0 to 1.2,
-                8000.0 to 2.0,
-                12500.0 to 2.2
+                10000.0 to 2.0,
+                16000.0 to 1.8
             )
         )
-        val bassProfile = ChannelProfile(preampDb = -9.5, graphicBands = bassBands)
+        val bassProfile = ChannelProfile(preampDb = -9.0, graphicBands = bassBands)
 
-        val harmanBands = build31Bands(
+        val harmanBands = build15Bands(
             mapOf(
-                20.0 to 5.0, 25.0 to 5.0, 31.5 to 4.8, 40.0 to 4.2, 50.0 to 3.5,
-                63.0 to 2.5, 80.0 to 1.5, 160.0 to -0.8, 200.0 to -1.0,
-                2000.0 to 2.0, 2500.0 to 2.8, 3150.0 to 3.0,
-                4000.0 to 2.0, 6300.0 to -1.0, 10000.0 to 2.0, 16000.0 to 1.8
+                25.0 to 4.8,
+                40.0 to 4.2,
+                63.0 to 2.6,
+                100.0 to 1.0,
+                160.0 to -0.8,
+                2500.0 to 2.6,
+                4000.0 to 2.0,
+                6300.0 to -1.0,
+                10000.0 to 2.0,
+                16000.0 to 1.8
             )
         )
         val harmanProfile = ChannelProfile(preampDb = -6.0, graphicBands = harmanBands)
 
-        val vocalBands = build31Bands(
+        val vocalBands = build15Bands(
             mapOf(
-                40.0 to 2.0, 50.0 to 1.8, 63.0 to 1.2,
-                200.0 to -1.2, 500.0 to 1.0, 800.0 to 1.8, 1000.0 to 2.4,
-                1250.0 to 2.5, 1600.0 to 2.4, 2000.0 to 1.8, 2500.0 to 1.2,
-                6300.0 to -1.2, 12500.0 to 1.8, 16000.0 to 2.0
+                40.0 to 1.8,
+                63.0 to 1.2,
+                250.0 to -1.0,
+                630.0 to 1.2,
+                1000.0 to 2.4,
+                1600.0 to 2.4,
+                2500.0 to 1.5,
+                6300.0 to -1.0,
+                10000.0 to 1.6,
+                16000.0 to 1.8
             )
         )
         val vocalProfile = ChannelProfile(preampDb = -3.5, graphicBands = vocalBands)
 
-        val clearBands = build31Bands(
+        val clearBands = build15Bands(
             mapOf(
-                31.5 to 3.0, 40.0 to 3.0, 50.0 to 2.0,
-                200.0 to -1.5, 250.0 to -1.2,
-                2500.0 to 1.5, 4000.0 to 2.2, 6300.0 to 1.5,
-                10000.0 to 3.2, 12500.0 to 3.5, 16000.0 to 3.0
+                40.0 to 3.0,
+                63.0 to 1.5,
+                250.0 to -1.2,
+                2500.0 to 1.5,
+                4000.0 to 2.2,
+                6300.0 to 1.5,
+                10000.0 to 3.2,
+                16000.0 to 3.0
             )
         )
         val clearProfile = ChannelProfile(preampDb = -5.0, graphicBands = clearBands)
@@ -83,6 +97,7 @@ object BuiltInPresets {
                 category = "Standar",
                 isBuiltIn = true,
                 eqMode = EqMode.GRAPHIC,
+                graphicBandCount = GraphicBandCount.BANDS_15,
                 leftChannel = flatProfile,
                 rightChannel = flatProfile
             ),
@@ -92,6 +107,7 @@ object BuiltInPresets {
                 category = "Bass",
                 isBuiltIn = true,
                 eqMode = EqMode.GRAPHIC,
+                graphicBandCount = GraphicBandCount.BANDS_15,
                 leftChannel = bassProfile,
                 rightChannel = bassProfile
             ),
@@ -101,6 +117,7 @@ object BuiltInPresets {
                 category = "Seimbang",
                 isBuiltIn = true,
                 eqMode = EqMode.GRAPHIC,
+                graphicBandCount = GraphicBandCount.BANDS_15,
                 leftChannel = harmanProfile,
                 rightChannel = harmanProfile
             ),
@@ -110,6 +127,7 @@ object BuiltInPresets {
                 category = "Vokal",
                 isBuiltIn = true,
                 eqMode = EqMode.GRAPHIC,
+                graphicBandCount = GraphicBandCount.BANDS_15,
                 leftChannel = vocalProfile,
                 rightChannel = vocalProfile
             ),
@@ -119,6 +137,7 @@ object BuiltInPresets {
                 category = "Treble",
                 isBuiltIn = true,
                 eqMode = EqMode.GRAPHIC,
+                graphicBandCount = GraphicBandCount.BANDS_15,
                 leftChannel = clearProfile,
                 rightChannel = clearProfile
             )

@@ -346,7 +346,7 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startRtaIfEnabled() {
         val s = eqState.value
-        if (equalizerTabVisible && (s.liveSpectrumEnabled || s.combinedRtaEnabled)) {
+        if (equalizerTabVisible && (s.liveSpectrumEnabled || s.combinedRtaEnabled || s.outputPeakMeterEnabled)) {
             val sid = telemetry.value.primarySessionId
             rtaAnalyzer.start(sid)
         } else {
@@ -405,6 +405,11 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
         repository.setThemeColorIndex(target, colorIndex)
     fun resetThemeColors() = repository.resetThemeColors()
 
+    fun resetAppSettingsToDefaults() {
+        repository.resetAppSettingsToDefaults()
+        startRtaIfEnabled()
+    }
+
     fun setSmoothness(mult: Double) = repository.setSmoothnessQMultiplier(mult)
     fun setGlobalMixFallback(enabled: Boolean) = repository.setGlobalMixFallback(enabled)
     fun setMaxGainRange(rangeDb: Double) = repository.setMaxGainRangeDb(rangeDb)
@@ -425,6 +430,11 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
         startRtaIfEnabled()
     }
 
+    fun setOutputPeakMeterEnabled(enabled: Boolean) {
+        repository.setOutputPeakMeterEnabled(enabled)
+        startRtaIfEnabled()
+    }
+
     fun copyLeftToRight() = repository.copyLeftToRight()
     fun copyRightToLeft() = repository.copyRightToLeft()
     fun swapLeftAndRight() = repository.swapLeftAndRight()
@@ -435,6 +445,8 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     fun saveCustomPreset(name: String, replaceExisting: Boolean = false) =
         repository.saveCustomPreset(name, replaceExisting)
     fun quickSaveCurrentPreset(): StereoPreset? = repository.quickSaveCurrentPreset()
+    fun exportPresetJson(preset: StereoPreset): String = repository.exportPresetJson(preset)
+    fun importPresetJson(rawInput: String): StereoPreset? = repository.importPresetJson(rawInput)
     fun savePresetOrder(orderedIds: List<String>) = repository.savePresetOrder(orderedIds)
     fun deletePreset(id: String) = repository.deletePreset(id)
     fun deleteAllBuiltInPresets() = repository.deleteAllBuiltInPresets()

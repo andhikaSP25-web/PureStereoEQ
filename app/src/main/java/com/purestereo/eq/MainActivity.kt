@@ -255,7 +255,13 @@ private fun PureStereoRootApp(
     val curveAccent = PowerAmoledColors.paletteColor(eqState.curveAndMainRtaColorIndex)
     val rightAccent = PowerAmoledColors.paletteColor(eqState.rightChannelColorIndex)
 
-    LaunchedEffect(selectedTab, telemetry.primarySessionId, eqState.liveSpectrumEnabled, eqState.combinedRtaEnabled) {
+    LaunchedEffect(
+        selectedTab,
+        telemetry.primarySessionId,
+        eqState.liveSpectrumEnabled,
+        eqState.combinedRtaEnabled,
+        eqState.outputPeakMeterEnabled
+    ) {
         viewModel.setEqualizerTabVisible(selectedTab == 0)
     }
 

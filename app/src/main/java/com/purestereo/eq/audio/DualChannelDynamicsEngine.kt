@@ -34,12 +34,12 @@ import kotlin.math.abs
 data class EngineTelemetry(
     val sampleRateHz: Int = 48000,
     val framesPerBuffer: Int = 256,
-    val activeFftBlockSize: Int = FftBlockSize.MASTER_16384.samples,
-    val activeStageMode: StageResolutionMode = StageResolutionMode.TRIPLE_94,
+    val activeFftBlockSize: Int = FftBlockSize.FAST_2048.samples,
+    val activeStageMode: StageResolutionMode = StageResolutionMode.SINGLE_32,
     val attachedSessions: List<ActiveAudioSessionInfo> = emptyList(),
     val primarySessionId: Int = 0,
     val globalMixAttached: Boolean = false,
-    val isPureGlobalMode: Boolean = true,
+    val isPureGlobalMode: Boolean = false,
     val globalMixSuspendedForPerApp: Boolean = false,
     val globalMixSupported: Boolean = true,
     val adbDumpGranted: Boolean = false,
@@ -68,7 +68,7 @@ data class EngineTelemetry(
  *
  * Uses up to 3 staggered 32-band in-FFT stages (`PreEQ 32 + Static-Linear MBC 32 (ratio=1.0) + PostEQ 32`)
  * = 94 independent 1/9-octave frequency steps per channel (Left Ch 0 & Right Ch 1), paired with
- * 16384-sample FFT block alignment (2.93 Hz/bin) for maximum smoothness & 0% dynamic compression.
+ * configurable 2048..16384-sample FFT block alignment for clean, uncompressed playback.
  */
 class DualChannelDynamicsEngine(
     private val appContext: Context
@@ -121,8 +121,8 @@ class DualChannelDynamicsEngine(
     private var latestState: StereoEqState = StereoEqState()
     private var globalMixBlockedByOem: Boolean = false
     private var hardwareSampleRateHz: Int = 48000
-    private var lastBuiltBlockSize: Int = FftBlockSize.MASTER_16384.samples
-    private var lastBuiltStageMode: StageResolutionMode = StageResolutionMode.TRIPLE_94
+    private var lastBuiltBlockSize: Int = FftBlockSize.FAST_2048.samples
+    private var lastBuiltStageMode: StageResolutionMode = StageResolutionMode.SINGLE_32
 
     private var pendingUpdateJob: Job? = null
     private var deviceRefreshFollowUpJob: Job? = null

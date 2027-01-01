@@ -130,7 +130,7 @@ data class ChannelProfile(
     val bassFreqHz: Double = 90.0,
     val trebleToneDb: Double = 0.0,
     val trebleFreqHz: Double = 10000.0,
-    val graphicBands: List<EqBand> = createDefaultGraphicBands(GraphicBandCount.BANDS_31),
+    val graphicBands: List<EqBand> = createDefaultGraphicBands(GraphicBandCount.BANDS_15),
     val parametricBands: List<EqBand> = createDefaultParametricBands(),
     val passFilterMode: ChannelPassFilterMode = ChannelPassFilterMode.NONE
 ) {
@@ -235,26 +235,27 @@ data class ChannelProfile(
 @Immutable
 @Serializable
 data class StereoEqState(
-    val masterEnabled: Boolean = true,
+    val masterEnabled: Boolean = false,
     val eqMode: EqMode = EqMode.GRAPHIC,
     val eqTopology: EqTopology = EqTopology.CASCADE,
-    val graphicBandCount: GraphicBandCount = GraphicBandCount.BANDS_31,
+    val graphicBandCount: GraphicBandCount = GraphicBandCount.BANDS_15,
     val channelMode: StereoChannelMode = StereoChannelMode.LINKED,
     val leftChannel: ChannelProfile = ChannelProfile(),
     val rightChannel: ChannelProfile = ChannelProfile(),
-    val autoPreampHeadroom: Boolean = true,
+    val autoPreampHeadroom: Boolean = false,
     val safetyCeilingLimiter: Boolean = false,
     val smoothnessQMultiplier: Double = 1.00,
-    val fftBlockSize: FftBlockSize = FftBlockSize.MASTER_16384,
-    val stageResolutionMode: StageResolutionMode = StageResolutionMode.TRIPLE_94,
-    val dualStageStaggeredEq: Boolean = true,
-    val combinedRtaEnabled: Boolean = true,
-    val liveSpectrumEnabled: Boolean = true,
+    val fftBlockSize: FftBlockSize = FftBlockSize.FAST_2048,
+    val stageResolutionMode: StageResolutionMode = StageResolutionMode.SINGLE_32,
+    val dualStageStaggeredEq: Boolean = false,
+    val combinedRtaEnabled: Boolean = false,
+    val liveSpectrumEnabled: Boolean = false,
+    val outputPeakMeterEnabled: Boolean = true,
     val adbDumpTrackingEnabled: Boolean = true,
-    val globalMixFallback: Boolean = true,
+    val globalMixFallback: Boolean = false,
     val headroomMarginDb: Double = -0.5,
     val maxGainRangeDb: Double = 15.0,
-    val startOnBoot: Boolean = true,
+    val startOnBoot: Boolean = false,
     val keepScreenOn: Boolean = false,
     val activePresetName: String = "Flat",
     val slidersLocked: Boolean = false,
@@ -262,14 +263,22 @@ data class StereoEqState(
     val subsonicEnabled: Boolean = false,
     val subsonicFreqHz: Int = 25,
     val autoDevicePresetEnabled: Boolean = false,
-    val eqFaderColorIndex: Int = 6,
-    val leftChannelColorIndex: Int = 0,
-    val rightChannelColorIndex: Int = 10,
-    val curveAndMainRtaColorIndex: Int = 5,
-    val uiAccentColorIndex: Int = 0
+    val eqFaderColorIndex: Int = DEFAULT_FADER_COLOR_INDEX,
+    val leftChannelColorIndex: Int = DEFAULT_LEFT_COLOR_INDEX,
+    val rightChannelColorIndex: Int = DEFAULT_RIGHT_COLOR_INDEX,
+    val curveAndMainRtaColorIndex: Int = DEFAULT_CURVE_COLOR_INDEX,
+    val uiAccentColorIndex: Int = DEFAULT_UI_ACCENT_COLOR_INDEX
 ) {
     val isChannelsIdentical: Boolean
         get() = leftChannel == rightChannel
+
+    companion object {
+        const val DEFAULT_FADER_COLOR_INDEX = 0      // Biru Muda
+        const val DEFAULT_LEFT_COLOR_INDEX = 1       // Biru
+        const val DEFAULT_RIGHT_COLOR_INDEX = 11     // Putih
+        const val DEFAULT_CURVE_COLOR_INDEX = 9      // Kuning
+        const val DEFAULT_UI_ACCENT_COLOR_INDEX = 24 // Biru Langit
+    }
 }
 
 @Immutable
@@ -280,7 +289,7 @@ data class StereoPreset(
     val category: String = "Custom",
     val isBuiltIn: Boolean = false,
     val eqMode: EqMode = EqMode.GRAPHIC,
-    val graphicBandCount: GraphicBandCount = GraphicBandCount.BANDS_31,
+    val graphicBandCount: GraphicBandCount = GraphicBandCount.BANDS_15,
     val leftChannel: ChannelProfile,
     val rightChannel: ChannelProfile,
     val smoothnessQMultiplier: Double = 1.00

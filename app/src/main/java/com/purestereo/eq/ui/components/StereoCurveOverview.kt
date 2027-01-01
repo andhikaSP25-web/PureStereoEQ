@@ -77,6 +77,7 @@ fun StereoCurveOverviewBox(
     rtaSnapshotFlow: StateFlow<LiveRtaSnapshot>,
     combinedRtaEnabled: Boolean,
     splitRtaEnabled: Boolean,
+    outputPeakMeterEnabled: Boolean,
     curveMainColor: Color,
     leftColor: Color,
     rightColor: Color,
@@ -497,7 +498,20 @@ fun StereoCurveOverviewBox(
             }
         }
 
-        // 3. Isolated Split RTA & Permission Section (only subscribes to 60 FPS flow when needed)
+        // 3. Isolated Slim Broadband Output Peak Meter (-60 .. 0 dBFS, all frequencies summed)
+        if (outputPeakMeterEnabled) {
+            Spacer(modifier = Modifier.height(5.dp))
+            TotalOutputPeakMeterStrip(
+                rtaSnapshotFlow = rtaSnapshotFlow,
+                leftColor = leftColor,
+                rightColor = rightColor,
+                accentColor = accentColor,
+                onResetPeaks = onResetRtaPeaks,
+                onRequestPermission = onRequestRtaPermission
+            )
+        }
+
+        // 4. Isolated Split RTA & Permission Section (only subscribes to 60 FPS flow when needed)
         if (combinedRtaEnabled || splitRtaEnabled) {
             SplitRtaSection(
                 rtaSnapshotFlow = rtaSnapshotFlow,
@@ -509,6 +523,182 @@ fun StereoCurveOverviewBox(
                 onRequestRtaPermission = onRequestRtaPermission
             )
         }
+    }
+}
+
+@Composable
+private fun TotalOutputPeakMeterStrip(
+    rtaSnapshotFlow: StateFlow<LiveRtaSnapshot>,
+    leftColor: Color,
+    rightColor: Color,
+    accentColor: Color,
+    onResetPeaks: () -> Unit,
+    onRequestPermission: () -> Unit
+) {
+    val rta by rtaSnapshotFlow.collectAsState()
+    val clipAny = rta.isOutputTotalClippingLeft || rta.isOutputTotalClippingRight
+    val bothMuted = rta.isLeftMuted && rta.isRightMuted
+    val peakMaxDb = when {
+        bothMuted -> -96.0f
+        rta.isLeftMuted -> rta.outputTotalDbfsRight
+        rta.isRightMuted -> rta.outputTotalDbfsLeft
+        else -> max(rta.outputTotalDbfsLeft, rta.outputTotalDbfsRight)
+    }
+    val hasLiveLevel = peakMaxDb > -70.0f
+
+    if (!rta.permissionGranted) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(PowerAmoledColors.SurfaceDark)
+                .border(1.dp, PowerAmoledColors.BorderSubtle.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                .clickable { onRequestPermission() }
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Meter Output Total",
+                color = PowerAmoledColors.TextSecondary,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "Izinkan Akses Audio",
+                color = accentColor,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+        return
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(PowerAmoledColors.SurfaceDark)
+            .border(
+                width = 1.dp,
+                color = if (clipAny) PowerAmoledColors.ClipRed.copy(alpha = 0.85f)
+                else PowerAmoledColors.BorderSubtle.copy(alpha = 0.5f),
+                shape = RoundedCornerShape(10.dp)
+            )
+            .clickable { onResetPeaks() }
+            .padding(horizontal = 9.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = "OUT",
+            color = if (clipAny) PowerAmoledColors.ClipRed else PowerAmoledColors.TextSecondary,
+            fontSize = 9.sp,
+            fontWeight = FontWeight.ExtraBold
+        )
+
+        Canvas(
+            modifier = Modifier
+                .weight(1f)
+                .height(14.dp)
+        ) {
+            val w = size.width
+            val barH = 5.dp.toPx()
+            val gap = 4.dp.toPx()
+            val yL = (size.height - (barH * 2f + gap)) * 0.5f
+            val yR = yL + barH + gap
+            val r = CornerRadius(barH * 0.5f, barH * 0.5f)
+
+            // Reference dB ticks (-24, -12, -6, -3 dB on -60..0 dB scale)
+            val tickFracs = floatArrayOf(0.60f, 0.80f, 0.90f, 0.95f)
+            for (tf in tickFracs) {
+                val tx = w * tf
+                drawLine(
+                    color = Color.White.copy(alpha = if (tf >= 0.94f) 0.25f else 0.12f),
+                    start = Offset(tx, 0f),
+                    end = Offset(tx, size.height),
+                    strokeWidth = 1.dp.toPx()
+                )
+            }
+
+            fun drawChannelMeter(
+                yTop: Float,
+                norm: Float,
+                holdNorm: Float,
+                isClipping: Boolean,
+                isMuted: Boolean,
+                baseColor: Color
+            ) {
+                drawRoundRect(
+                    color = PowerAmoledColors.SurfaceGraph,
+                    topLeft = Offset(0f, yTop),
+                    size = Size(w, barH),
+                    cornerRadius = r
+                )
+                if (isMuted) return
+                val fillW = (w * norm.coerceIn(0f, 1f))
+                if (fillW > 0.5f) {
+                    val activeCol = when {
+                        isClipping -> PowerAmoledColors.ClipRed
+                        norm >= 0.95f -> PowerAmoledColors.HeadroomWarnYellow
+                        else -> baseColor
+                    }
+                    drawRoundRect(
+                        color = activeCol,
+                        topLeft = Offset(0f, yTop),
+                        size = Size(fillW, barH),
+                        cornerRadius = r
+                    )
+                }
+                if (holdNorm > 0.01f) {
+                    val hx = (w * holdNorm.coerceIn(0f, 1f)).coerceIn(1.dp.toPx(), w - 1.dp.toPx())
+                    drawLine(
+                        color = if (isClipping) PowerAmoledColors.ClipRed else Color.White.copy(alpha = 0.92f),
+                        start = Offset(hx, yTop),
+                        end = Offset(hx, yTop + barH),
+                        strokeWidth = 1.6.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                }
+            }
+
+            drawChannelMeter(
+                yTop = yL,
+                norm = rta.outputTotalNormLeft,
+                holdNorm = rta.outputTotalPeakHoldNormLeft,
+                isClipping = rta.isOutputTotalClippingLeft,
+                isMuted = rta.isLeftMuted,
+                baseColor = leftColor
+            )
+            drawChannelMeter(
+                yTop = yR,
+                norm = rta.outputTotalNormRight,
+                holdNorm = rta.outputTotalPeakHoldNormRight,
+                isClipping = rta.isOutputTotalClippingRight,
+                isMuted = rta.isRightMuted,
+                baseColor = rightColor
+            )
+        }
+
+        val readoutText = when {
+            bothMuted -> "MUTE"
+            clipAny -> "CLIP!"
+            hasLiveLevel -> "${if (peakMaxDb > 0.04f) "+" else ""}${formatDbOneDecimal(peakMaxDb.toDouble())} dB"
+            else -> "Siaga"
+        }
+        val readoutColor = when {
+            bothMuted -> PowerAmoledColors.TextMuted
+            clipAny -> PowerAmoledColors.ClipRed
+            hasLiveLevel && peakMaxDb >= -3.0f -> PowerAmoledColors.HeadroomWarnYellow
+            hasLiveLevel -> accentColor
+            else -> PowerAmoledColors.TextMuted
+        }
+        Text(
+            text = readoutText,
+            color = readoutColor,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Bold
+        )
     }
 }
 
