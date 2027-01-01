@@ -34,7 +34,9 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.purestereo.eq.audio.LiveRtaSnapshot
@@ -43,17 +45,31 @@ import com.purestereo.eq.model.formatFrequencyCompact
 import com.purestereo.eq.ui.StereoCurveUiData
 import com.purestereo.eq.ui.theme.PowerAmoledColors
 import kotlinx.coroutines.flow.StateFlow
+import kotlin.math.ln
 import kotlin.math.max
+import kotlin.math.roundToInt
+
+private val LOG_AXIS_MARKERS: List<Pair<String, Float>> = listOf(
+    20.0 to "20",
+    100.0 to "100",
+    500.0 to "500",
+    2000.0 to "2K",
+    8000.0 to "8K",
+    20000.0 to "20K"
+).map { (hz, label) ->
+    label to (ln(hz / 20.0) / ln(20000.0 / 20.0)).toFloat().coerceIn(0f, 1f)
+}
 
 /**
  * Interactive 20 Hz – 20 kHz EQ Frequency Curve (with optional Combined L+R RTA inside the wide box)
  * plus optional Side-by-Side Dual RTA (RTA L & RTA R) cards below.
  *
- * Performance architecture (60–120 FPS smooth across all Android phones):
+ * Performance & Accuracy architecture (60–120 FPS smooth across all Android phones):
  * - [rtaSnapshotFlow] is collected ONLY inside dedicated leaf composables so 60 FPS RTA updates
  *   never trigger recomposition of the EQ curve paths, Peak header, or 31 vertical faders.
  * - Canvas [Path] instances are cached via [remember] and reset in-place to eliminate per-frame GC.
- * - Red ([PowerAmoledColors.ClipRed]) is reserved strictly and exclusively for true > 0 dB / CLIP! events.
+ * - Frequency axis markers (`20`, `100`, `500`, `2K`, `8K`, `20K`) and vertical grid ticks sit at
+ *   their exact logarithmic X coordinates `ln(f / 20) / ln(1000)`, matching the EQ curve & RTA 1:1.
  */
 @Composable
 fun StereoCurveOverviewBox(
@@ -170,14 +186,17 @@ fun StereoCurveOverviewBox(
                 )
                 .pointerInput(Unit) {
                     detectTapGestures { offset ->
+                        if (latestWidthFrac >= 0.999f) return@detectTapGestures
+                        val denom = (1f - latestWidthFrac).coerceAtLeast(0.001f)
                         val frac = ((offset.x / size.width.coerceAtLeast(1)) - latestWidthFrac * 0.5f)
-                            .coerceIn(0f, (1f - latestWidthFrac).coerceAtLeast(0.001f))
-                        latestOnScrub(frac / (1f - latestWidthFrac).coerceAtLeast(0.001f))
+                            .coerceIn(0f, denom)
+                        latestOnScrub(frac / denom)
                     }
                 }
                 .pointerInput(Unit) {
                     detectDragGestures { change, _ ->
                         change.consume()
+                        if (latestWidthFrac >= 0.999f) return@detectDragGestures
                         val denom = (1f - latestWidthFrac).coerceAtLeast(0.001f)
                         val targetStart = (change.position.x / size.width.coerceAtLeast(1) - latestWidthFrac * 0.5f)
                             .coerceIn(0f, denom)
@@ -217,6 +236,19 @@ fun StereoCurveOverviewBox(
                         topLeft = Offset(boxX, 2.dp.toPx()),
                         size = Size(boxW, h - 4.dp.toPx()),
                         cornerRadius = CornerRadius(12.dp.toPx(), 12.dp.toPx())
+                    )
+                }
+
+                // Exact logarithmic vertical grid ticks at 100 Hz, 500 Hz, 2 kHz, and 8 kHz
+                val gridCol = Color.White.copy(alpha = 0.07f)
+                val gridStroke = 0.8.dp.toPx()
+                for (mIdx in 1 until LOG_AXIS_MARKERS.lastIndex) {
+                    val gx = LOG_AXIS_MARKERS[mIdx].second * w
+                    drawLine(
+                        color = gridCol,
+                        start = Offset(gx, 4.dp.toPx()),
+                        end = Offset(gx, h - 12.dp.toPx()),
+                        strokeWidth = gridStroke
                     )
                 }
 
@@ -294,7 +326,7 @@ fun StereoCurveOverviewBox(
                         drawPath(leftPath, drawCol, style = Stroke(2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
 
                         if (!curveData.leftMuted) {
-                            val px = (curveData.leftPeakIndex.toFloat() / (leftPts.size - 1).coerceAtLeast(1)) * w
+                            val px = (curveData.leftPeakLogNorm * w).coerceIn(3.dp.toPx(), w - 3.dp.toPx())
                             val py = dbToY(curveData.leftPeakNetDb)
                             val dotCol = if (curveData.leftPeakNetDb > 0.15f) PowerAmoledColors.ClipRed else curveMainColor
                             drawCircle(dotCol.copy(alpha = 0.35f), radius = 6.dp.toPx(), center = Offset(px, py))
@@ -314,14 +346,14 @@ fun StereoCurveOverviewBox(
                         drawPath(leftPath, lCol, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
 
                         if (!curveData.leftMuted) {
-                            val lx = (curveData.leftPeakIndex.toFloat() / (leftPts.size - 1).coerceAtLeast(1)) * w
+                            val lx = (curveData.leftPeakLogNorm * w).coerceIn(3.dp.toPx(), w - 3.dp.toPx())
                             val ly = dbToY(curveData.leftPeakNetDb)
                             val lDot = if (curveData.leftPeakNetDb > 0.15f) PowerAmoledColors.ClipRed else leftColor
                             drawCircle(lDot, radius = 3.dp.toPx(), center = Offset(lx, ly))
                         }
 
                         if (!curveData.rightMuted) {
-                            val rx = (curveData.rightPeakIndex.toFloat() / (rightPts.size - 1).coerceAtLeast(1)) * w
+                            val rx = (curveData.rightPeakLogNorm * w).coerceIn(3.dp.toPx(), w - 3.dp.toPx())
                             val ry = dbToY(curveData.rightPeakNetDb)
                             val rDot = if (curveData.rightPeakNetDb > 0.15f) PowerAmoledColors.ClipRed else rightColor
                             drawCircle(rDot, radius = 3.dp.toPx(), center = Offset(rx, ry))
@@ -330,30 +362,54 @@ fun StereoCurveOverviewBox(
                 }
             }
 
-            Text(
-                text = "0dB",
-                color = if (eqOverZeroDb) PowerAmoledColors.ClipRed else curveMainColor,
-                fontSize = 8.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .padding(start = 5.dp, bottom = 8.dp)
-            )
-
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 1.dp),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                listOf("20", "100", "500", "2K", "8K", "20K").forEach { lbl ->
+            // Pixel-exact Layout anchoring "0dB" to zeroY and frequency labels to true logarithmic X positions
+            Layout(
+                modifier = Modifier.fillMaxSize(),
+                content = {
                     Text(
-                        text = lbl,
-                        color = Color.White.copy(alpha = 0.35f),
-                        fontSize = 7.5.sp,
-                        fontWeight = FontWeight.Medium
+                        text = "0dB",
+                        color = if (eqOverZeroDb) PowerAmoledColors.ClipRed else curveMainColor,
+                        fontSize = 8.sp,
+                        fontWeight = FontWeight.Bold
                     )
+                    LOG_AXIS_MARKERS.forEach { (lbl, _) ->
+                        Text(
+                            text = lbl,
+                            color = Color.White.copy(alpha = 0.38f),
+                            fontSize = 7.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            ) { measurables, constraints ->
+                val boxW = constraints.maxWidth
+                val boxH = constraints.maxHeight
+                val loose = Constraints(0, boxW, 0, boxH)
+                val placeables = measurables.map { it.measure(loose) }
+
+                val padVPx = 6.dp.toPx()
+                val usableHPx = (boxH - padVPx * 2f).coerceAtLeast(1f)
+                val zeroYPx = padVPx + usableHPx * 0.44f
+                val edgePadPx = 5.dp.roundToPx()
+
+                layout(boxW, boxH) {
+                    val zeroPlaceable = placeables[0]
+                    val zeroLabelY = (zeroYPx.roundToInt() - zeroPlaceable.height - 1.dp.roundToPx())
+                        .coerceAtLeast(2)
+                    zeroPlaceable.placeRelative(edgePadPx, zeroLabelY)
+
+                    for (idx in LOG_AXIS_MARKERS.indices) {
+                        val p = placeables[idx + 1]
+                        val frac = LOG_AXIS_MARKERS[idx].second
+                        val y = (boxH - p.height - 1.dp.roundToPx()).coerceAtLeast(0)
+                        val x = when (idx) {
+                            0 -> edgePadPx
+                            LOG_AXIS_MARKERS.lastIndex -> (boxW - p.width - edgePadPx).coerceAtLeast(0)
+                            else -> (frac * boxW - p.width * 0.5f).roundToInt()
+                                .coerceIn(edgePadPx, (boxW - p.width - edgePadPx).coerceAtLeast(edgePadPx))
+                        }
+                        p.placeRelative(x, y)
+                    }
                 }
             }
 

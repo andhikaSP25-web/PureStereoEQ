@@ -246,24 +246,24 @@ data class OutputDeviceProfile(
     val sampleRateHz: Int
 )
 
-fun formatFrequencyCompact(freqHz: Double): String {
+fun formatFrequencyCompact(freqHz: Double, useIso32Label: Boolean = false): String {
     return when {
-        freqHz >= 10000.0 -> {
+        freqHz >= 9950.0 -> {
             val khz = freqHz / 1000.0
-            if ((khz * 10).roundToInt() % 10 == 0) "${khz.roundToInt()}K"
-            else String.format(java.util.Locale.US, "%.1fK", khz)
+            val roundedTenth = (khz * 10.0).roundToInt()
+            if (roundedTenth % 10 == 0) "${roundedTenth / 10}K"
+            else String.format(java.util.Locale.US, "%.1fK", roundedTenth / 10.0)
         }
-        freqHz >= 1000.0 -> {
+        freqHz >= 999.5 -> {
             val khz = freqHz / 1000.0
+            val roundedHundredth = (khz * 100.0).roundToInt()
             when {
-                (khz * 100).roundToInt() % 100 == 0 -> "${khz.roundToInt()}K"
-                (khz * 10).roundToInt() % 10 == 0 -> String.format(java.util.Locale.US, "%.1fK", khz)
-                else -> String.format(java.util.Locale.US, "%.2fK", khz).trimEnd('0').trimEnd('.')
-            }.let { formatted ->
-                if (formatted.endsWith("K")) formatted else "${formatted}K"
+                roundedHundredth % 100 == 0 -> "${roundedHundredth / 100}K"
+                roundedHundredth % 10 == 0 -> String.format(java.util.Locale.US, "%.1fK", roundedHundredth / 100.0)
+                else -> "${String.format(java.util.Locale.US, "%.2f", roundedHundredth / 100.0).trimEnd('0').trimEnd('.')}K"
             }
         }
-        freqHz in 31.0..32.0 -> "32"
+        useIso32Label && freqHz in 31.0..32.0 -> "32"
         else -> freqHz.roundToInt().toString()
     }
 }

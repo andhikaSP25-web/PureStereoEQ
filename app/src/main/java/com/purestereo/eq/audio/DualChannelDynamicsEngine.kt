@@ -159,7 +159,8 @@ class DualChannelDynamicsEngine(
         val outDevice = detectActiveOutputDevice(sampleRate)
         hardwareSampleRateHz = outDevice.sampleRateHz.takeIf { it in 8000..384000 } ?: sampleRate
         val activeSessionSr = sessions.values
-            .firstOrNull { it.sessionId > 0 && it.streamSampleRateHz in 8000..384000 }
+            .filter { it.sessionId > 0 && it.streamSampleRateHz in 8000..384000 }
+            .maxByOrNull { it.openedAtMillis }
             ?.streamSampleRateHz
         val effectiveSr = activeSessionSr ?: hardwareSampleRateHz
 
@@ -434,7 +435,8 @@ class DualChannelDynamicsEngine(
 
     private fun resolvePrimarySampleRateHzLocked(): Int {
         return sessions.values
-            .firstOrNull { it.sessionId > 0 && it.streamSampleRateHz in 8000..384000 }
+            .filter { it.sessionId > 0 && it.streamSampleRateHz in 8000..384000 }
+            .maxByOrNull { it.openedAtMillis }
             ?.streamSampleRateHz
             ?: hardwareSampleRateHz
     }
@@ -815,7 +817,11 @@ class DualChannelDynamicsEngine(
 
     private fun publishTelemetryLocked() {
         val hasDedicatedPerApp = sessions.keys.any { it > 0 }
-        val primarySid = sessions.keys.firstOrNull { it > 0 } ?: if (sessions.containsKey(0)) 0 else 0
+        val newestAppSid = sessions.values
+            .filter { it.sessionId > 0 }
+            .maxByOrNull { it.openedAtMillis }
+            ?.sessionId
+        val primarySid = newestAppSid ?: if (sessions.containsKey(0)) 0 else 0
         val list = sessions.values
             .sortedBy { it.sessionId }
             .map { holder ->

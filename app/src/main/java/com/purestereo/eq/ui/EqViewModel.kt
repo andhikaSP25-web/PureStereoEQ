@@ -51,9 +51,11 @@ data class StereoCurveUiData(
     val leftMuted: Boolean = false,
     val rightMuted: Boolean = false,
     val leftPeakIndex: Int = 0,
+    val leftPeakLogNorm: Float = 0.5f,
     val leftPeakFreqHz: Double = 1000.0,
     val leftPeakNetDb: Float = 0f,
     val rightPeakIndex: Int = 0,
+    val rightPeakLogNorm: Float = 0.5f,
     val rightPeakFreqHz: Double = 1000.0,
     val rightPeakNetDb: Float = 0f
 )
@@ -180,8 +182,8 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
         telemetry
     ) { state, tel ->
         val sr = tel.sampleRateHz.toDouble()
-        val points = 180
-        val freqs = BiquadDspMath.generateLogFrequencies(points)
+        val freqs = BiquadDspMath.CURVE_240_FREQS
+        val points = freqs.size
         val logSpan = ln(20000.0 / 20.0)
 
         val scaledLeft = state.leftChannel.scaledForDsp(state.eqScalePercent)
@@ -210,22 +212,7 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
-        val autoOffset = if (state.autoPreampHeadroom) tel.autoHeadroomDb else 0f
-        val offsetL = (state.leftChannel.preampDb + state.leftChannel.trimDb).toFloat() + autoOffset
-        val offsetR = (state.rightChannel.preampDb + state.rightChannel.trimDb).toFloat() + autoOffset
-
-        val netLeft = FloatArray(points) { i ->
-            if (leftMuted) -60f else (evalL(freqs[i]).toFloat() + offsetL)
-        }
-        val netRight = if (identical) {
-            netLeft
-        } else {
-            FloatArray(points) { i ->
-                if (rightMuted) -60f else (evalR(freqs[i]).toFloat() + offsetR)
-            }
-        }
-
-        // Exact 360-point + band-center peak detection (100% aligned with DSP engine & -> 0dB button)
+        // Exact Golden-Section sub-Hz peak detection first so Auto-0dB is computed synchronously (0 ms lag!)
         val (exactPeakGainL, exactPeakFreqL) = BiquadDspMath.findExactPeak(evalL, scaledLeft.activeBands(state.eqMode))
         val (exactPeakGainR, exactPeakFreqR) = if (identical) {
             exactPeakGainL to exactPeakFreqL
@@ -233,16 +220,47 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
             BiquadDspMath.findExactPeak(evalR, scaledRight.activeBands(state.eqMode))
         }
 
+        val autoOffset = BiquadDspMath.computeAutoHeadroomAttenuationDb(
+            rawPeakLeftDb = exactPeakGainL,
+            rawPeakRightDb = exactPeakGainR,
+            left = scaledLeft,
+            right = scaledRight,
+            autoPreampHeadroom = state.autoPreampHeadroom,
+            headroomMarginDb = state.headroomMarginDb
+        ).toFloat()
+
+        val offsetL = (state.leftChannel.preampDb + state.leftChannel.trimDb).toFloat() + autoOffset
+        val offsetR = (state.rightChannel.preampDb + state.rightChannel.trimDb).toFloat() + autoOffset
+
         val peakNetL = if (leftMuted) -60f else (exactPeakGainL.toFloat() + offsetL)
         val peakNetR = if (rightMuted) -60f else (exactPeakGainR.toFloat() + offsetR)
-        val peakIdxL = ((ln(exactPeakFreqL.coerceIn(20.0, 20000.0) / 20.0) / logSpan) * (points - 1))
-            .roundToInt().coerceIn(0, points - 1)
-        val peakIdxR = ((ln(exactPeakFreqR.coerceIn(20.0, 20000.0) / 20.0) / logSpan) * (points - 1))
-            .roundToInt().coerceIn(0, points - 1)
+        val peakNormL = (ln(exactPeakFreqL.coerceIn(20.0, 20000.0) / 20.0) / logSpan).toFloat().coerceIn(0f, 1f)
+        val peakNormR = (ln(exactPeakFreqR.coerceIn(20.0, 20000.0) / 20.0) / logSpan).toFloat().coerceIn(0f, 1f)
+        val peakIdxL = (peakNormL * (points - 1)).roundToInt().coerceIn(0, points - 1)
+        val peakIdxR = (peakNormR * (points - 1)).roundToInt().coerceIn(0, points - 1)
 
-        // Feed exact post-EQ net transfer curves aligned to actual RTA bar center frequencies
-        val splitCenters = LiveAudioSpectrumAnalyzer.computeBarCentersHz(LiveAudioSpectrumAnalyzer.SPLIT_BAR_COUNT, sr)
-        val combCenters = LiveAudioSpectrumAnalyzer.computeBarCentersHz(LiveAudioSpectrumAnalyzer.COMBINED_BAR_COUNT, sr)
+        val netLeft = FloatArray(points) { i ->
+            if (leftMuted) -60f else (evalL(freqs[i]).toFloat() + offsetL)
+        }
+        if (!leftMuted && peakNetL.isFinite() && peakNetL > netLeft[peakIdxL]) {
+            netLeft[peakIdxL] = peakNetL
+        }
+
+        val netRight = if (identical) {
+            netLeft
+        } else {
+            FloatArray(points) { i ->
+                if (rightMuted) -60f else (evalR(freqs[i]).toFloat() + offsetR)
+            }.also { arr ->
+                if (!rightMuted && peakNetR.isFinite() && peakNetR > arr[peakIdxR]) {
+                    arr[peakIdxR] = peakNetR
+                }
+            }
+        }
+
+        // Feed exact post-EQ net transfer curves using precomputed RTA bar center tables (zero allocations)
+        val splitCenters = LiveAudioSpectrumAnalyzer.SPLIT_CENTERS_HZ
+        val combCenters = LiveAudioSpectrumAnalyzer.COMBINED_CENTERS_HZ
 
         val rtaLeft32 = FloatArray(splitCenters.size) { i ->
             if (leftMuted) -120f else (evalL(splitCenters[i]).toFloat() + offsetL)
@@ -283,9 +301,11 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
             leftMuted = leftMuted,
             rightMuted = rightMuted,
             leftPeakIndex = peakIdxL,
+            leftPeakLogNorm = peakNormL,
             leftPeakFreqHz = exactPeakFreqL,
             leftPeakNetDb = if (peakNetL.isFinite()) peakNetL else 0f,
             rightPeakIndex = peakIdxR,
+            rightPeakLogNorm = peakNormR,
             rightPeakFreqHz = exactPeakFreqR,
             rightPeakNetDb = if (peakNetR.isFinite()) peakNetR else 0f
         )

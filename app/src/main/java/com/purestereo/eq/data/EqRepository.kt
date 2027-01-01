@@ -562,9 +562,9 @@ class EqRepository(
                 stageMode = current.stageResolutionMode
             )
             val leftRawPeak = if (current.leftChannel.isChannelMuted) Double.NEGATIVE_INFINITY
-            else specL.peakBoostDb + current.leftChannel.trimDb
+            else specL.rawPeakDb + current.leftChannel.trimDb
             val rightRawPeak = if (current.rightChannel.isChannelMuted) Double.NEGATIVE_INFINITY
-            else specR.peakBoostDb + current.rightChannel.trimDb
+            else specR.rawPeakDb + current.rightChannel.trimDb
             val worstRawPeak = kotlin.math.max(leftRawPeak, rightRawPeak)
             if (!worstRawPeak.isFinite()) return@commitState current
 

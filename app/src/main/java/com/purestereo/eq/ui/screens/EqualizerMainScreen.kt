@@ -381,7 +381,7 @@ fun EqualizerMainScreen(
                 for (index in 0 until count) {
                     key(index) {
                         val band = activeBands[index]
-                        val freqText = formatFrequencyCompact(band.frequencyHz)
+                        val freqText = formatFrequencyCompact(band.frequencyHz, useIso32Label = true)
 
                         if (state.channelMode == StereoChannelMode.SPLIT_VIEW) {
                             val lDb = leftBands.getOrNull(index)?.gainDb ?: 0.0
@@ -1271,7 +1271,14 @@ private fun AudioInfoDialog(
         state.graphicBandCount.baseQ * state.smoothnessQMultiplier
     )
     val bassDbL = state.leftChannel.bassToneDb
-    val bassPct = ((bassDbL / 12.0) * 100.0).roundToInt().coerceIn(0, 100)
+    val bassDbR = state.rightChannel.bassToneDb
+    val bassAsym = abs(bassDbL - bassDbR) >= 0.05
+    val bassPrimaryText = if (bassAsym) {
+        "L ${formatDbOneDecimal(bassDbL)} / R ${formatDbOneDecimal(bassDbR)}"
+    } else {
+        "${if (bassDbL > 0.04) "+" else ""}${formatDbOneDecimal(bassDbL)} dB"
+    }
+    val bassPct = ((maxOf(bassDbL, bassDbR) / 12.0) * 100.0).roundToInt().coerceIn(0, 100)
     val volLShort = if (state.leftChannel.isChannelMuted) "MUTE" else "${formatDbOneDecimal(state.leftChannel.trimDb)}dB"
     val volRShort = if (state.rightChannel.isChannelMuted) "MUTE" else "${formatDbOneDecimal(state.rightChannel.trimDb)}dB"
     val isBalanceOffset = abs(state.leftChannel.trimDb - state.rightChannel.trimDb) >= 0.05 ||
@@ -1281,10 +1288,31 @@ private fun AudioInfoDialog(
         isBalanceOffset -> "$volLShort / $volRShort"
         else -> "Seimbang"
     }
-    val preampText = if (abs(state.leftChannel.preampDb - state.rightChannel.preampDb) < 0.05) {
+    val manualPreampSame = abs(state.leftChannel.preampDb - state.rightChannel.preampDb) < 0.05
+    val manualPreampText = if (manualPreampSame) {
         "${formatDbOneDecimal(state.leftChannel.preampDb)} dB"
     } else {
         "L ${formatDbOneDecimal(state.leftChannel.preampDb)} / R ${formatDbOneDecimal(state.rightChannel.preampDb)}"
+    }
+    val preampFullText = if (state.autoPreampHeadroom && abs(telemetry.autoHeadroomDb) >= 0.05f) {
+        "$manualPreampText → ${formatDbOneDecimal((state.leftChannel.preampDb + telemetry.autoHeadroomDb))} dB (Auto 0dB)"
+    } else {
+        "$manualPreampText (${if (state.autoPreampHeadroom) "Auto 0dB" else "Manual"})"
+    }
+    val peakInfoText = when {
+        state.leftChannel.isChannelMuted && state.rightChannel.isChannelMuted -> "MUTE"
+        state.isChannelsIdentical && !state.leftChannel.isChannelMuted -> {
+            val netDb = telemetry.eqNetPeakLeftDb.toDouble()
+            val sign = if (netDb > 0.04) "+" else ""
+            "${formatFrequencyCompact(telemetry.eqPeakFreqLeftHz)}Hz ($sign${formatDbOneDecimal(netDb)} dB)"
+        }
+        else -> {
+            val lPart = if (state.leftChannel.isChannelMuted) "MUTE"
+            else "${formatFrequencyCompact(telemetry.eqPeakFreqLeftHz)}Hz (${formatDbOneDecimal(telemetry.eqNetPeakLeftDb.toDouble())}dB)"
+            val rPart = if (state.rightChannel.isChannelMuted) "MUTE"
+            else "${formatFrequencyCompact(telemetry.eqPeakFreqRightHz)}Hz (${formatDbOneDecimal(telemetry.eqNetPeakRightDb.toDouble())}dB)"
+            "L $lPart • R $rPart"
+        }
     }
     val deviceIcon: ImageVector = when {
         telemetry.outputDevice.routeType.contains("Bluetooth", ignoreCase = true) -> Icons.Default.BluetoothAudio
@@ -1503,12 +1531,18 @@ private fun AudioInfoDialog(
                         value = "${state.graphicBandCount.count} Band • ${state.eqTopology.label} • Q $effectiveQ"
                     )
                     AudioInfoMetricRow(
-                        label = "Jalur & Skala",
+                        label = "Jalur & Kekuatan",
                         value = "${state.channelMode.badge} (${if (state.isChannelsIdentical) "L=R" else "L≠R"}) • ${state.eqScalePercent}%"
                     )
                     AudioInfoMetricRow(
+                        label = "Peak EQ",
+                        value = peakInfoText,
+                        valueColor = if (maxOf(telemetry.eqNetPeakLeftDb, telemetry.eqNetPeakRightDb) > 0.15f)
+                            PowerAmoledColors.ClipRed else curveMainColor
+                    )
+                    AudioInfoMetricRow(
                         label = "Preamp",
-                        value = "$preampText (${if (state.autoPreampHeadroom) "Auto 0dB" else "Manual"})"
+                        value = preampFullText
                     )
                 }
 
@@ -1519,7 +1553,7 @@ private fun AudioInfoDialog(
                 ) {
                     AudioInfoMiniCard(
                         title = "BASS",
-                        primary = "${if (bassDbL > 0.04) "+" else ""}${formatDbOneDecimal(bassDbL)} dB",
+                        primary = bassPrimaryText,
                         secondary = "${state.leftChannel.bassFreqHz.roundToInt()}Hz • $bassPct%",
                         accent = curveMainColor,
                         modifier = Modifier.weight(1f)

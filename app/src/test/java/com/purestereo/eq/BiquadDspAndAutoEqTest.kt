@@ -441,5 +441,122 @@ class BiquadDspAndAutoEqTest {
         assertEquals(-120.0f, dL, 0.01f)
         assertTrue("Expected exact mono-mix compensation <= 6.03 dB, got $dR", dR in 0.0f..6.03f)
     }
+
+    @Test
+    fun hannFloat4096FftAndParabolicPeakInterpolationAreExactAcross20HzTo19kHz() {
+        val nFft = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.FFT_SIZE
+        val binCount = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.FFT_BIN_COUNT
+        val fs = 48000.0
+        val binW = fs / nFft
+        val nyquist = fs * 0.495
+
+        val ring = FloatArray(nFft)
+        val re = FloatArray(nFft)
+        val im = FloatArray(nFft)
+        val binsDb = FloatArray(binCount)
+        val centers32 = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.SPLIT_CENTERS_HZ
+
+        val testTones = listOf(
+            25.0 to 0.0,
+            31.5 to 0.0,
+            40.0 to -3.0,
+            100.0 to -12.0,
+            362.0 to -14.2,
+            1000.0 to 0.0,
+            1000.0 to -24.0,
+            10000.0 to -6.0
+        )
+
+        for ((targetHz, targetDb) in testTones) {
+            // Simulate exact AOSP EffectVisualizer 16-bit stereo -> 8-bit unsigned PCM quantization
+            val amp16 = 32767.0 * Math.pow(10.0, targetDb / 20.0)
+            for (n in 0 until nFft) {
+                val s16 = kotlin.math.round(amp16 * kotlin.math.sin(2.0 * Math.PI * targetHz * n / fs + 0.3)).toInt()
+                val smp = (((s16 + s16) + (1 shl 8)) shr 9).coerceIn(-128, 127)
+                ring[n] = smp / 127.5f
+            }
+
+            com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.computeHannFloatFftBinsDb(
+                ringPcm = ring,
+                validSamples = nFft,
+                fftRe = re,
+                fftIm = im,
+                outBinsDb = binsDb
+            )
+
+            var bestDb = -96.0f
+            var bestHz = 0.0
+            for (b in centers32.indices) {
+                val fc = centers32[b]
+                val fl = if (b == 0) 20.0 else kotlin.math.sqrt(centers32[b - 1] * fc)
+                val fh = if (b == centers32.lastIndex) fc * 1.12 else kotlin.math.sqrt(fc * centers32[b + 1])
+                val (db, hz) = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.sampleParabolicBandPeak(
+                    rawBinsDb = binsDb,
+                    binCount = binCount,
+                    binWidthHz = binW,
+                    nyquistHz = nyquist,
+                    fLow = fl,
+                    fCenter = fc,
+                    fHigh = fh
+                )
+                if (db > bestDb) {
+                    bestDb = db
+                    bestHz = hz
+                }
+            }
+
+            assertTrue(
+                "Tone ${targetHz}Hz@${targetDb}dB: expected freq within ±0.45Hz, got ${bestHz}Hz",
+                abs(bestHz - targetHz) <= 0.45
+            )
+            assertTrue(
+                "Tone ${targetHz}Hz@${targetDb}dB: expected level within ±0.45dB, got ${bestDb}dB",
+                abs(bestDb.toDouble() - targetDb) <= 0.45
+            )
+        }
+    }
+
+    @Test
+    fun signedRawPeakDbContinuousAutoHeadroomAndCompactFrequencyFormatterAreExact() {
+        // 1. All-cut profile must preserve negative signed rawPeakDb so `-> 0dB` aligns negative curves too
+        val allCutBands = GraphicBandCount.BANDS_10.frequencies().mapIndexed { i, f ->
+            EqBand(i, f, if (f == 1000.0) -3.0 else -9.0, GraphicBandCount.BANDS_10.baseQ, FilterType.PEAKING, true)
+        }
+        val cutProfile = ChannelProfile(graphicBands = allCutBands)
+        val (cutSpec, _) = BiquadDspMath.computeStereoDynamicsSpecs(
+            left = cutProfile,
+            right = cutProfile,
+            mode = EqMode.GRAPHIC,
+            topology = EqTopology.CASCADE,
+            autoPreampHeadroom = true,
+            headroomMarginDb = -0.5
+        )
+        assertTrue("Expected negative signed rawPeakDb for all-cut EQ, got ${cutSpec.rawPeakDb}", cutSpec.rawPeakDb < -1.0)
+        assertEquals(0.0, cutSpec.autoHeadroomAppliedDb, 0.001)
+
+        // 2. Auto-0dB must enforce custom -2.0 dB ceiling smoothly without jump discontinuity across 0 dB
+        val smallBoost = ChannelProfile(
+            preampDb = -2.0,
+            parametricBands = listOf(EqBand(0, 1000.0, 1.5, 1.4, FilterType.PEAKING, true))
+        )
+        // rawPeak = +1.5 dB, preamp = -2.0 dB -> rawNetPeak = -0.5 dB, ceiling = -2.0 dB -> must attenuate by -1.5 dB!
+        val attDb = BiquadDspMath.computeAutoHeadroomAttenuationDb(
+            rawPeakLeftDb = 1.5,
+            rawPeakRightDb = 1.5,
+            left = smallBoost,
+            right = smallBoost,
+            autoPreampHeadroom = true,
+            headroomMarginDb = -2.0
+        )
+        assertEquals(-1.5, attDb, 0.01)
+
+        // 3. Compact frequency formatter trims trailing zeros before 'K' and handles boundaries cleanly
+        assertEquals("1.2K", com.purestereo.eq.model.formatFrequencyCompact(1204.0))
+        assertEquals("2K", com.purestereo.eq.model.formatFrequencyCompact(1999.7))
+        assertEquals("3.15K", com.purestereo.eq.model.formatFrequencyCompact(3150.0))
+        assertEquals("10K", com.purestereo.eq.model.formatFrequencyCompact(9996.0))
+        assertEquals("32", com.purestereo.eq.model.formatFrequencyCompact(31.5, useIso32Label = true))
+        assertEquals("31", com.purestereo.eq.model.formatFrequencyCompact(31.2, useIso32Label = false))
+    }
 }
 
