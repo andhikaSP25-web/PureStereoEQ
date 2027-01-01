@@ -265,18 +265,64 @@ fun StereoCurveOverviewBox(
                     target.reset()
                     val n = pointsDb.size
                     if (n == 0) return
-                    val invDenom = 1f / (n - 1).coerceAtLeast(1)
-                    var prevX = 0f
-                    var prevY = dbToY(pointsDb[0])
-                    target.moveTo(prevX, prevY)
-                    for (i in 1 until n) {
-                        val x = (i * invDenom) * w
-                        val y = dbToY(pointsDb[i])
-                        val cx = (prevX + x) * 0.5f
-                        target.cubicTo(cx, prevY, cx, y, x, y)
-                        prevX = x
-                        prevY = y
+                    if (n == 1) {
+                        target.moveTo(0f, dbToY(pointsDb[0]))
+                        return
                     }
+                    val stepX = w / (n - 1).coerceAtLeast(1)
+                    var yPrev = dbToY(pointsDb[0])
+                    target.moveTo(0f, yPrev)
+                    if (n == 2) {
+                        target.lineTo(w, dbToY(pointsDb[1]))
+                        return
+                    }
+
+                    // Zero-allocation Fritsch-Carlson monotone cubic Hermite Bezier:
+                    // C1-smooth diagonal tangents on steep Sub-Sonic / 31-band slopes with ZERO overshoot past peaks!
+                    var yCurr = dbToY(pointsDb[1])
+                    var dPrev = (yCurr - yPrev) / stepX
+                    var mPrev = dPrev
+
+                    for (i in 1 until n - 1) {
+                        val yNext = dbToY(pointsDb[i + 1])
+                        val dNext = (yNext - yCurr) / stepX
+                        val mCurr = if (dPrev * dNext <= 0f) {
+                            0f
+                        } else {
+                            // Equal stepX simplifies harmonic mean to 2 / (1/dPrev + 1/dNext)
+                            val hm = (2f * dPrev * dNext) / (dPrev + dNext)
+                            val cap = 3f * kotlin.math.min(kotlin.math.abs(dPrev), kotlin.math.abs(dNext))
+                            hm.coerceIn(-cap, cap)
+                        }
+
+                        val x0 = (i - 1) * stepX
+                        val x1 = i * stepX
+                        val thirdStep = stepX / 3f
+                        target.cubicTo(
+                            x0 + thirdStep,
+                            (yPrev + mPrev * thirdStep).coerceIn(minY, maxY),
+                            x1 - thirdStep,
+                            (yCurr - mCurr * thirdStep).coerceIn(minY, maxY),
+                            x1,
+                            yCurr
+                        )
+
+                        yPrev = yCurr
+                        yCurr = yNext
+                        dPrev = dNext
+                        mPrev = mCurr
+                    }
+
+                    val xSecondLast = (n - 2) * stepX
+                    val thirdStep = stepX / 3f
+                    target.cubicTo(
+                        xSecondLast + thirdStep,
+                        (yPrev + mPrev * thirdStep).coerceIn(minY, maxY),
+                        w - thirdStep,
+                        (yCurr - dPrev * thirdStep).coerceIn(minY, maxY),
+                        w,
+                        yCurr
+                    )
                 }
 
                 fun drawOverZeroWarningFill(target: Path, pointsDb: FloatArray) {
@@ -285,23 +331,38 @@ fun StereoCurveOverviewBox(
                     if (n == 0) return
                     val invDenom = 1f / (n - 1).coerceAtLeast(1)
                     var inClip = false
+                    var prevX = 0f
+                    var prevDb = pointsDb[0]
+
                     for (i in 0 until n) {
                         val x = (i * invDenom) * w
                         val db = pointsDb[i]
-                        if (db > 0.1f) {
+                        if (db > 0.05f) {
                             val y = dbToY(db)
                             if (!inClip) {
-                                target.moveTo(x, zeroY)
+                                val crossX = if (i > 0 && prevDb <= 0.05f && db > prevDb) {
+                                    (prevX + ((0f - prevDb) / (db - prevDb)).coerceIn(0f, 1f) * (x - prevX))
+                                } else {
+                                    x
+                                }
+                                target.moveTo(crossX, zeroY)
                                 target.lineTo(x, y)
                                 inClip = true
                             } else {
                                 target.lineTo(x, y)
                             }
                         } else if (inClip) {
-                            target.lineTo(x, zeroY)
+                            val crossX = if (prevDb > db) {
+                                (prevX + ((prevDb - 0f) / (prevDb - db)).coerceIn(0f, 1f) * (x - prevX))
+                            } else {
+                                x
+                            }
+                            target.lineTo(crossX, zeroY)
                             target.close()
                             inClip = false
                         }
+                        prevX = x
+                        prevDb = db
                     }
                     if (inClip) {
                         target.lineTo(w, zeroY)
@@ -326,7 +387,7 @@ fun StereoCurveOverviewBox(
                         drawPath(leftPath, drawCol, style = Stroke(2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
 
                         if (!curveData.leftMuted) {
-                            val px = (curveData.leftPeakLogNorm * w).coerceIn(3.dp.toPx(), w - 3.dp.toPx())
+                            val px = (curveData.leftPeakLogNorm * w).coerceIn(2.dp.toPx(), w - 2.dp.toPx())
                             val py = dbToY(curveData.leftPeakNetDb)
                             val dotCol = if (curveData.leftPeakNetDb > 0.15f) PowerAmoledColors.ClipRed else curveMainColor
                             drawCircle(dotCol.copy(alpha = 0.35f), radius = 6.dp.toPx(), center = Offset(px, py))
@@ -346,14 +407,14 @@ fun StereoCurveOverviewBox(
                         drawPath(leftPath, lCol, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
 
                         if (!curveData.leftMuted) {
-                            val lx = (curveData.leftPeakLogNorm * w).coerceIn(3.dp.toPx(), w - 3.dp.toPx())
+                            val lx = (curveData.leftPeakLogNorm * w).coerceIn(2.dp.toPx(), w - 2.dp.toPx())
                             val ly = dbToY(curveData.leftPeakNetDb)
                             val lDot = if (curveData.leftPeakNetDb > 0.15f) PowerAmoledColors.ClipRed else leftColor
                             drawCircle(lDot, radius = 3.dp.toPx(), center = Offset(lx, ly))
                         }
 
                         if (!curveData.rightMuted) {
-                            val rx = (curveData.rightPeakLogNorm * w).coerceIn(3.dp.toPx(), w - 3.dp.toPx())
+                            val rx = (curveData.rightPeakLogNorm * w).coerceIn(2.dp.toPx(), w - 2.dp.toPx())
                             val ry = dbToY(curveData.rightPeakNetDb)
                             val rDot = if (curveData.rightPeakNetDb > 0.15f) PowerAmoledColors.ClipRed else rightColor
                             drawCircle(rDot, radius = 3.dp.toPx(), center = Offset(rx, ry))
@@ -475,6 +536,8 @@ private fun CombinedRtaOverlayCanvas(
         val count = bars.size.coerceAtLeast(1)
         val step = w / count.toFloat()
         val barW = (step * 0.70f).coerceAtLeast(1.4f)
+        val usableSpanX = (w - barW).coerceAtLeast(0f)
+        val invLast = if (count > 1) 1f / (count - 1).toFloat() else 0f
         val barColorNormal = curveMainColor.copy(alpha = 0.28f)
         val barColorClip = PowerAmoledColors.ClipRed.copy(alpha = 0.65f)
         val capColorNormal = curveMainColor.copy(alpha = 0.82f)
@@ -484,7 +547,7 @@ private fun CombinedRtaOverlayCanvas(
             val mag = bars[i].coerceIn(0f, 1f)
             val hold = holds.getOrElse(i) { 0f }.coerceIn(0f, 1f)
             val isBinClip = clips.getOrElse(i) { false }
-            val x = i * step + (step - barW) * 0.5f
+            val x = (i * invLast) * usableSpanX
 
             if (mag > 0.01f) {
                 val topY = bottomEdge - mag * rtaSpanH

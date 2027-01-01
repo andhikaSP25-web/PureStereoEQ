@@ -12,6 +12,7 @@ import androidx.compose.runtime.Immutable
 import com.purestereo.eq.model.ActiveAudioSessionInfo
 import com.purestereo.eq.model.FftBlockSize
 import com.purestereo.eq.model.OutputDeviceProfile
+import com.purestereo.eq.model.OutputRouteCategory
 import com.purestereo.eq.model.StageResolutionMode
 import com.purestereo.eq.model.StereoEqState
 import com.purestereo.eq.service.DumpedAudioSession
@@ -52,10 +53,11 @@ data class EngineTelemetry(
     val autoHeadroomDb: Float = 0f,
     val isPureUncompressed: Boolean = true,
     val outputDevice: OutputDeviceProfile = OutputDeviceProfile(
-        deviceKey = "speaker",
-        displayName = "Device Speaker",
-        routeType = "Speaker",
-        sampleRateHz = 48000
+        deviceKey = OutputRouteCategory.SPEAKER.routeKey,
+        displayName = "Speaker HP",
+        routeType = "Speaker HP",
+        sampleRateHz = 48000,
+        routeCategory = OutputRouteCategory.SPEAKER
     ),
     val lastError: String? = null
 )
@@ -102,6 +104,7 @@ class DualChannelDynamicsEngine(
         var lastInputGainR: Float = Float.NaN,
         var lastEnabled: Boolean = false,
         var lastLimiterEnabled: Boolean = false,
+        var lastSubsonicGridActive: Boolean = false,
         val openedAtMillis: Long = System.currentTimeMillis()
     )
 
@@ -121,6 +124,7 @@ class DualChannelDynamicsEngine(
     private var lastBuiltStageMode: StageResolutionMode = StageResolutionMode.TRIPLE_94
 
     private var pendingUpdateJob: Job? = null
+    private var deviceRefreshFollowUpJob: Job? = null
     private var latestComputation: Pair<BiquadDspMath.EffectiveChannelComputation, BiquadDspMath.EffectiveChannelComputation>? = null
 
     private val _telemetry = MutableStateFlow(EngineTelemetry())
@@ -132,9 +136,19 @@ class DualChannelDynamicsEngine(
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
             refreshHardwareAudioInfo()
+            scheduleDelayedHardwareRecheck()
         }
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            refreshHardwareAudioInfo()
+            scheduleDelayedHardwareRecheck()
+        }
+    }
+
+    private fun scheduleDelayedHardwareRecheck() {
+        deviceRefreshFollowUpJob?.cancel()
+        deviceRefreshFollowUpJob = scope.launch {
+            delay(260L)
             refreshHardwareAudioInfo()
         }
     }
@@ -164,42 +178,54 @@ class DualChannelDynamicsEngine(
             ?.streamSampleRateHz
         val effectiveSr = activeSessionSr ?: hardwareSampleRateHz
 
-        val prevKey = _telemetry.value.outputDevice.deviceKey
+        val prevDevice = _telemetry.value.outputDevice
         _telemetry.value = _telemetry.value.copy(
             sampleRateHz = effectiveSr,
             framesPerBuffer = frames,
             outputDevice = outDevice
         )
-        if (prevKey != outDevice.deviceKey) {
+        if (prevDevice.routeCategory != outDevice.routeCategory || prevDevice.deviceKey != outDevice.deviceKey) {
             _outputDeviceChanged.value = outDevice
+        }
+    }
+
+    private fun classifyExternalOutputCategory(type: Int): Pair<OutputRouteCategory, Int>? {
+        return when {
+            type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                type == AudioDeviceInfo.TYPE_USB_ACCESSORY -> OutputRouteCategory.USB to 1
+            type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                type == AudioDeviceInfo.TYPE_HEARING_AID ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    (type == AudioDeviceInfo.TYPE_BLE_HEADSET || type == AudioDeviceInfo.TYPE_BLE_SPEAKER)) ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    type == AudioDeviceInfo.TYPE_BLE_BROADCAST) -> OutputRouteCategory.BLUETOOTH to 2
+            type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                type == AudioDeviceInfo.TYPE_LINE_ANALOG -> OutputRouteCategory.WIRED to 3
+            else -> null
         }
     }
 
     private fun detectActiveOutputDevice(defaultSampleRate: Int): OutputDeviceProfile {
         val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-        val external = outputs.firstOrNull { info ->
-            info.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
-                info.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
-                info.type == AudioDeviceInfo.TYPE_USB_ACCESSORY ||
-                info.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    (info.type == AudioDeviceInfo.TYPE_BLE_HEADSET || info.type == AudioDeviceInfo.TYPE_BLE_SPEAKER)) ||
-                info.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                info.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                info.type == AudioDeviceInfo.TYPE_LINE_ANALOG
+        var bestExternal: AudioDeviceInfo? = null
+        var bestCategory: OutputRouteCategory? = null
+        var bestPriority = Int.MAX_VALUE
+
+        for (info in outputs) {
+            val classified = classifyExternalOutputCategory(info.type) ?: continue
+            if (classified.second < bestPriority) {
+                bestPriority = classified.second
+                bestCategory = classified.first
+                bestExternal = info
+            }
         }
 
-        if (external != null) {
-            val routeType = when (external.type) {
-                AudioDeviceInfo.TYPE_USB_HEADSET,
-                AudioDeviceInfo.TYPE_USB_DEVICE,
-                AudioDeviceInfo.TYPE_USB_ACCESSORY -> "USB DAC"
-                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth A2DP"
-                AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-                AudioDeviceInfo.TYPE_WIRED_HEADSET,
-                AudioDeviceInfo.TYPE_LINE_ANALOG -> "Wired Jack"
-                else -> "Bluetooth LE"
-            }
+        val external = bestExternal
+        val category = bestCategory
+        if (external != null && category != null) {
+            val routeType = category.label
             val rawName = try {
                 external.productName?.toString()?.trim().orEmpty()
             } catch (_: SecurityException) {
@@ -211,20 +237,23 @@ class DualChannelDynamicsEngine(
                 routeType
             }
             val maxRate = external.sampleRates?.maxOrNull()?.takeIf { it in 44100..384000 } ?: defaultSampleRate
-            val safeKey = "${routeType.lowercase().replace(' ', '_')}_${rawName.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_')}"
+            val slug = rawName.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_')
+            val safeKey = if (slug.isNotBlank()) "${category.routeKey}_$slug" else category.routeKey
             return OutputDeviceProfile(
-                deviceKey = safeKey.ifBlank { routeType.lowercase() },
+                deviceKey = safeKey,
                 displayName = friendly,
                 routeType = routeType,
-                sampleRateHz = defaultSampleRate.coerceAtMost(maxRate)
+                sampleRateHz = defaultSampleRate.coerceAtMost(maxRate),
+                routeCategory = category
             )
         }
 
         return OutputDeviceProfile(
-            deviceKey = "builtin_speaker",
-            displayName = "Phone Speaker",
-            routeType = "Speaker",
-            sampleRateHz = defaultSampleRate
+            deviceKey = OutputRouteCategory.SPEAKER.routeKey,
+            displayName = "Speaker HP",
+            routeType = OutputRouteCategory.SPEAKER.label,
+            sampleRateHz = defaultSampleRate,
+            routeCategory = OutputRouteCategory.SPEAKER
         )
     }
 
@@ -345,10 +374,17 @@ class DualChannelDynamicsEngine(
             reconcileGlobalMixExclusivityLocked()
 
             val sr = resolvePrimarySampleRateHzLocked().toDouble()
-            val effectiveStageMode = sessions.values.firstOrNull()?.actualStageMode ?: state.stageResolutionMode
+            val effectiveStageMode = sessions.values
+                .filter { it.sessionId > 0 }
+                .maxByOrNull { it.openedAtMillis }
+                ?.actualStageMode
+                ?: sessions[0]?.actualStageMode
+                ?: state.stageResolutionMode
 
             val scaledLeft = state.leftChannel.scaledForDsp(state.eqScalePercent)
             val scaledRight = state.rightChannel.scaledForDsp(state.eqScalePercent)
+            val subOn = state.subsonicEnabled
+            val subHz = state.subsonicFreqHz.toDouble()
 
             val computed = BiquadDspMath.computeStereoDynamicsSpecs(
                 left = scaledLeft,
@@ -359,14 +395,18 @@ class DualChannelDynamicsEngine(
                 autoPreampHeadroom = state.autoPreampHeadroom,
                 headroomMarginDb = state.headroomMarginDb,
                 sampleRateHz = sr,
-                stageMode = effectiveStageMode
+                stageMode = effectiveStageMode,
+                subsonicEnabled = subOn,
+                subsonicFreqHz = subHz
             )
             latestComputation = computed
             val (leftSpec, rightSpec) = computed
 
             for (holder in sessions.values) {
-                // Recompute specifically if a session fell back to a different stage mode
-                val (hLeft, hRight) = if (holder.actualStageMode == effectiveStageMode) {
+                // Recompute specifically if a session fell back to a different stage mode or sample rate
+                val (hLeft, hRight) = if (holder.actualStageMode == effectiveStageMode &&
+                    holder.streamSampleRateHz == sr.toInt()
+                ) {
                     leftSpec to rightSpec
                 } else {
                     BiquadDspMath.computeStereoDynamicsSpecs(
@@ -378,7 +418,9 @@ class DualChannelDynamicsEngine(
                         autoPreampHeadroom = state.autoPreampHeadroom,
                         headroomMarginDb = state.headroomMarginDb,
                         sampleRateHz = holder.streamSampleRateHz.toDouble(),
-                        stageMode = holder.actualStageMode
+                        stageMode = holder.actualStageMode,
+                        subsonicEnabled = subOn,
+                        subsonicFreqHz = subHz
                     )
                 }
                 pushSpecDiffToHolderLocked(holder, hLeft, hRight, state, forceFullPush = structuralChange)
@@ -507,7 +549,9 @@ class DualChannelDynamicsEngine(
                 autoPreampHeadroom = latestState.autoPreampHeadroom,
                 headroomMarginDb = latestState.headroomMarginDb,
                 sampleRateHz = effectiveSr.toDouble(),
-                stageMode = actualMode
+                stageMode = actualMode,
+                subsonicEnabled = latestState.subsonicEnabled,
+                subsonicFreqHz = latestState.subsonicFreqHz.toDouble()
             )
 
             for (i in 0 until stageBandCount) {
@@ -598,7 +642,8 @@ class DualChannelDynamicsEngine(
                 lastInputGainL = leftSpec.effectiveInputGainDb,
                 lastInputGainR = rightSpec.effectiveInputGainDb,
                 lastEnabled = latestState.masterEnabled,
-                lastLimiterEnabled = latestState.safetyCeilingLimiter
+                lastLimiterEnabled = latestState.safetyCeilingLimiter,
+                lastSubsonicGridActive = latestState.subsonicEnabled
             )
             Log.i(tag, "Attached $actualMode (${actualMode.steps}-step) DP session=$sessionId ($appLabel) sr=${effectiveSr}Hz block=$blockSize")
         } catch (t: Throwable) {
@@ -678,7 +723,9 @@ class DualChannelDynamicsEngine(
             autoPreampHeadroom = latestState.autoPreampHeadroom,
             headroomMarginDb = latestState.headroomMarginDb,
             sampleRateHz = holder.streamSampleRateHz.toDouble(),
-            stageMode = holder.actualStageMode
+            stageMode = holder.actualStageMode,
+            subsonicEnabled = latestState.subsonicEnabled,
+            subsonicFreqHz = latestState.subsonicFreqHz.toDouble()
         )
         pushSpecDiffToHolderLocked(holder, computed.first, computed.second, latestState, forceFullPush)
     }
@@ -693,75 +740,132 @@ class DualChannelDynamicsEngine(
         try {
             val inL = leftSpec.effectiveInputGainDb
             val inR = rightSpec.effectiveInputGainDb
+            val cutoffGridChanged = holder.lastSubsonicGridActive != state.subsonicEnabled
             val reducingHeadroom = (!holder.lastInputGainL.isNaN() && inL < holder.lastInputGainL) ||
                 (!holder.lastInputGainR.isNaN() && inR < holder.lastInputGainR)
 
             if (reducingHeadroom) pushInputGainsIfChanged(holder, inL, inR, forceFullPush)
 
-            // 1. PreEQ diff-only update
-            for (i in 0 until stageBandCount) {
-                val gL = leftSpec.preEqBands[i].gainDb
-                if (forceFullPush || abs(gL - holder.lastPreGainsL[i]) >= 0.04f) {
-                    val b = holder.preEqLeft.getBand(i)
-                    b.isEnabled = true
-                    b.cutoffFrequency = leftSpec.preEqBands[i].cutoffFreqHz
-                    b.gain = gL
-                    holder.dp.setPreEqBandByChannelIndex(0, i, b)
-                    holder.lastPreGainsL[i] = gL
-                }
-                val gR = rightSpec.preEqBands[i].gainDb
-                if (forceFullPush || abs(gR - holder.lastPreGainsR[i]) >= 0.04f) {
-                    val b = holder.preEqRight.getBand(i)
-                    b.isEnabled = true
-                    b.cutoffFrequency = rightSpec.preEqBands[i].cutoffFreqHz
-                    b.gain = gR
-                    holder.dp.setPreEqBandByChannelIndex(1, i, b)
-                    holder.lastPreGainsR[i] = gR
-                }
-            }
-
-            // 2. Pure Static-Linear MBC diff-only update (94-step mode)
-            if (holder.actualStageMode == StageResolutionMode.TRIPLE_94 &&
-                holder.linMbcLeft != null && holder.linMbcRight != null
-            ) {
+            if (cutoffGridChanged) {
+                // Atomic whole-stage push when cutoff frequency grid shifts (12 Hz <-> 20 Hz)
+                // so per-band cutoff updates never momentarily violate AOSP monotonic ordering.
                 for (i in 0 until stageBandCount) {
-                    val gL = leftSpec.linearMbcBands[i].gainDb
-                    if (forceFullPush || abs(gL - holder.lastMbcGainsL[i]) >= 0.04f) {
-                        val b = holder.linMbcLeft.getBand(i)
-                        configureLinearMbcBand(b, leftSpec.linearMbcBands[i].cutoffFreqHz, gL)
-                        holder.dp.setMbcBandByChannelIndex(0, i, b)
-                        holder.lastMbcGainsL[i] = gL
+                    holder.preEqLeft.getBand(i).apply {
+                        isEnabled = true
+                        cutoffFrequency = leftSpec.preEqBands[i].cutoffFreqHz
+                        gain = leftSpec.preEqBands[i].gainDb
                     }
-                    val gR = rightSpec.linearMbcBands[i].gainDb
-                    if (forceFullPush || abs(gR - holder.lastMbcGainsR[i]) >= 0.04f) {
-                        val b = holder.linMbcRight.getBand(i)
-                        configureLinearMbcBand(b, rightSpec.linearMbcBands[i].cutoffFreqHz, gR)
-                        holder.dp.setMbcBandByChannelIndex(1, i, b)
-                        holder.lastMbcGainsR[i] = gR
+                    holder.preEqRight.getBand(i).apply {
+                        isEnabled = true
+                        cutoffFrequency = rightSpec.preEqBands[i].cutoffFreqHz
+                        gain = rightSpec.preEqBands[i].gainDb
+                    }
+                    holder.lastPreGainsL[i] = leftSpec.preEqBands[i].gainDb
+                    holder.lastPreGainsR[i] = rightSpec.preEqBands[i].gainDb
+
+                    if (holder.actualStageMode == StageResolutionMode.TRIPLE_94 &&
+                        holder.linMbcLeft != null && holder.linMbcRight != null
+                    ) {
+                        configureLinearMbcBand(holder.linMbcLeft.getBand(i), leftSpec.linearMbcBands[i].cutoffFreqHz, leftSpec.linearMbcBands[i].gainDb)
+                        configureLinearMbcBand(holder.linMbcRight.getBand(i), rightSpec.linearMbcBands[i].cutoffFreqHz, rightSpec.linearMbcBands[i].gainDb)
+                        holder.lastMbcGainsL[i] = leftSpec.linearMbcBands[i].gainDb
+                        holder.lastMbcGainsR[i] = rightSpec.linearMbcBands[i].gainDb
+                    }
+
+                    if (holder.postEqLeft != null && holder.postEqRight != null) {
+                        holder.postEqLeft.getBand(i).apply {
+                            isEnabled = true
+                            cutoffFrequency = leftSpec.postEqBands[i].cutoffFreqHz
+                            gain = leftSpec.postEqBands[i].gainDb
+                        }
+                        holder.postEqRight.getBand(i).apply {
+                            isEnabled = true
+                            cutoffFrequency = rightSpec.postEqBands[i].cutoffFreqHz
+                            gain = rightSpec.postEqBands[i].gainDb
+                        }
+                        holder.lastPostGainsL[i] = leftSpec.postEqBands[i].gainDb
+                        holder.lastPostGainsR[i] = rightSpec.postEqBands[i].gainDb
                     }
                 }
-            }
-
-            // 3. PostEQ diff-only update (94-step & 63-step modes)
-            if (holder.postEqLeft != null && holder.postEqRight != null) {
+                holder.dp.setPreEqByChannelIndex(0, holder.preEqLeft)
+                holder.dp.setPreEqByChannelIndex(1, holder.preEqRight)
+                if (holder.actualStageMode == StageResolutionMode.TRIPLE_94 &&
+                    holder.linMbcLeft != null && holder.linMbcRight != null
+                ) {
+                    holder.dp.setMbcByChannelIndex(0, holder.linMbcLeft)
+                    holder.dp.setMbcByChannelIndex(1, holder.linMbcRight)
+                }
+                if (holder.postEqLeft != null && holder.postEqRight != null) {
+                    holder.dp.setPostEqByChannelIndex(0, holder.postEqLeft)
+                    holder.dp.setPostEqByChannelIndex(1, holder.postEqRight)
+                }
+                holder.lastSubsonicGridActive = state.subsonicEnabled
+            } else {
+                // 1. PreEQ diff-only update
                 for (i in 0 until stageBandCount) {
-                    val gL = leftSpec.postEqBands[i].gainDb
-                    if (forceFullPush || abs(gL - holder.lastPostGainsL[i]) >= 0.04f) {
-                        val b = holder.postEqLeft.getBand(i)
+                    val gL = leftSpec.preEqBands[i].gainDb
+                    if (forceFullPush || abs(gL - holder.lastPreGainsL[i]) >= 0.04f) {
+                        val b = holder.preEqLeft.getBand(i)
                         b.isEnabled = true
-                        b.cutoffFrequency = leftSpec.postEqBands[i].cutoffFreqHz
+                        b.cutoffFrequency = leftSpec.preEqBands[i].cutoffFreqHz
                         b.gain = gL
-                        holder.dp.setPostEqBandByChannelIndex(0, i, b)
-                        holder.lastPostGainsL[i] = gL
+                        holder.dp.setPreEqBandByChannelIndex(0, i, b)
+                        holder.lastPreGainsL[i] = gL
                     }
-                    val gR = rightSpec.postEqBands[i].gainDb
-                    if (forceFullPush || abs(gR - holder.lastPostGainsR[i]) >= 0.04f) {
-                        val b = holder.postEqRight.getBand(i)
+                    val gR = rightSpec.preEqBands[i].gainDb
+                    if (forceFullPush || abs(gR - holder.lastPreGainsR[i]) >= 0.04f) {
+                        val b = holder.preEqRight.getBand(i)
                         b.isEnabled = true
-                        b.cutoffFrequency = rightSpec.postEqBands[i].cutoffFreqHz
+                        b.cutoffFrequency = rightSpec.preEqBands[i].cutoffFreqHz
                         b.gain = gR
-                        holder.dp.setPostEqBandByChannelIndex(1, i, b)
-                        holder.lastPostGainsR[i] = gR
+                        holder.dp.setPreEqBandByChannelIndex(1, i, b)
+                        holder.lastPreGainsR[i] = gR
+                    }
+                }
+
+                // 2. Pure Static-Linear MBC diff-only update (94-step mode)
+                if (holder.actualStageMode == StageResolutionMode.TRIPLE_94 &&
+                    holder.linMbcLeft != null && holder.linMbcRight != null
+                ) {
+                    for (i in 0 until stageBandCount) {
+                        val gL = leftSpec.linearMbcBands[i].gainDb
+                        if (forceFullPush || abs(gL - holder.lastMbcGainsL[i]) >= 0.04f) {
+                            val b = holder.linMbcLeft.getBand(i)
+                            configureLinearMbcBand(b, leftSpec.linearMbcBands[i].cutoffFreqHz, gL)
+                            holder.dp.setMbcBandByChannelIndex(0, i, b)
+                            holder.lastMbcGainsL[i] = gL
+                        }
+                        val gR = rightSpec.linearMbcBands[i].gainDb
+                        if (forceFullPush || abs(gR - holder.lastMbcGainsR[i]) >= 0.04f) {
+                            val b = holder.linMbcRight.getBand(i)
+                            configureLinearMbcBand(b, rightSpec.linearMbcBands[i].cutoffFreqHz, gR)
+                            holder.dp.setMbcBandByChannelIndex(1, i, b)
+                            holder.lastMbcGainsR[i] = gR
+                        }
+                    }
+                }
+
+                // 3. PostEQ diff-only update (94-step & 63-step modes)
+                if (holder.postEqLeft != null && holder.postEqRight != null) {
+                    for (i in 0 until stageBandCount) {
+                        val gL = leftSpec.postEqBands[i].gainDb
+                        if (forceFullPush || abs(gL - holder.lastPostGainsL[i]) >= 0.04f) {
+                            val b = holder.postEqLeft.getBand(i)
+                            b.isEnabled = true
+                            b.cutoffFrequency = leftSpec.postEqBands[i].cutoffFreqHz
+                            b.gain = gL
+                            holder.dp.setPostEqBandByChannelIndex(0, i, b)
+                            holder.lastPostGainsL[i] = gL
+                        }
+                        val gR = rightSpec.postEqBands[i].gainDb
+                        if (forceFullPush || abs(gR - holder.lastPostGainsR[i]) >= 0.04f) {
+                            val b = holder.postEqRight.getBand(i)
+                            b.isEnabled = true
+                            b.cutoffFrequency = rightSpec.postEqBands[i].cutoffFreqHz
+                            b.gain = gR
+                            holder.dp.setPostEqBandByChannelIndex(1, i, b)
+                            holder.lastPostGainsR[i] = gR
+                        }
                     }
                 }
             }
@@ -864,6 +968,7 @@ class DualChannelDynamicsEngine(
 
     fun releaseAll() {
         pendingUpdateJob?.cancel()
+        deviceRefreshFollowUpJob?.cancel()
         audioManager.unregisterAudioDeviceCallback(deviceCallback)
         for (sid in sessions.keys.toList()) {
             releaseSessionLocked(sid)

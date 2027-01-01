@@ -191,6 +191,8 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
         val identical = state.isChannelsIdentical
         val leftMuted = state.leftChannel.isChannelMuted
         val rightMuted = state.rightChannel.isChannelMuted
+        val subOn = state.subsonicEnabled
+        val subHz = state.subsonicFreqHz.toDouble()
 
         // Build each channel's biquad evaluator ONCE and reuse for curve + peak + Split RTA + Combined RTA
         val evalL = BiquadDspMath.createChannelEvaluator(
@@ -198,7 +200,9 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
             mode = state.eqMode,
             topology = state.eqTopology,
             sampleRateHz = sr,
-            smoothnessQMultiplier = state.smoothnessQMultiplier
+            smoothnessQMultiplier = state.smoothnessQMultiplier,
+            subsonicEnabled = subOn,
+            subsonicFreqHz = subHz
         )
         val evalR = if (identical) {
             evalL
@@ -208,7 +212,9 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
                 mode = state.eqMode,
                 topology = state.eqTopology,
                 sampleRateHz = sr,
-                smoothnessQMultiplier = state.smoothnessQMultiplier
+                smoothnessQMultiplier = state.smoothnessQMultiplier,
+                subsonicEnabled = subOn,
+                subsonicFreqHz = subHz
             )
         }
 
@@ -258,7 +264,7 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Feed exact post-EQ net transfer curves using precomputed RTA bar center tables (zero allocations)
+        // Feed exact post-EQ net transfer curves (including 240-pt high-res curves for per-FFT-bin sub-Hz RTA)
         val splitCenters = LiveAudioSpectrumAnalyzer.SPLIT_CENTERS_HZ
         val combCenters = LiveAudioSpectrumAnalyzer.COMBINED_CENTERS_HZ
 
@@ -291,7 +297,9 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
             rightNet64Db = rtaRight64,
             masterEnabled = state.masterEnabled,
             leftMuted = leftMuted,
-            rightMuted = rightMuted
+            rightMuted = rightMuted,
+            leftNet240Db = netLeft,
+            rightNet240Db = netRight
         )
 
         StereoCurveUiData(
@@ -384,6 +392,9 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleSafetyLimiter() = repository.setSafetyCeilingLimiter(!eqState.value.safetyCeilingLimiter)
     fun toggleSlidersLocked() = repository.setSlidersLocked(!eqState.value.slidersLocked)
     fun setEqScalePercent(percent: Int) = repository.setEqScalePercent(percent)
+    fun setSubsonicEnabled(enabled: Boolean) = repository.setSubsonicEnabled(enabled)
+    fun setSubsonicFreqHz(freqHz: Int) = repository.setSubsonicFreqHz(freqHz)
+    fun setAutoDevicePresetEnabled(enabled: Boolean) = repository.setAutoDevicePresetEnabled(enabled)
     fun setThemeColorIndex(target: ThemeColorTarget, colorIndex: Int) =
         repository.setThemeColorIndex(target, colorIndex)
     fun resetThemeColors() = repository.resetThemeColors()
@@ -420,9 +431,13 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     fun deletePreset(id: String) = repository.deletePreset(id)
     fun deleteAllBuiltInPresets() = repository.deleteAllBuiltInPresets()
 
+    fun bindPresetToRoute(routeKey: String, presetId: String?) {
+        repository.bindPresetToRoute(routeKey, presetId)
+    }
+
     fun bindPresetToCurrentDevice(presetId: String?) {
-        val key = telemetry.value.outputDevice.deviceKey
-        repository.bindPresetToDevice(key, presetId)
+        val key = telemetry.value.outputDevice.routeCategory.routeKey
+        repository.bindPresetToRoute(key, presetId)
     }
 
     override fun onCleared() {

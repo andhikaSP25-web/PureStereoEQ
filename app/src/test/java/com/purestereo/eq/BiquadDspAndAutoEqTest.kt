@@ -558,5 +558,163 @@ class BiquadDspAndAutoEqTest {
         assertEquals("32", com.purestereo.eq.model.formatFrequencyCompact(31.5, useIso32Label = true))
         assertEquals("31", com.purestereo.eq.model.formatFrequencyCompact(31.2, useIso32Label = false))
     }
+
+    @Test
+    fun subsonicFourthOrderButterworthFilterDeliversExactMinus3DbCutoffZeroRippleAnd94StepFidelity() {
+        val flat = ChannelProfile()
+        // Flat EQ without Sub-Sonic anchors deterministically at 1000 Hz (0.0 dB)
+        val flatEval = BiquadDspMath.createChannelEvaluator(flat, EqMode.GRAPHIC, EqTopology.CASCADE, 48000.0, 1.0)
+        val (flatPeakDb, flatPeakHz) = BiquadDspMath.findExactPeak(flatEval, flat.graphicBands)
+        assertEquals(0.0, flatPeakDb, 0.001)
+        assertEquals(1000.0, flatPeakHz, 0.001)
+
+        for (fc in listOf(20.0, 25.0, 30.0, 35.0)) {
+            val eval = BiquadDspMath.createChannelEvaluator(
+                channel = flat,
+                mode = EqMode.GRAPHIC,
+                topology = EqTopology.CASCADE,
+                sampleRateHz = 48000.0,
+                smoothnessQMultiplier = 1.0,
+                subsonicEnabled = true,
+                subsonicFreqHz = fc
+            )
+            // Exact -3.01 dB 4th-order Butterworth cutoff
+            assertEquals("Expected -3.01 dB at fc=$fc Hz", -3.0103, eval(fc), 0.02)
+            // Zero passband ripple and < 0.025 dB attenuation at 2 * fc (kick-drum punch untouched!)
+            assertEquals("Expected flat passband at 2*fc=${2 * fc} Hz", -0.017, eval(fc * 2.0), 0.01)
+            assertEquals(0.0, eval(1000.0), 0.0005)
+            // Steep 24 dB/octave rumble rejection one octave below cutoff
+            assertTrue("Expected <= -23.9 dB at fc/2=${fc * 0.5} Hz, got ${eval(fc * 0.5)}", eval(fc * 0.5) <= -23.9)
+
+            // Flat passband above Sub-Sonic still anchors Peak EQ cleanly to 1000 Hz (0.0 dB)
+            val (subFlatPeakDb, subFlatPeakHz) = BiquadDspMath.findExactPeak(eval, flat.graphicBands)
+            assertEquals(0.0, subFlatPeakDb, 0.001)
+            assertEquals(1000.0, subFlatPeakHz, 0.001)
+        }
+
+        // Verify 94-step triple-stage solver extends hardware grid down to 12 Hz with < 0.15 dB error
+        val (specSub, _) = BiquadDspMath.computeStereoDynamicsSpecs(
+            left = flat,
+            right = flat,
+            mode = EqMode.GRAPHIC,
+            topology = EqTopology.CASCADE,
+            sampleRateHz = 48000.0,
+            stageMode = StageResolutionMode.TRIPLE_94,
+            subsonicEnabled = true,
+            subsonicFreqHz = 30.0
+        )
+        assertTrue("Expected lowest fine center < 13.5 Hz when Sub-Sonic active, got ${specSub.fineCenterFreqsHz.first()}",
+            specSub.fineCenterFreqsHz.first() < 13.5)
+        for (k in 0 until 31) {
+            assertTrue(specSub.preEqBands[k].cutoffFreqHz < specSub.preEqBands[k + 1].cutoffFreqHz)
+            assertTrue(specSub.linearMbcBands[k].cutoffFreqHz < specSub.linearMbcBands[k + 1].cutoffFreqHz)
+            assertTrue(specSub.postEqBands[k].cutoffFreqHz < specSub.postEqBands[k + 1].cutoffFreqHz)
+        }
+        var maxErr = 0.0
+        for (j in 0 until BiquadDspMath.TRIPLE_FINE_COUNT) {
+            val combined = specSub.preEqBands[j / 3].gainDb +
+                specSub.linearMbcBands[(j + 1) / 3].gainDb +
+                specSub.postEqBands[(j + 2) / 3].gainDb
+            val err = abs(combined - specSub.fineCompositeGainsDb[j])
+            if (err > maxErr) maxErr = err
+        }
+        assertTrue("Expected Sub-Sonic 94-step reconstruction error < 0.15 dB, got $maxErr dB", maxErr < 0.15)
+    }
+
+    @Test
+    fun perBinPostEqRtaResolvesIndependentStereoPeaksAcrossSteepSlopesWithoutAmplifyingSilence() {
+        val nFft = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.FFT_SIZE
+        val binCount = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.FFT_BIN_COUNT
+        val fs = 48000.0
+        val binW = fs / nFft
+
+        // 1. Two simultaneous tones inside one 1/3-octave band (180 Hz @ -10 dBFS & 225 Hz @ -12 dBFS, 3.84 bins apart)
+        val ring = FloatArray(nFft)
+        val re = FloatArray(nFft)
+        val im = FloatArray(nFft)
+        val rawBinsDb = FloatArray(binCount)
+        val ampLow = 32767.0 * Math.pow(10.0, -10.0 / 20.0)
+        val ampHigh = 32767.0 * Math.pow(10.0, -12.0 / 20.0)
+        for (n in 0 until nFft) {
+            val s16 = kotlin.math.round(
+                ampLow * kotlin.math.sin(2.0 * Math.PI * 180.0 * n / fs) +
+                    ampHigh * kotlin.math.sin(2.0 * Math.PI * 225.0 * n / fs + 0.7)
+            ).toInt().coerceIn(-32768, 32767)
+            val smp = (((s16 + s16) + (1 shl 8)) shr 9).coerceIn(-128, 127)
+            ring[n] = smp / 127.5f
+        }
+        com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.computeHannFloatFftBinsDb(
+            ringPcm = ring,
+            validSamples = nFft,
+            fftRe = re,
+            fftIm = im,
+            outBinsDb = rawBinsDb
+        )
+
+        // Left channel boosts >200 Hz (+8 dB) and cuts <200 Hz (-12 dB); Right channel does the exact opposite
+        val gainL = FloatArray(binCount) { k -> if (k * binW >= 200.0) 8.0f else -12.0f }
+        val gainR = FloatArray(binCount) { k -> if (k * binW < 200.0) 6.0f else -12.0f }
+
+        val (postDbL, postHzL) = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.samplePostEqParabolicBandPeak(
+            rawBinsDb = rawBinsDb,
+            binGainOffsetDb = gainL,
+            binCount = binCount,
+            binWidthHz = binW,
+            nyquistHz = 20000.0,
+            fLow = 170.0,
+            fCenter = 202.0,
+            fHigh = 238.0
+        )
+        val (postDbR, postHzR) = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.samplePostEqParabolicBandPeak(
+            rawBinsDb = rawBinsDb,
+            binGainOffsetDb = gainR,
+            binCount = binCount,
+            binWidthHz = binW,
+            nyquistHz = 20000.0,
+            fLow = 170.0,
+            fCenter = 202.0,
+            fHigh = 238.0
+        )
+
+        assertTrue("Expected Left post-EQ peak at 225 Hz ± 0.45 Hz, got $postHzL Hz", abs(postHzL - 225.0) <= 0.45)
+        assertEquals(-4.0f, postDbL, 0.45f)
+        assertTrue("Expected Right post-EQ peak at 180 Hz ± 0.45 Hz, got $postHzR Hz", abs(postHzR - 180.0) <= 0.45)
+        assertEquals(-4.0f, postDbR, 0.45f)
+
+        // Silent band (5 kHz..6 kHz) with +24 dB EQ boost must NOT amplify noise floor into fake RTA bars
+        val hugeBoost = FloatArray(binCount) { 24.0f }
+        val (silentDb, _) = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.samplePostEqParabolicBandPeak(
+            rawBinsDb = rawBinsDb,
+            binGainOffsetDb = hugeBoost,
+            binCount = binCount,
+            binWidthHz = binW,
+            nyquistHz = 20000.0,
+            fLow = 5000.0,
+            fCenter = 5500.0,
+            fHigh = 6000.0
+        )
+        val resolvedSilent = com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer.evaluateResolvedPostEqPair(
+            postLeftDb = silentDb,
+            postRightDb = silentDb,
+            trueNetGainLeftDb = 24.0f,
+            trueNetGainRightDb = 24.0f,
+            leftMuted = false,
+            rightMuted = false
+        )
+        assertTrue(!resolvedSilent.hasSignal)
+        assertEquals(0f, resolvedSilent.normLeft, 0.0001f)
+    }
+
+    @Test
+    fun outputRouteCategoriesCoverAllFourHardwareOutputsCleanly() {
+        val categories = com.purestereo.eq.model.OutputRouteCategory.entries
+        assertEquals(4, categories.size)
+        assertEquals(4, categories.map { it.routeKey }.distinct().size)
+        val labels = categories.map { it.label }.toSet()
+        assertTrue("Speaker HP" in labels)
+        assertTrue("Headset Kabel" in labels)
+        assertTrue("Bluetooth" in labels)
+        assertTrue("USB Audio / DAC" in labels)
+    }
 }
 

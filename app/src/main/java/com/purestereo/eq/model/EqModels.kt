@@ -203,6 +203,9 @@ data class StereoEqState(
     val activePresetName: String = "Flat",
     val slidersLocked: Boolean = false,
     val eqScalePercent: Int = 100,
+    val subsonicEnabled: Boolean = false,
+    val subsonicFreqHz: Int = 25,
+    val autoDevicePresetEnabled: Boolean = false,
     val eqFaderColorIndex: Int = 6,
     val leftChannelColorIndex: Int = 0,
     val rightChannelColorIndex: Int = 10,
@@ -238,12 +241,23 @@ data class ActiveAudioSessionInfo(
     val openedAtMillis: Long = System.currentTimeMillis()
 )
 
+enum class OutputRouteCategory(
+    val routeKey: String,
+    val label: String
+) {
+    SPEAKER("route_speaker", "Speaker HP"),
+    WIRED("route_wired", "Headset Kabel"),
+    BLUETOOTH("route_bluetooth", "Bluetooth"),
+    USB("route_usb", "USB Audio / DAC")
+}
+
 @Immutable
 data class OutputDeviceProfile(
     val deviceKey: String,
     val displayName: String,
     val routeType: String,
-    val sampleRateHz: Int
+    val sampleRateHz: Int,
+    val routeCategory: OutputRouteCategory = OutputRouteCategory.SPEAKER
 )
 
 fun formatFrequencyCompact(freqHz: Double, useIso32Label: Boolean = false): String {

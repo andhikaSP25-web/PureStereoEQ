@@ -47,6 +47,11 @@ object BiquadDspMath {
 
     const val MIN_FREQ_HZ = 20.0
     const val MAX_FREQ_HZ = 20000.0
+    const val SUBSONIC_MIN_HZ = 20.0
+    const val SUBSONIC_MAX_HZ = 35.0
+    private const val SUBSONIC_DSP_MIN_FREQ_HZ = 12.0
+    private const val BUTTERWORTH_4TH_Q1 = 0.541196100146197 // 1 / (2 * cos(pi/8))
+    private const val BUTTERWORTH_4TH_Q2 = 1.3065629638763765 // 1 / (2 * sin(pi/8))
     const val CURVE_POINT_COUNT = 240
     private const val PEAK_GRID_STEPS = 360
 
@@ -310,6 +315,31 @@ object BiquadDspMath {
     }
 
     /**
+     * 4th-Order (24 dB/octave) Maximally-Flat Butterworth Sub-Sonic High-Pass Cascade (20–35 Hz).
+     * Delivers exact -3.01 dB at [cutoffHz], 0.000 dB passband ripple (< 0.02 dB at 2*fc),
+     * and steep rumble protection below cutoff, unaffected by eqScalePercent or smoothnessQMultiplier.
+     */
+    fun buildSubsonicHighPassCascade(
+        enabled: Boolean,
+        cutoffHz: Double,
+        sampleRateHz: Double
+    ): List<BiquadCoeffs> {
+        if (!enabled) return emptyList()
+        val fc = cutoffHz.coerceIn(SUBSONIC_MIN_HZ, SUBSONIC_MAX_HZ)
+        val stage1 = designBiquad(
+            EqBand(-20, fc, 0.0, BUTTERWORTH_4TH_Q1, FilterType.HIGH_PASS, true),
+            sampleRateHz,
+            1.0
+        )
+        val stage2 = designBiquad(
+            EqBand(-21, fc, 0.0, BUTTERWORTH_4TH_Q2, FilterType.HIGH_PASS, true),
+            sampleRateHz,
+            1.0
+        )
+        return listOf(stage1, stage2)
+    }
+
+    /**
      * Builds the true series 64-bit Biquad Cascade for a single channel (used for BOTH Graphic Cascade & Parametric PEQ).
      * For Graphic mode, always applies exact ISO fractional-octave Q (10-band=1.414, 15-band=2.145, 31-band=4.318)
      * scaled by [smoothnessQMultiplier] so saved presets and live edits stay 100% consistent with v3.2.4.
@@ -318,7 +348,9 @@ object BiquadDspMath {
         channel: ChannelProfile,
         mode: EqMode,
         sampleRateHz: Double,
-        smoothnessQMultiplier: Double
+        smoothnessQMultiplier: Double,
+        subsonicEnabled: Boolean = false,
+        subsonicFreqHz: Double = 25.0
     ): List<BiquadCoeffs> {
         val bands = channel.activeBands(mode)
         val qMult = if (mode == EqMode.GRAPHIC) smoothnessQMultiplier else 1.0
@@ -332,7 +364,7 @@ object BiquadDspMath {
         } else {
             null
         }
-        val filters = ArrayList<BiquadCoeffs>(bands.size + 2)
+        val filters = ArrayList<BiquadCoeffs>(bands.size + 4)
         for (band in bands) {
             val effectiveBand = if (canonicalGraphicQ != null) band.copy(q = canonicalGraphicQ) else band
             val coeffs = designBiquad(effectiveBand, sampleRateHz, qMult)
@@ -341,6 +373,9 @@ object BiquadDspMath {
             }
         }
         filters.addAll(buildToneShelves(channel, sampleRateHz))
+        if (subsonicEnabled) {
+            filters.addAll(buildSubsonicHighPassCascade(true, subsonicFreqHz, sampleRateHz))
+        }
         return filters
     }
 
@@ -364,25 +399,28 @@ object BiquadDspMath {
     /**
      * Evaluates a channel's exact composite dB response:
      * - CASCADE (default): True 64-bit RBJ Biquad series cascade (bold, significant, silky analog sum!)
-     * - ENVELOPE (optional): Non-overlapping PCHIP spline + tone shelves
+     * - ENVELOPE (optional): Non-overlapping PCHIP spline + tone shelves (+ optional Sub-Sonic HPF)
      */
     fun createChannelEvaluator(
         channel: ChannelProfile,
         mode: EqMode,
         topology: EqTopology,
         sampleRateHz: Double,
-        smoothnessQMultiplier: Double
+        smoothnessQMultiplier: Double,
+        subsonicEnabled: Boolean = false,
+        subsonicFreqHz: Double = 25.0
     ): (Double) -> Double {
         val fs = max(sampleRateHz, 44100.0)
         return if (mode == EqMode.GRAPHIC && topology == EqTopology.ENVELOPE) {
             val spline = MonotoneLogSpline.build(channel.graphicBands)
-            val shelves = buildToneShelves(channel, fs)
+            val extraFilters = buildToneShelves(channel, fs) +
+                buildSubsonicHighPassCascade(subsonicEnabled, subsonicFreqHz, fs)
             val evaluator: (Double) -> Double = { freqHz ->
-                (spline.evaluateAt(freqHz) + evaluateCascadeDb(shelves, freqHz, fs)).coerceIn(-48.0, 42.0)
+                (spline.evaluateAt(freqHz) + evaluateCascadeDb(extraFilters, freqHz, fs)).coerceIn(-48.0, 42.0)
             }
             evaluator
         } else {
-            val cascade = buildChannelCascade(channel, mode, fs, smoothnessQMultiplier)
+            val cascade = buildChannelCascade(channel, mode, fs, smoothnessQMultiplier, subsonicEnabled, subsonicFreqHz)
             val evaluator: (Double) -> Double = { freqHz ->
                 evaluateCascadeDb(cascade, freqHz, fs)
             }
@@ -400,7 +438,7 @@ object BiquadDspMath {
     }
 
     /**
-     * Samples exact composite EQ curve (180 log points) for UI plotting and live 0 dB peak readout.
+     * Samples exact composite EQ curve for UI plotting and live 0 dB peak readout.
      * ZERO destructive Gaussian blur — what you see is 100% what hits your ears!
      */
     fun computeResponseCurveDb(
@@ -410,10 +448,20 @@ object BiquadDspMath {
         smoothnessQMultiplier: Double = 1.0,
         sampleRateHz: Double = 48000.0,
         pointCount: Int = 180,
-        includePreamp: Boolean = false
+        includePreamp: Boolean = false,
+        subsonicEnabled: Boolean = false,
+        subsonicFreqHz: Double = 25.0
     ): FloatArray {
-        val eval = createChannelEvaluator(channel, mode, topology, sampleRateHz, smoothnessQMultiplier)
-        val freqs = generateLogFrequencies(pointCount)
+        val eval = createChannelEvaluator(
+            channel,
+            mode,
+            topology,
+            sampleRateHz,
+            smoothnessQMultiplier,
+            subsonicEnabled,
+            subsonicFreqHz
+        )
+        val freqs = if (pointCount == CURVE_POINT_COUNT) CURVE_240_FREQS else generateLogFrequencies(pointCount)
         val offset = if (includePreamp) channel.preampDb + channel.trimDb else 0.0
         return FloatArray(pointCount) { idx ->
             (eval(freqs[idx]) + offset).toFloat()
@@ -558,11 +606,13 @@ object BiquadDspMath {
         autoPreampHeadroom: Boolean = true,
         headroomMarginDb: Double = -0.5,
         sampleRateHz: Double = 48000.0,
-        stageMode: StageResolutionMode = StageResolutionMode.TRIPLE_94
+        stageMode: StageResolutionMode = StageResolutionMode.TRIPLE_94,
+        subsonicEnabled: Boolean = false,
+        subsonicFreqHz: Double = 25.0
     ): Pair<EffectiveChannelComputation, EffectiveChannelComputation> {
         val fs = max(sampleRateHz, 44100.0)
-        val evalL = createChannelEvaluator(left, mode, topology, fs, smoothnessQMultiplier)
-        val evalR = createChannelEvaluator(right, mode, topology, fs, smoothnessQMultiplier)
+        val evalL = createChannelEvaluator(left, mode, topology, fs, smoothnessQMultiplier, subsonicEnabled, subsonicFreqHz)
+        val evalR = createChannelEvaluator(right, mode, topology, fs, smoothnessQMultiplier, subsonicEnabled, subsonicFreqHz)
 
         val fineCount = when (stageMode) {
             StageResolutionMode.TRIPLE_94 -> TRIPLE_FINE_COUNT
@@ -570,7 +620,10 @@ object BiquadDspMath {
             StageResolutionMode.SINGLE_32 -> STAGE_BAND_COUNT
         }
 
-        val logMin = ln(MIN_FREQ_HZ)
+        // Extend hardware sub-band grid down to 12 Hz ONLY when Sub-Sonic Filter is active so
+        // Android DynamicsProcessing's lowest FFT stages physically attenuate 0–35 Hz sub-sonic rumble.
+        val dspMinFreqHz = if (subsonicEnabled) SUBSONIC_DSP_MIN_FREQ_HZ else MIN_FREQ_HZ
+        val logMin = ln(dspMinFreqHz)
         val upperEdgeMax = min(20480.0, fs * 0.485)
         val logMax = ln(upperEdgeMax)
 
@@ -854,6 +907,13 @@ object BiquadDspMath {
                 bestVal = vMid
                 bestFreq = fMid
             }
+        }
+
+        // Deterministic 1 kHz studio reference anchor when the passband is flat at 0.0 dB
+        val valAt1k = evaluator(1000.0)
+        if (abs(bestVal) < 0.01 && abs(bestVal - valAt1k) < 1e-3) {
+            bestVal = valAt1k
+            bestFreq = 1000.0
         }
 
         return bestVal to bestFreq

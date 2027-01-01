@@ -47,8 +47,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.purestereo.eq.audio.EngineTelemetry
+import com.purestereo.eq.data.EqRepository
 import com.purestereo.eq.model.EqTopology
 import com.purestereo.eq.model.FftBlockSize
+import com.purestereo.eq.model.OutputRouteCategory
 import com.purestereo.eq.model.StageResolutionMode
 import com.purestereo.eq.model.StereoEqState
 import com.purestereo.eq.model.StereoPreset
@@ -80,7 +82,7 @@ fun PresetsAndSettingsScreen(
     val curveColor = PowerAmoledColors.paletteColor(state.curveAndMainRtaColorIndex)
     val leftColor = PowerAmoledColors.paletteColor(state.leftChannelColorIndex)
 
-    var showDevicePresetMenu by remember { mutableStateOf(false) }
+    var activeRouteMenuCategory by remember { mutableStateOf<OutputRouteCategory?>(null) }
     var isScanning by remember { mutableStateOf(false) }
     var scanFeedback by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
     var copyFeedback by remember { mutableStateOf<String?>(null) }
@@ -533,7 +535,80 @@ fun PresetsAndSettingsScreen(
                 )
             )
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Feature #4: Optional Sub-Sonic / High-Pass Filter (20–35 Hz, 24 dB/oct Butterworth)
+            SettingToggleRow(
+                title = "Filter Sub-Sonic (20–35 Hz)",
+                subtitle = "Potong getaran sub-bass liar agar speaker & headset tetap bersih saat bass tinggi.",
+                checked = state.subsonicEnabled,
+                accentColor = uiAccent,
+                onToggle = { viewModel.setSubsonicEnabled(it) }
+            )
+
+            if (state.subsonicEnabled) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Batas Potong: ${state.subsonicFreqHz} Hz",
+                        color = PowerAmoledColors.TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "High-Pass 24 dB/okt",
+                        color = curveColor,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                val subsonicChips = remember { listOf(20, 25, 30, 35) }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    subsonicChips.forEach { hz ->
+                        val sel = state.subsonicFreqHz == hz
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (sel) curveColor.copy(alpha = 0.20f) else PowerAmoledColors.SurfaceCard)
+                                .border(1.dp, if (sel) curveColor else PowerAmoledColors.BorderSubtle, RoundedCornerShape(10.dp))
+                                .clickable { viewModel.setSubsonicFreqHz(hz) }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "$hz Hz",
+                                color = if (sel) curveColor else PowerAmoledColors.TextSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+
+                Slider(
+                    value = state.subsonicFreqHz.toFloat().coerceIn(20f, 35f),
+                    onValueChange = { viewModel.setSubsonicFreqHz(it.roundToInt()) },
+                    valueRange = 20f..35f,
+                    steps = 14,
+                    colors = SliderDefaults.colors(
+                        thumbColor = curveColor,
+                        activeTrackColor = curveColor
+                    )
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
 
             SettingToggleRow(
                 title = "RTA Gabungan (Kotak Kurva Panjang)",
@@ -553,58 +628,144 @@ fun PresetsAndSettingsScreen(
                 onToggle = { viewModel.setLiveSpectrumEnabled(it) }
             )
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
-            val boundPresetId = deviceBindings[telemetry.outputDevice.deviceKey]
-            val boundPresetName = presets.firstOrNull { it.id == boundPresetId }?.name ?: "Manual"
-            Box {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(PowerAmoledColors.SurfaceCard)
-                        .border(1.dp, PowerAmoledColors.BorderSubtle, RoundedCornerShape(10.dp))
-                        .clickable { showDevicePresetMenu = true }
-                        .padding(10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Preset Otomatis (${telemetry.outputDevice.routeType})",
-                            color = PowerAmoledColors.TextSecondary,
-                            fontSize = 11.sp
-                        )
-                        Text(
-                            text = boundPresetName,
-                            color = curveColor,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
+            // Feature #5: Automatic Preset Per Output Device (Speaker HP, Headset Kabel, Bluetooth, USB DAC)
+            SettingToggleRow(
+                title = "Preset Otomatis Per Perangkat",
+                subtitle = "Ingat & ganti preset otomatis saat berpindah Speaker HP, Headset Kabel, atau Bluetooth.",
+                checked = state.autoDevicePresetEnabled,
+                accentColor = uiAccent,
+                onToggle = { viewModel.setAutoDevicePresetEnabled(it) }
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutputRouteCategory.entries.forEach { category ->
+                    val isCurrentRoute = telemetry.outputDevice.routeCategory == category
+                    val boundId = deviceBindings[category.routeKey]
+                    val boundLabel = when {
+                        boundId == EqRepository.DEVICE_BINDING_MANUAL -> "Tidak Diubah (Manual)"
+                        boundId != null -> presets.firstOrNull { it.id == boundId }?.name ?: "Ingat Otomatis"
+                        state.autoDevicePresetEnabled -> "Ingat Otomatis"
+                        else -> "Belum Diatur"
                     }
-                    Text("Pilih", color = uiAccent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                }
+                    val labelColor = when {
+                        !state.autoDevicePresetEnabled && boundId == null -> PowerAmoledColors.TextMuted
+                        boundId == EqRepository.DEVICE_BINDING_MANUAL -> PowerAmoledColors.TextSecondary
+                        boundId != null -> curveColor
+                        else -> uiAccent
+                    }
 
-                DropdownMenu(
-                    expanded = showDevicePresetMenu,
-                    onDismissRequest = { showDevicePresetMenu = false },
-                    modifier = Modifier.background(PowerAmoledColors.SurfaceCard)
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("Manual (Tidak otomatis)", color = PowerAmoledColors.TextSecondary) },
-                        onClick = {
-                            viewModel.bindPresetToCurrentDevice(null)
-                            showDevicePresetMenu = false
-                        }
-                    )
-                    presets.forEach { preset ->
-                        DropdownMenuItem(
-                            text = { Text(preset.name, color = PowerAmoledColors.TextPrimary) },
-                            onClick = {
-                                viewModel.bindPresetToCurrentDevice(preset.id)
-                                showDevicePresetMenu = false
+                    Box {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(PowerAmoledColors.SurfaceCard)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (isCurrentRoute) curveColor.copy(alpha = 0.55f) else PowerAmoledColors.BorderSubtle,
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                .clickable { activeRouteMenuCategory = category }
+                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = category.label,
+                                        color = PowerAmoledColors.TextPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    if (isCurrentRoute) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(curveColor.copy(alpha = 0.18f))
+                                                .padding(horizontal = 6.dp, vertical = 1.dp)
+                                        ) {
+                                            Text(
+                                                text = "Aktif",
+                                                color = curveColor,
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
+                                Text(
+                                    text = boundLabel,
+                                    color = labelColor,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                             }
-                        )
+                            Text(
+                                text = "Pilih",
+                                color = uiAccent,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+
+                        DropdownMenu(
+                            expanded = activeRouteMenuCategory == category,
+                            onDismissRequest = { activeRouteMenuCategory = null },
+                            modifier = Modifier.background(PowerAmoledColors.SurfaceCard)
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "Ingat Otomatis (Terakhir Dipakai)",
+                                        color = uiAccent,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                },
+                                onClick = {
+                                    if (!state.autoDevicePresetEnabled) {
+                                        viewModel.setAutoDevicePresetEnabled(true)
+                                    }
+                                    viewModel.bindPresetToRoute(category.routeKey, null)
+                                    activeRouteMenuCategory = null
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "Tidak Diubah (Manual)",
+                                        color = PowerAmoledColors.TextSecondary
+                                    )
+                                },
+                                onClick = {
+                                    viewModel.bindPresetToRoute(category.routeKey, EqRepository.DEVICE_BINDING_MANUAL)
+                                    activeRouteMenuCategory = null
+                                }
+                            )
+                            presets.forEach { preset ->
+                                val isBound = boundId == preset.id
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = preset.name,
+                                            color = if (isBound) curveColor else PowerAmoledColors.TextPrimary,
+                                            fontWeight = if (isBound) FontWeight.Bold else FontWeight.Normal
+                                        )
+                                    },
+                                    onClick = {
+                                        viewModel.bindPresetToRoute(category.routeKey, preset.id)
+                                        activeRouteMenuCategory = null
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
             }

@@ -15,6 +15,8 @@ import com.purestereo.eq.model.EqTopology
 import com.purestereo.eq.model.FilterType
 import com.purestereo.eq.model.FftBlockSize
 import com.purestereo.eq.model.GraphicBandCount
+import com.purestereo.eq.model.OutputDeviceProfile
+import com.purestereo.eq.model.OutputRouteCategory
 import com.purestereo.eq.model.StageResolutionMode
 import com.purestereo.eq.model.StereoChannelMode
 import com.purestereo.eq.model.StereoEqState
@@ -82,6 +84,12 @@ class EqRepository(
     private val hasUserCommitted = AtomicBoolean(false)
     private var saveDebounceJob: Job? = null
 
+    @Volatile
+    private var lastObservedRouteKey: String = ""
+
+    @Volatile
+    private var lastObservedDeviceKey: String = ""
+
     init {
         scope.launch {
             loadPersistedData()
@@ -113,35 +121,29 @@ class EqRepository(
         )
     }
 
+    private fun migrateLegacyDeviceBindings(rawMap: Map<String, String>): Map<String, String> {
+        if (rawMap.isEmpty()) return rawMap
+        val migrated = LinkedHashMap<String, String>(rawMap.size + 4)
+        migrated.putAll(rawMap)
+        for ((k, presetId) in rawMap) {
+            val lower = k.lowercase()
+            val mappedRoute = when {
+                lower == "builtin_speaker" || lower == "speaker" -> OutputRouteCategory.SPEAKER.routeKey
+                lower.startsWith("wired_jack") -> OutputRouteCategory.WIRED.routeKey
+                lower.startsWith("bluetooth_") -> OutputRouteCategory.BLUETOOTH.routeKey
+                lower.startsWith("usb_dac") -> OutputRouteCategory.USB.routeKey
+                else -> null
+            }
+            if (mappedRoute != null && !migrated.containsKey(mappedRoute)) {
+                migrated[mappedRoute] = presetId
+            }
+        }
+        return migrated
+    }
+
     private suspend fun loadPersistedData() {
         try {
             val prefs = appContext.eqDataStore.data.first()
-            prefs[keyEqState]?.let { raw ->
-                val decodedRaw = json.decodeFromString<StereoEqState>(raw)
-                val cleanName = if (decodedRaw.activePresetName.startsWith("Flat Reference")) {
-                    "Flat"
-                } else {
-                    decodedRaw.activePresetName
-                }
-                val decoded = decodedRaw.copy(
-                    eqMode = EqMode.GRAPHIC,
-                    activePresetName = cleanName,
-                    leftChannel = sanitizeProfile(decodedRaw.leftChannel),
-                    rightChannel = sanitizeProfile(decodedRaw.rightChannel),
-                    eqScalePercent = decodedRaw.eqScalePercent.coerceIn(50, 200),
-                    eqFaderColorIndex = decodedRaw.eqFaderColorIndex.coerceIn(0, 35),
-                    leftChannelColorIndex = decodedRaw.leftChannelColorIndex.coerceIn(0, 35),
-                    rightChannelColorIndex = decodedRaw.rightChannelColorIndex.coerceIn(0, 35),
-                    curveAndMainRtaColorIndex = decodedRaw.curveAndMainRtaColorIndex.coerceIn(0, 35),
-                    uiAccentColorIndex = decodedRaw.uiAccentColorIndex.coerceIn(0, 35)
-                )
-                if (!hasUserCommitted.get()) {
-                    _state.value = decoded
-                    engine.updateState(decoded, immediate = true)
-                }
-            } ?: run {
-                engine.updateState(_state.value, immediate = true)
-            }
 
             prefs[keyCustomPresets]?.let { raw ->
                 _customPresets.value = json.decodeFromString<List<StereoPreset>>(raw)
@@ -155,25 +157,80 @@ class EqRepository(
                 _presetOrderIds.value = json.decodeFromString<List<String>>(raw)
             }
 
+            var loadedBindings: Map<String, String> = emptyMap()
             prefs[keyDeviceBindings]?.let { raw ->
-                _deviceBindings.value = json.decodeFromString<Map<String, String>>(raw)
+                loadedBindings = migrateLegacyDeviceBindings(json.decodeFromString<Map<String, String>>(raw))
+                _deviceBindings.value = loadedBindings
+            }
+
+            prefs[keyEqState]?.let { raw ->
+                val decodedRaw = json.decodeFromString<StereoEqState>(raw)
+                val cleanName = if (decodedRaw.activePresetName.startsWith("Flat Reference")) {
+                    "Flat"
+                } else {
+                    decodedRaw.activePresetName
+                }
+                val hadExplicitAutoFlag = raw.contains("\"autoDevicePresetEnabled\"")
+                val autoDeviceEnabled = if (hadExplicitAutoFlag) {
+                    decodedRaw.autoDevicePresetEnabled
+                } else {
+                    loadedBindings.isNotEmpty()
+                }
+                val decoded = decodedRaw.copy(
+                    eqMode = EqMode.GRAPHIC,
+                    activePresetName = cleanName,
+                    leftChannel = sanitizeProfile(decodedRaw.leftChannel),
+                    rightChannel = sanitizeProfile(decodedRaw.rightChannel),
+                    eqScalePercent = decodedRaw.eqScalePercent.coerceIn(50, 200),
+                    subsonicFreqHz = decodedRaw.subsonicFreqHz.coerceIn(20, 35),
+                    autoDevicePresetEnabled = autoDeviceEnabled,
+                    eqFaderColorIndex = decodedRaw.eqFaderColorIndex.coerceIn(0, 35),
+                    leftChannelColorIndex = decodedRaw.leftChannelColorIndex.coerceIn(0, 35),
+                    rightChannelColorIndex = decodedRaw.rightChannelColorIndex.coerceIn(0, 35),
+                    curveAndMainRtaColorIndex = decodedRaw.curveAndMainRtaColorIndex.coerceIn(0, 35),
+                    uiAccentColorIndex = decodedRaw.uiAccentColorIndex.coerceIn(0, 35)
+                )
+                if (!hasUserCommitted.get()) {
+                    _state.value = decoded
+                    engine.updateState(decoded, immediate = true)
+                }
+            } ?: run {
+                engine.updateState(_state.value, immediate = true)
             }
         } catch (_: Throwable) {
             engine.updateState(_state.value, immediate = true)
         } finally {
+            // Seed active device baseline BEFORE starting auto-switch observer so cold-start never overwrites unsaved tweaks
+            val curDev = engine.telemetry.value.outputDevice
+            lastObservedRouteKey = curDev.routeCategory.routeKey
+            lastObservedDeviceKey = curDev.deviceKey
             initialLoadComplete.complete(Unit)
         }
+    }
+
+    private fun resolveBoundPresetId(device: OutputDeviceProfile, bindings: Map<String, String>): String? {
+        return bindings[device.routeCategory.routeKey] ?: bindings[device.deviceKey]
     }
 
     private fun observeOutputDeviceAutoSwitch() {
         scope.launch {
             engine.outputDeviceChanged.collect { device ->
                 if (device == null) return@collect
-                val boundPresetId = _deviceBindings.value[device.deviceKey] ?: return@collect
+                val routeKey = device.routeCategory.routeKey
+                if (routeKey == lastObservedRouteKey && device.deviceKey == lastObservedDeviceKey) {
+                    return@collect
+                }
+                lastObservedRouteKey = routeKey
+                lastObservedDeviceKey = device.deviceKey
+
+                if (!_state.value.autoDevicePresetEnabled) return@collect
+                val boundPresetId = resolveBoundPresetId(device, _deviceBindings.value) ?: return@collect
+                if (boundPresetId == DEVICE_BINDING_MANUAL) return@collect
+
                 val visibleBuiltIns = BuiltInPresets.all.filterNot { it.id in _deletedBuiltInIds.value }
                 val preset = (_customPresets.value + visibleBuiltIns)
                     .firstOrNull { it.id == boundPresetId } ?: return@collect
-                applyPreset(preset)
+                applyPresetInternal(preset, rememberForActiveDevice = false)
             }
         }
     }
@@ -509,6 +566,28 @@ class EqRepository(
         commitState { it.copy(eqScalePercent = clamped) }
     }
 
+    fun setSubsonicEnabled(enabled: Boolean) {
+        commitState { it.copy(subsonicEnabled = enabled) }
+    }
+
+    fun setSubsonicFreqHz(freqHz: Int) {
+        val clamped = freqHz.coerceIn(20, 35)
+        commitState { it.copy(subsonicFreqHz = clamped) }
+    }
+
+    fun setAutoDevicePresetEnabled(enabled: Boolean) {
+        commitState { it.copy(autoDevicePresetEnabled = enabled) }
+        if (enabled) {
+            val activeRouteKey = engine.telemetry.value.outputDevice.routeCategory.routeKey
+            if (!_deviceBindings.value.containsKey(activeRouteKey)) {
+                val activeBaseName = _state.value.activePresetName.removeSuffix(" *")
+                findPresetByNameIgnoreCase(activeBaseName)?.let { matched ->
+                    rememberPresetForActiveRouteIfAuto(matched.id)
+                }
+            }
+        }
+    }
+
     fun setThemeColorIndex(target: ThemeColorTarget, colorIndex: Int) {
         val idx = colorIndex.coerceIn(0, 35)
         commitState { cur ->
@@ -545,7 +624,7 @@ class EqRepository(
 
     /**
      * One-tap studio alignment: sets manual Preamp so the composite Cascade EQ peak
-     * sits cleanly at exact 0.0 dB (respecting eqScalePercent and relative L/R trim balance).
+     * sits cleanly at exact 0.0 dB (respecting eqScalePercent, Sub-Sonic HPF, and relative L/R trim balance).
      */
     fun snapPreampToZeroDb(targetCeilingDb: Double = 0.0) {
         commitState { current ->
@@ -559,7 +638,9 @@ class EqRepository(
                 autoPreampHeadroom = false,
                 headroomMarginDb = 0.0,
                 sampleRateHz = sr,
-                stageMode = current.stageResolutionMode
+                stageMode = current.stageResolutionMode,
+                subsonicEnabled = current.subsonicEnabled,
+                subsonicFreqHz = current.subsonicFreqHz.toDouble()
             )
             val leftRawPeak = if (current.leftChannel.isChannelMuted) Double.NEGATIVE_INFINITY
             else specL.rawPeakDb + current.leftChannel.trimDb
@@ -669,6 +750,10 @@ class EqRepository(
     // --- Presets ---
 
     fun applyPreset(preset: StereoPreset) {
+        applyPresetInternal(preset, rememberForActiveDevice = true)
+    }
+
+    private fun applyPresetInternal(preset: StereoPreset, rememberForActiveDevice: Boolean) {
         val safeLeft = sanitizeProfile(preset.leftChannel)
         val safeRight = sanitizeProfile(preset.rightChannel)
         commitState { current ->
@@ -681,6 +766,28 @@ class EqRepository(
                 smoothnessQMultiplier = preset.smoothnessQMultiplier,
                 activePresetName = preset.name
             )
+        }
+        if (rememberForActiveDevice) {
+            rememberPresetForActiveRouteIfAuto(preset.id)
+        }
+    }
+
+    private fun rememberPresetForActiveRouteIfAuto(presetId: String) {
+        if (!_state.value.autoDevicePresetEnabled) return
+        val activeRouteKey = engine.telemetry.value.outputDevice.routeCategory.routeKey
+        val existingBinding = _deviceBindings.value[activeRouteKey]
+        // Do not overwrite if user explicitly locked this route to "Tidak Diubah (Manual)"
+        if (existingBinding == DEVICE_BINDING_MANUAL || existingBinding == presetId) return
+        val updated = _deviceBindings.value.toMutableMap()
+        updated[activeRouteKey] = presetId
+        _deviceBindings.value = updated
+        scope.launch {
+            try {
+                appContext.eqDataStore.edit { prefs ->
+                    prefs[keyDeviceBindings] = json.encodeToString(updated)
+                }
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -746,6 +853,14 @@ class EqRepository(
         if (removedDuplicateCustomIds.isNotEmpty()) {
             updatedBindings = updatedBindings.mapValues { (_, boundId) ->
                 if (boundId in removedDuplicateCustomIds) targetId else boundId
+            }
+        }
+        if (snap.autoDevicePresetEnabled) {
+            val activeRouteKey = engine.telemetry.value.outputDevice.routeCategory.routeKey
+            if (updatedBindings[activeRouteKey] != DEVICE_BINDING_MANUAL) {
+                updatedBindings = updatedBindings.toMutableMap().apply {
+                    put(activeRouteKey, targetId)
+                }
             }
         }
 
@@ -840,10 +955,25 @@ class EqRepository(
 
     fun deleteCustomPreset(presetId: String) = deletePreset(presetId)
 
-    fun bindPresetToDevice(deviceKey: String, presetId: String?) {
+    fun bindPresetToRoute(routeKey: String, presetId: String?) {
         val updated = _deviceBindings.value.toMutableMap()
-        if (presetId == null) updated.remove(deviceKey) else updated[deviceKey] = presetId
+        if (presetId == null) updated.remove(routeKey) else updated[routeKey] = presetId
         _deviceBindings.value = updated
+
+        if (presetId != null && presetId != DEVICE_BINDING_MANUAL) {
+            if (!_state.value.autoDevicePresetEnabled) {
+                commitState { it.copy(autoDevicePresetEnabled = true) }
+            }
+            val activeRouteKey = engine.telemetry.value.outputDevice.routeCategory.routeKey
+            if (routeKey == activeRouteKey) {
+                val visibleBuiltIns = BuiltInPresets.all.filterNot { it.id in _deletedBuiltInIds.value }
+                val targetPreset = (_customPresets.value + visibleBuiltIns).firstOrNull { it.id == presetId }
+                if (targetPreset != null) {
+                    applyPresetInternal(targetPreset, rememberForActiveDevice = false)
+                }
+            }
+        }
+
         scope.launch {
             try {
                 appContext.eqDataStore.edit { prefs ->
@@ -853,6 +983,8 @@ class EqRepository(
             }
         }
     }
+
+    fun bindPresetToDevice(deviceKey: String, presetId: String?) = bindPresetToRoute(deviceKey, presetId)
 
     fun importAutoEq(
         rawText: String,
@@ -925,5 +1057,9 @@ class EqRepository(
 
     private fun markModifiedName(name: String): String {
         return if (name.endsWith(" *")) name else "$name *"
+    }
+
+    companion object {
+        const val DEVICE_BINDING_MANUAL = "__MANUAL__"
     }
 }

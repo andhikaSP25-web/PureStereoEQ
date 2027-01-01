@@ -1314,11 +1314,11 @@ private fun AudioInfoDialog(
             "L $lPart • R $rPart"
         }
     }
-    val deviceIcon: ImageVector = when {
-        telemetry.outputDevice.routeType.contains("Bluetooth", ignoreCase = true) -> Icons.Default.BluetoothAudio
-        telemetry.outputDevice.routeType.contains("USB", ignoreCase = true) -> Icons.Default.Usb
-        telemetry.outputDevice.routeType.contains("Wired", ignoreCase = true) -> Icons.Default.Headphones
-        else -> Icons.Default.Speaker
+    val deviceIcon: ImageVector = when (telemetry.outputDevice.routeCategory) {
+        com.purestereo.eq.model.OutputRouteCategory.BLUETOOTH -> Icons.Default.BluetoothAudio
+        com.purestereo.eq.model.OutputRouteCategory.USB -> Icons.Default.Usb
+        com.purestereo.eq.model.OutputRouteCategory.WIRED -> Icons.Default.Headphones
+        com.purestereo.eq.model.OutputRouteCategory.SPEAKER -> Icons.Default.Speaker
     }
 
     Dialog(
@@ -1465,7 +1465,10 @@ private fun AudioInfoDialog(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = telemetry.outputDevice.routeType,
+                            text = if (state.autoDevicePresetEnabled)
+                                "${telemetry.outputDevice.routeType} • Preset Otomatis"
+                            else
+                                telemetry.outputDevice.routeType,
                             color = PowerAmoledColors.TextSecondary,
                             fontSize = 10.5.sp
                         )
@@ -1533,6 +1536,11 @@ private fun AudioInfoDialog(
                     AudioInfoMetricRow(
                         label = "Jalur & Kekuatan",
                         value = "${state.channelMode.badge} (${if (state.isChannelsIdentical) "L=R" else "L≠R"}) • ${state.eqScalePercent}%"
+                    )
+                    AudioInfoMetricRow(
+                        label = "Filter Sub-Sonic",
+                        value = if (state.subsonicEnabled) "${state.subsonicFreqHz} Hz • 24 dB/okt" else "Nonaktif",
+                        valueColor = if (state.subsonicEnabled) curveMainColor else PowerAmoledColors.TextSecondary
                     )
                     AudioInfoMetricRow(
                         label = "Peak EQ",
