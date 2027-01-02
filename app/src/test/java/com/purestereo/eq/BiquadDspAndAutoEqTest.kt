@@ -92,12 +92,14 @@ class BiquadDspAndAutoEqTest {
             assertTrue(spec.postEqBands[k].cutoffFreqHz < spec.postEqBands[k + 1].cutoffFreqHz)
         }
 
-        // Verify combined Pre + LinearMBC + Post matches exact 94-band target within 0.15 dB
+        // Verify combined Pre + LinearMBC + Post + hardwareGainShiftDb matches exact 94-band target within 0.15 dB
+        assertEquals(spec.hardwareGainShiftDb, (spec.hardwareInputGainDb - spec.effectiveInputGainDb).toDouble(), 0.02)
         var maxErr = 0.0
         for (j in 0 until BiquadDspMath.TRIPLE_FINE_COUNT) {
             val combined = spec.preEqBands[j / 3].gainDb +
                 spec.linearMbcBands[(j + 1) / 3].gainDb +
-                spec.postEqBands[(j + 2) / 3].gainDb
+                spec.postEqBands[(j + 2) / 3].gainDb +
+                spec.hardwareGainShiftDb
             val err = abs(combined - spec.fineCompositeGainsDb[j])
             if (err > maxErr) maxErr = err
         }
@@ -128,9 +130,12 @@ class BiquadDspAndAutoEqTest {
             stageMode = StageResolutionMode.DUAL_63
         )
 
+        assertEquals(spec.hardwareGainShiftDb, (spec.hardwareInputGainDb - spec.effectiveInputGainDb).toDouble(), 0.02)
         var maxErr = 0.0
         for (j in 0 until BiquadDspMath.DUAL_FINE_COUNT) {
-            val combined = spec.preEqBands[min(j / 2, 31)].gainDb + spec.postEqBands[min((j + 1) / 2, 31)].gainDb
+            val combined = spec.preEqBands[min(j / 2, 31)].gainDb +
+                spec.postEqBands[min((j + 1) / 2, 31)].gainDb +
+                spec.hardwareGainShiftDb
             val err = abs(combined - spec.fineCompositeGainsDb[j])
             if (err > maxErr) maxErr = err
         }
@@ -310,7 +315,8 @@ class BiquadDspAndAutoEqTest {
         for (j in 0 until BiquadDspMath.TRIPLE_FINE_COUNT) {
             val combined = spec94.preEqBands[j / 3].gainDb +
                 spec94.linearMbcBands[(j + 1) / 3].gainDb +
-                spec94.postEqBands[(j + 2) / 3].gainDb
+                spec94.postEqBands[(j + 2) / 3].gainDb +
+                spec94.hardwareGainShiftDb
             val err = abs(combined - spec94.fineCompositeGainsDb[j])
             if (err > maxErr94) maxErr94 = err
         }
@@ -560,7 +566,7 @@ class BiquadDspAndAutoEqTest {
     }
 
     @Test
-    fun subsonicFourthOrderButterworthFilterDeliversExactMinus3DbCutoffZeroRippleAnd94StepFidelity() {
+    fun subsonicSixthOrderButterworthFilterDeliversExactMinus3DbCutoffZeroRippleAnd94StepFidelity() {
         val flat = ChannelProfile()
         // Flat EQ without Sub-Sonic anchors deterministically at 1000 Hz (0.0 dB)
         val flatEval = BiquadDspMath.createChannelEvaluator(flat, EqMode.GRAPHIC, EqTopology.CASCADE, 48000.0, 1.0)
@@ -578,13 +584,13 @@ class BiquadDspAndAutoEqTest {
                 subsonicEnabled = true,
                 subsonicFreqHz = fc
             )
-            // Exact -3.01 dB 4th-order Butterworth cutoff
+            // Exact -3.01 dB 6th-order Butterworth cutoff
             assertEquals("Expected -3.01 dB at fc=$fc Hz", -3.0103, eval(fc), 0.02)
-            // Zero passband ripple and < 0.025 dB attenuation at 2 * fc (kick-drum punch untouched!)
-            assertEquals("Expected flat passband at 2*fc=${2 * fc} Hz", -0.017, eval(fc * 2.0), 0.01)
+            // Zero passband ripple and < 0.005 dB attenuation at 2 * fc (punchy sub-bass untouched!)
+            assertEquals("Expected flat passband at 2*fc=${2 * fc} Hz", 0.0, eval(fc * 2.0), 0.005)
             assertEquals(0.0, eval(1000.0), 0.0005)
-            // Steep 24 dB/octave rumble rejection one octave below cutoff
-            assertTrue("Expected <= -23.9 dB at fc/2=${fc * 0.5} Hz, got ${eval(fc * 0.5)}", eval(fc * 0.5) <= -23.9)
+            // Steep 36 dB/octave rumble rejection one octave below cutoff
+            assertTrue("Expected <= -35.8 dB at fc/2=${fc * 0.5} Hz, got ${eval(fc * 0.5)}", eval(fc * 0.5) <= -35.8)
 
             // Flat passband above Sub-Sonic still anchors Peak EQ cleanly to 1000 Hz (0.0 dB)
             val (subFlatPeakDb, subFlatPeakHz) = BiquadDspMath.findExactPeak(eval, flat.graphicBands)
@@ -592,7 +598,7 @@ class BiquadDspAndAutoEqTest {
             assertEquals(1000.0, subFlatPeakHz, 0.001)
         }
 
-        // Verify 94-step triple-stage solver extends hardware grid down to 12 Hz with < 0.15 dB error
+        // Verify 94-step triple-stage solver extends hardware grid cleanly at 8192 FFT with < 0.15 dB error
         val (specSub, _) = BiquadDspMath.computeStereoDynamicsSpecs(
             left = flat,
             right = flat,
@@ -601,7 +607,8 @@ class BiquadDspAndAutoEqTest {
             sampleRateHz = 48000.0,
             stageMode = StageResolutionMode.TRIPLE_94,
             subsonicEnabled = true,
-            subsonicFreqHz = 30.0
+            subsonicFreqHz = 30.0,
+            fftBlockSize = 8192
         )
         assertTrue("Expected lowest fine center < 13.5 Hz when Sub-Sonic active, got ${specSub.fineCenterFreqsHz.first()}",
             specSub.fineCenterFreqsHz.first() < 13.5)
@@ -614,7 +621,8 @@ class BiquadDspAndAutoEqTest {
         for (j in 0 until BiquadDspMath.TRIPLE_FINE_COUNT) {
             val combined = specSub.preEqBands[j / 3].gainDb +
                 specSub.linearMbcBands[(j + 1) / 3].gainDb +
-                specSub.postEqBands[(j + 2) / 3].gainDb
+                specSub.postEqBands[(j + 2) / 3].gainDb +
+                specSub.hardwareGainShiftDb
             val err = abs(combined - specSub.fineCompositeGainsDb[j])
             if (err > maxErr) maxErr = err
         }
@@ -1021,6 +1029,171 @@ class BiquadDspAndAutoEqTest {
         assertTrue("Expected extended low grid < 15 Hz for HPF, got ${specR.fineCenterFreqsHz.first()}", specR.fineCenterFreqsHz.first() < 15.0)
         assertTrue("Left LPF peak should remain <= 200 Hz, got ${specL.peakFreqHz}", specL.peakFreqHz <= 200.0)
         assertTrue("Right HPF peak should remain >= 250 Hz, got ${specR.peakFreqHz}", specR.peakFreqHz >= 250.0)
+    }
+
+    @Test
+    fun aospBinAlignedStagesHaveZeroDroppedBandsAndExactSubLowAccuracy() {
+        // Exact AOSP frameworks/av/media/libeffects/dynamicsproc/dsp/DPFrequency.cpp bin assignment simulator
+        fun simulateAospStage(
+            bands: List<BiquadDspMath.SubBandSpec>,
+            blockSize: Int,
+            sampleRateHz: Double
+        ): Pair<DoubleArray, Int> {
+            val half = blockSize / 2
+            val out = DoubleArray(half + 1)
+            var binStart = 0
+            var dropped = 0
+            for (b in bands) {
+                val binStop = min(half, (0.5 + b.cutoffFreqHz.toDouble() * blockSize / sampleRateHz).toInt())
+                if (binStart > binStop) {
+                    dropped++
+                    continue
+                }
+                for (k in binStart..binStop) {
+                    out[k] = b.gainDb.toDouble()
+                }
+                binStart = binStop + 1
+            }
+            return out to dropped
+        }
+
+        val fs = 48000.0
+        val user31Gains = mapOf(20.0 to -24.0, 25.0 to -24.0, 31.5 to 15.6, 40.0 to 12.5, 50.0 to 9.0, 63.0 to 3.0)
+        val profile = ChannelProfile(
+            preampDb = -24.0,
+            bassToneDb = 9.5,
+            graphicBands = GraphicBandCount.BANDS_31.frequencies().mapIndexed { idx, f ->
+                EqBand(idx, f, user31Gains[f] ?: 0.0, GraphicBandCount.BANDS_31.baseQ, FilterType.PEAKING, true)
+            }
+        )
+
+        for (stageMode in StageResolutionMode.entries) {
+            for (blockSize in listOf(512, 1024, 2048, 4096, 8192, 16384)) {
+                for (subOn in listOf(false, true)) {
+                    val (spec, _) = BiquadDspMath.computeStereoDynamicsSpecs(
+                        left = profile,
+                        right = profile,
+                        mode = EqMode.GRAPHIC,
+                        topology = EqTopology.CASCADE,
+                        smoothnessQMultiplier = 1.0,
+                        autoPreampHeadroom = false,
+                        sampleRateHz = fs,
+                        stageMode = stageMode,
+                        subsonicEnabled = subOn,
+                        subsonicFreqHz = 30.0,
+                        fftBlockSize = blockSize
+                    )
+
+                    // Strictly monotonic cutoffs < Nyquist on every active stage
+                    for (k in 0 until 31) {
+                        assertTrue("Pre cutoff non-monotonic at $stageMode/$blockSize", spec.preEqBands[k].cutoffFreqHz < spec.preEqBands[k + 1].cutoffFreqHz)
+                        if (stageMode == StageResolutionMode.TRIPLE_94) {
+                            assertTrue("MBC cutoff non-monotonic at $stageMode/$blockSize", spec.linearMbcBands[k].cutoffFreqHz < spec.linearMbcBands[k + 1].cutoffFreqHz)
+                        }
+                        if (stageMode != StageResolutionMode.SINGLE_32) {
+                            assertTrue("Post cutoff non-monotonic at $stageMode/$blockSize", spec.postEqBands[k].cutoffFreqHz < spec.postEqBands[k + 1].cutoffFreqHz)
+                        }
+                    }
+
+                    val (hwPre, dropPre) = simulateAospStage(spec.preEqBands, blockSize, fs)
+                    val (hwMbc, dropMbc) = if (stageMode == StageResolutionMode.TRIPLE_94) {
+                        simulateAospStage(spec.linearMbcBands, blockSize, fs)
+                    } else DoubleArray(blockSize / 2 + 1) to 0
+                    val (hwPost, dropPost) = if (stageMode != StageResolutionMode.SINGLE_32) {
+                        simulateAospStage(spec.postEqBands, blockSize, fs)
+                    } else DoubleArray(blockSize / 2 + 1) to 0
+
+                    assertEquals("PreEQ dropped bands at $stageMode/$blockSize/sub=$subOn", 0, dropPre)
+                    assertEquals("MBC dropped bands at $stageMode/$blockSize/sub=$subOn", 0, dropMbc)
+                    assertEquals("PostEQ dropped bands at $stageMode/$blockSize/sub=$subOn", 0, dropPost)
+
+                    // Verify exact sub-low bin fidelity (20..120 Hz) in TRIPLE_94 at 2048/4096/8192 FFT
+                    if (stageMode == StageResolutionMode.TRIPLE_94 && blockSize in listOf(2048, 4096, 8192)) {
+                        val eval = BiquadDspMath.createChannelEvaluator(profile, EqMode.GRAPHIC, EqTopology.CASCADE, fs, 1.0, subOn, 30.0)
+                        val binW = fs / blockSize
+                        var maxErr = 0.0
+                        for (k in 1..(blockSize / 2)) {
+                            val f = k * binW
+                            if (f in 20.0..120.0) {
+                                val hwTotal = spec.hardwareInputGainDb + hwPre[k] + hwMbc[k] + hwPost[k]
+                                val expectedTotal = spec.effectiveInputGainDb + eval(f)
+                                val err = abs(hwTotal - expectedTotal)
+                                if (err > maxErr) maxErr = err
+                            }
+                        }
+                        assertTrue("Expected AOSP TRIPLE_94 sub-low error < 0.12 dB at FFT=$blockSize sub=$subOn, got $maxErr dB", maxErr < 0.12)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun stereoHeadroomSafeGainCenteringPreventsOemSubLowClampWhilePreservingBalance() {
+        val leftHeavyBass = ChannelProfile(
+            preampDb = -24.0,
+            trimDb = 0.0,
+            bassToneDb = 9.5,
+            graphicBands = GraphicBandCount.BANDS_31.frequencies().mapIndexed { idx, f ->
+                val g = when (f) {
+                    31.5 -> 15.6
+                    40.0 -> 12.5
+                    50.0 -> 9.0
+                    63.0 -> 3.0
+                    else -> 0.0
+                }
+                EqBand(idx, f, g, GraphicBandCount.BANDS_31.baseQ, FilterType.PEAKING, true)
+            }
+        )
+        val rightTrimmed = leftHeavyBass.copy(trimDb = -3.0)
+
+        val (specL, specR) = BiquadDspMath.computeStereoDynamicsSpecs(
+            left = leftHeavyBass,
+            right = rightTrimmed,
+            mode = EqMode.GRAPHIC,
+            topology = EqTopology.CASCADE,
+            autoPreampHeadroom = false,
+            sampleRateHz = 48000.0,
+            stageMode = StageResolutionMode.SINGLE_32,
+            fftBlockSize = 8192
+        )
+
+        // Gain centering must shift positive sub-low swing into negative preamp headroom, never > 0 dB
+        assertTrue("Expected positive gain centering shift > 10 dB, got ${specL.hardwareGainShiftDb}", specL.hardwareGainShiftDb > 10.0)
+        assertTrue("Hardware input gain must stay <= 0 dB, got ${specL.hardwareInputGainDb}", specL.hardwareInputGainDb <= 0.01f)
+        // Single-stage max band gain stays comfortably inside ±12.5 dB instead of hitting +23.3 dB OEM clamp!
+        val maxPreBandL = specL.preEqBands.maxOf { it.gainDb }
+        assertTrue("Expected centered SINGLE_32 peak band <= 12.5 dB, got $maxPreBandL dB", maxPreBandL <= 12.5f)
+        // Exact 3.0 dB L-R stereo trim delta preserved identically on both logical & hardware input gains
+        assertEquals(3.0f, specL.effectiveInputGainDb - specR.effectiveInputGainDb, 0.01f)
+        assertEquals(3.0f, specL.hardwareInputGainDb - specR.hardwareInputGainDb, 0.01f)
+        // Composite transfer gain is bit-identical across every band
+        for (k in 0 until 32) {
+            val hwTotal = specL.hardwareInputGainDb + specL.preEqBands[k].gainDb
+            val logicalTotal = specL.effectiveInputGainDb + specL.fineCompositeGainsDb[k]
+            assertEquals(logicalTotal, hwTotal.toDouble(), 0.05)
+        }
+    }
+
+    @Test
+    fun analogPeakingEliminatesHighFrequencyNyquistCrampingAndResolvesAidlBlockSizes() {
+        // 1. All 31 bands at +6 dB: continuous analog s-plane peaking keeps 8-18 kHz smooth (no 18 kHz +1.3 dB Nyquist plunge!)
+        val allPlus6 = ChannelProfile(
+            graphicBands = GraphicBandCount.BANDS_31.frequencies().mapIndexed { i, f ->
+                EqBand(i, f, 6.0, GraphicBandCount.BANDS_31.baseQ, FilterType.PEAKING, true)
+            }
+        )
+        val eval = BiquadDspMath.createChannelEvaluator(allPlus6, EqMode.GRAPHIC, EqTopology.CASCADE, 48000.0, 1.0)
+        assertTrue("Expected smooth 12.5 kHz >= +9.0 dB, got ${eval(12500.0)}", eval(12500.0) >= 9.0)
+        assertTrue("Expected smooth 16 kHz >= +8.5 dB, got ${eval(16000.0)}", eval(16000.0) >= 8.5)
+        assertTrue("Expected smooth 18 kHz >= +6.8 dB (no Nyquist cramping dip), got ${eval(18000.0)}", eval(18000.0) >= 6.8)
+
+        // 2. Android 15/16 AIDL frame duration readback resolves exact power-of-2 hardware FFT block sizes
+        assertEquals(512, BiquadDspMath.resolveActualFftBlockSize(10.0f, 48000, 8192))
+        assertEquals(2048, BiquadDspMath.resolveActualFftBlockSize(BiquadDspMath.preferredFrameDurationMs(2048, 48000), 48000, 2048))
+        assertEquals(4096, BiquadDspMath.resolveActualFftBlockSize(BiquadDspMath.preferredFrameDurationMs(4096, 48000), 48000, 4096))
+        assertEquals(8192, BiquadDspMath.resolveActualFftBlockSize(BiquadDspMath.preferredFrameDurationMs(8192, 48000), 48000, 8192))
+        assertEquals(16384, BiquadDspMath.resolveActualFftBlockSize(BiquadDspMath.preferredFrameDurationMs(16384, 48000), 48000, 16384))
     }
 }
 

@@ -754,7 +754,8 @@ class EqRepository(
                 sampleRateHz = sr,
                 stageMode = current.stageResolutionMode,
                 subsonicEnabled = current.subsonicEnabled,
-                subsonicFreqHz = current.subsonicFreqHz.toDouble()
+                subsonicFreqHz = current.subsonicFreqHz.toDouble(),
+                fftBlockSize = engine.telemetry.value.activeFftBlockSize
             )
             val leftRawPeak = if (current.leftChannel.isChannelMuted) Double.NEGATIVE_INFINITY
             else specL.rawPeakDb + current.leftChannel.trimDb
@@ -1291,7 +1292,7 @@ class EqRepository(
                 graphicBandCount = inferredCount,
                 leftChannel = safeLeft,
                 rightChannel = safeRight,
-                smoothnessQMultiplier = decoded.smoothnessQMultiplier.coerceIn(0.65, 1.50)
+                smoothnessQMultiplier = decoded.smoothnessQMultiplier.coerceIn(0.55, 1.50)
             )
 
             val maxAbsBandGain = (safeLeft.graphicBands + safeRight.graphicBands)

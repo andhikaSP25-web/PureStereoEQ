@@ -1701,7 +1701,7 @@ private fun AudioInfoDialog(
                     )
                     AudioInfoMetricRow(
                         label = "Filter Sub-Sonic",
-                        value = if (state.subsonicEnabled) "${state.subsonicFreqHz} Hz • 24 dB/okt" else "Nonaktif",
+                        value = if (state.subsonicEnabled) "${state.subsonicFreqHz} Hz • 36 dB/okt" else "Nonaktif",
                         valueColor = if (state.subsonicEnabled) uiAccentColor else PowerAmoledColors.TextSecondary
                     )
                     AudioInfoMetricRow(

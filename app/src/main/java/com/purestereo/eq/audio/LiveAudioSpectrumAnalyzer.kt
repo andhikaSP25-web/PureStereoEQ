@@ -126,6 +126,12 @@ class LiveAudioSpectrumAnalyzer(
     private var netCurveRight240Db: FloatArray? = null
 
     @Volatile
+    private var sub20GainLeftDb: Float = 0f
+
+    @Volatile
+    private var sub20GainRightDb: Float = 0f
+
+    @Volatile
     private var leftChannelMuted: Boolean = false
 
     @Volatile
@@ -150,7 +156,9 @@ class LiveAudioSpectrumAnalyzer(
         leftMuted: Boolean = false,
         rightMuted: Boolean = false,
         leftNet240Db: FloatArray? = null,
-        rightNet240Db: FloatArray? = null
+        rightNet240Db: FloatArray? = null,
+        leftSub20Db: Float? = null,
+        rightSub20Db: Float? = null
     ) {
         leftChannelMuted = masterEnabled && leftMuted
         rightChannelMuted = masterEnabled && rightMuted
@@ -162,6 +170,8 @@ class LiveAudioSpectrumAnalyzer(
             netGainRight64Db = ZERO_64
             netCurveLeft240Db = ZERO_240
             netCurveRight240Db = ZERO_240
+            sub20GainLeftDb = 0f
+            sub20GainRightDb = 0f
             return
         }
         if (leftNet32Db.size == SPLIT_BAR_COUNT && rightNet32Db.size == SPLIT_BAR_COUNT) {
@@ -177,9 +187,13 @@ class LiveAudioSpectrumAnalyzer(
         ) {
             netCurveLeft240Db = leftNet240Db.copyOf()
             netCurveRight240Db = rightNet240Db.copyOf()
+            sub20GainLeftDb = leftSub20Db ?: leftNet240Db[0]
+            sub20GainRightDb = rightSub20Db ?: rightNet240Db[0]
         } else {
             netCurveLeft240Db = null
             netCurveRight240Db = null
+            sub20GainLeftDb = leftSub20Db ?: 0f
+            sub20GainRightDb = rightSub20Db ?: 0f
         }
     }
 
@@ -267,16 +281,22 @@ class LiveAudioSpectrumAnalyzer(
         val binEffGainR = FloatArray(FFT_BIN_COUNT)
         var lastMappedCurveL: FloatArray? = null
         var lastMappedCurveR: FloatArray? = null
+        var lastMappedSub20L = Float.NaN
+        var lastMappedSub20R = Float.NaN
         var lastMappedMuteL = false
         var lastMappedMuteR = false
         var lastMappedBinCount = -1
+        var hasPositiveNetGainL = false
+        var hasPositiveNetGainR = false
 
         val postBandDbL32 = FloatArray(SPLIT_BAR_COUNT) { -96.0f }
         val postBandFreqL32 = DoubleArray(SPLIT_BAR_COUNT) { centers32Hz[it] }
         val postBandDbR32 = FloatArray(SPLIT_BAR_COUNT) { -96.0f }
         val postBandFreqR32 = DoubleArray(SPLIT_BAR_COUNT) { centers32Hz[it] }
         val postBandDbL64 = FloatArray(COMBINED_BAR_COUNT) { -96.0f }
+        val postBandFreqL64 = DoubleArray(COMBINED_BAR_COUNT) { centers64Hz[it] }
         val postBandDbR64 = FloatArray(COMBINED_BAR_COUNT) { -96.0f }
+        val postBandFreqR64 = DoubleArray(COMBINED_BAR_COUNT) { centers64Hz[it] }
 
         var validRingSamples = 0
         var lastFlipElapsedMs = 0L
@@ -457,6 +477,8 @@ class LiveAudioSpectrumAnalyzer(
 
                     val curCurveL240 = netCurveLeft240Db
                     val curCurveR240 = netCurveRight240Db
+                    val curSub20L = sub20GainLeftDb
+                    val curSub20R = sub20GainRightDb
                     val muteL = leftChannelMuted
                     val muteR = rightChannelMuted
                     val has240Curves = curCurveL240 != null && curCurveR240 != null
@@ -465,6 +487,8 @@ class LiveAudioSpectrumAnalyzer(
                     if (has240Curves && (
                             curCurveL240 !== lastMappedCurveL ||
                                 curCurveR240 !== lastMappedCurveR ||
+                                curSub20L != lastMappedSub20L ||
+                                curSub20R != lastMappedSub20R ||
                                 muteL != lastMappedMuteL ||
                                 muteR != lastMappedMuteR ||
                                 activeBinCount != lastMappedBinCount
@@ -473,24 +497,35 @@ class LiveAudioSpectrumAnalyzer(
                         val cL = curCurveL240!!
                         val cR = curCurveR240!!
                         val useFast4096Lut = activeBinCount == FFT_BIN_COUNT
-                        binEffGainL[0] = cL[0]
-                        binEffGainR[0] = cR[0]
+                        binEffGainL[0] = curSub20L
+                        binEffGainR[0] = curSub20R
+                        var maxTrueL = curSub20L
+                        var maxTrueR = curSub20R
                         for (k in 1 until activeBinCount) {
+                            val binHz = k * activeBinWidthHz
                             val gL: Float
                             val gR: Float
-                            if (useFast4096Lut) {
+                            if (binHz < 20.0) {
+                                // Blend accurately between 11.72 Hz sub-20Hz gain and 20.0 Hz curve edge
+                                // so Sub-Sonic 36 dB/oct attenuation reflects faithfully on Bin 1 & Total Output Meter!
+                                val frac20 = ((binHz - 11.71875) / (20.0 - 11.71875)).toFloat().coerceIn(0f, 1f)
+                                gL = curSub20L * (1.0f - frac20) + cL[0] * frac20
+                                gR = curSub20R * (1.0f - frac20) + cR[0] * frac20
+                            } else if (useFast4096Lut) {
                                 val idx0 = binCurveIdx4096[k]
                                 val frac = binCurveFrac4096[k]
                                 gL = cL[idx0] * (1.0f - frac) + cL[idx0 + 1] * frac
                                 gR = cR[idx0] * (1.0f - frac) + cR[idx0 + 1] * frac
                             } else {
-                                val fHz = (k * activeBinWidthHz).coerceIn(20.0, 20000.0)
+                                val fHz = binHz.coerceIn(20.0, 20000.0)
                                 val pos = ((ln(fHz / 20.0) * invLogSpan) * (CURVE_240_COUNT - 1)).coerceIn(0.0, (CURVE_240_COUNT - 1).toDouble())
                                 val idx0 = floor(pos).toInt().coerceIn(0, CURVE_240_COUNT - 2)
                                 val frac = (pos - idx0.toDouble()).toFloat()
                                 gL = cL[idx0] * (1.0f - frac) + cL[idx0 + 1] * frac
                                 gR = cR[idx0] * (1.0f - frac) + cR[idx0 + 1] * frac
                             }
+                            if (gL > maxTrueL) maxTrueL = gL
+                            if (gR > maxTrueR) maxTrueR = gR
                             if (alreadyPostEqFallback) {
                                 val (dL, dR) = computePostEqFallbackDeltaDb(gL, gR, muteL, muteR)
                                 binEffGainL[k] = dL
@@ -500,8 +535,12 @@ class LiveAudioSpectrumAnalyzer(
                                 binEffGainR[k] = gR
                             }
                         }
+                        hasPositiveNetGainL = maxTrueL > 0.05f
+                        hasPositiveNetGainR = maxTrueR > 0.05f
                         lastMappedCurveL = curCurveL240
                         lastMappedCurveR = curCurveR240
+                        lastMappedSub20L = curSub20L
+                        lastMappedSub20R = curSub20R
                         lastMappedMuteL = muteL
                         lastMappedMuteR = muteR
                         lastMappedBinCount = activeBinCount
@@ -509,12 +548,14 @@ class LiveAudioSpectrumAnalyzer(
                     } else if (!has240Curves && lastMappedCurveL != null) {
                         lastMappedCurveL = null
                         lastMappedCurveR = null
+                        hasPositiveNetGainL = false
+                        hasPositiveNetGainR = false
                         curvesRemapped = true
                     }
 
                     if (spectrumUpdated || curvesRemapped) {
                         if (has240Curves) {
-                            val identicalCurves = curCurveL240 === curCurveR240 && muteL == muteR
+                            val identicalCurves = curCurveL240 === curCurveR240 && curSub20L == curSub20R && muteL == muteR
                             for (b in 0 until SPLIT_BAR_COUNT) {
                                 val fCenter = centers32Hz[b]
                                 val fLow = if (b == 0) 20.0 else sqrt(centers32Hz[b - 1] * fCenter)
@@ -553,7 +594,7 @@ class LiveAudioSpectrumAnalyzer(
                                 val fCenter = centers64Hz[i]
                                 val fLow = if (i == 0) 20.0 else sqrt(centers64Hz[i - 1] * fCenter)
                                 val fHigh = if (i == COMBINED_BAR_COUNT - 1) 20000.0 else sqrt(fCenter * centers64Hz[i + 1])
-                                val (dbL, _) = samplePostEqParabolicBandPeak(
+                                val (dbL, hzL) = samplePostEqParabolicBandPeak(
                                     rawBinsDb = rawLinearBinsDb,
                                     binGainOffsetDb = binEffGainL,
                                     binCount = activeBinCount,
@@ -564,10 +605,12 @@ class LiveAudioSpectrumAnalyzer(
                                     fHigh = fHigh
                                 )
                                 postBandDbL64[i] = dbL
+                                postBandFreqL64[i] = hzL
                                 if (identicalCurves) {
                                     postBandDbR64[i] = dbL
+                                    postBandFreqR64[i] = hzL
                                 } else {
-                                    val (dbR, _) = samplePostEqParabolicBandPeak(
+                                    val (dbR, hzR) = samplePostEqParabolicBandPeak(
                                         rawBinsDb = rawLinearBinsDb,
                                         binGainOffsetDb = binEffGainR,
                                         binCount = activeBinCount,
@@ -578,6 +621,7 @@ class LiveAudioSpectrumAnalyzer(
                                         fHigh = fHigh
                                     )
                                     postBandDbR64[i] = dbR
+                                    postBandFreqR64[i] = hzR
                                 }
                             }
                         } else {
@@ -722,11 +766,13 @@ class LiveAudioSpectrumAnalyzer(
 
                         for (i in 0 until COMBINED_BAR_COUNT) {
                             val eval = if (has240Curves) {
+                                val trueGainL = interpolateLogCurve240Db(curCurveL240!!, postBandFreqL64[i], invLogSpan)
+                                val trueGainR = interpolateLogCurve240Db(curCurveR240!!, postBandFreqR64[i], invLogSpan)
                                 evaluateResolvedPostEqPair(
                                     postLeftDb = postBandDbL64[i],
                                     postRightDb = postBandDbR64[i],
-                                    trueNetGainLeftDb = curGainL64[i],
-                                    trueNetGainRightDb = curGainR64[i],
+                                    trueNetGainLeftDb = trueGainL,
+                                    trueNetGainRightDb = trueGainR,
                                     leftMuted = muteL,
                                     rightMuted = muteR
                                 )
@@ -798,8 +844,8 @@ class LiveAudioSpectrumAnalyzer(
 
                         val showSignalL = !muteL && heldPeakFreqL > 0.0 && heldPeakDbL > -72.0f
                         val showSignalR = !muteR && heldPeakFreqR > 0.0 && heldPeakDbR > -72.0f
-                        val isClipL = anySignalL && anyClipL
-                        val isClipR = anySignalR && anyClipR
+                        val isClipL = !muteL && ((anySignalL && anyClipL) || (showSignalL && hasPositiveNetGainL && heldPeakDbL > 0.05f))
+                        val isClipR = !muteR && ((anySignalR && anyClipR) || (showSignalR && hasPositiveNetGainR && heldPeakDbR > 0.05f))
 
                         // Broadband post-EQ Total Output Peak (Parseval energy-weighted shift on hardware mPeak)
                         val frameTotalDbL = computeBroadbandPostEqPeakDbfs(
@@ -810,7 +856,7 @@ class LiveAudioSpectrumAnalyzer(
                             maxSingleBinPostEqDb = if (anySignalL) frameMaxDbL else -96.0f,
                             channelMuted = muteL
                         )
-                        val frameTotalDbR = if (has240Curves && curCurveL240 === curCurveR240 && muteL == muteR) {
+                        val frameTotalDbR = if (has240Curves && curCurveL240 === curCurveR240 && curSub20L == curSub20R && muteL == muteR) {
                             frameTotalDbL
                         } else {
                             computeBroadbandPostEqPeakDbfs(
@@ -860,8 +906,14 @@ class LiveAudioSpectrumAnalyzer(
                             if (heldTotalDbR <= -70.0f) heldTotalDbR = -96.0f
                         }
 
-                        val isTotalClipL = !muteL && (frameTotalDbL > 0.05f || isClipL)
-                        val isTotalClipR = !muteR && (frameTotalDbR > 0.05f || isClipR)
+                        val isTotalClipL = !muteL && (
+                            (hasPositiveNetGainL && (frameTotalDbL > 0.05f || heldTotalDbL > 0.05f)) ||
+                                isClipL
+                            )
+                        val isTotalClipR = !muteR && (
+                            (hasPositiveNetGainR && (frameTotalDbR > 0.05f || heldTotalDbR > 0.05f)) ||
+                                isClipR
+                            )
                         val anyTotalVisible = peakHoldTotalL > 0.001f || peakHoldTotalR > 0.001f ||
                             heldTotalDbL > -70.0f || heldTotalDbR > -70.0f
 

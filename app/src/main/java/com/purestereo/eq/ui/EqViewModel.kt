@@ -291,6 +291,13 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        val sub20LeftDb = if (leftMuted) -120f else (evalL(11.71875).toFloat() + offsetL)
+        val sub20RightDb = if (identical) {
+            sub20LeftDb
+        } else {
+            if (rightMuted) -120f else (evalR(11.71875).toFloat() + offsetR)
+        }
+
         rtaAnalyzer.updatePostEqTransferCurves(
             leftNet32Db = rtaLeft32,
             rightNet32Db = rtaRight32,
@@ -300,7 +307,9 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
             leftMuted = leftMuted,
             rightMuted = rightMuted,
             leftNet240Db = netLeft,
-            rightNet240Db = netRight
+            rightNet240Db = netRight,
+            leftSub20Db = sub20LeftDb,
+            rightSub20Db = sub20RightDb
         )
 
         StereoCurveUiData(

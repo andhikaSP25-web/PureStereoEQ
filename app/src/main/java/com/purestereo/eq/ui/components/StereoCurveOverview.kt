@@ -516,6 +516,7 @@ fun StereoCurveOverviewBox(
             SplitRtaSection(
                 rtaSnapshotFlow = rtaSnapshotFlow,
                 splitRtaEnabled = splitRtaEnabled,
+                suppressPermissionPrompt = outputPeakMeterEnabled,
                 leftColor = leftColor,
                 rightColor = rightColor,
                 accentColor = accentColor,
@@ -777,6 +778,7 @@ private fun CombinedRtaOverlayCanvas(
 private fun SplitRtaSection(
     rtaSnapshotFlow: StateFlow<LiveRtaSnapshot>,
     splitRtaEnabled: Boolean,
+    suppressPermissionPrompt: Boolean,
     leftColor: Color,
     rightColor: Color,
     accentColor: Color,
@@ -786,6 +788,7 @@ private fun SplitRtaSection(
     val rtaSnapshot by rtaSnapshotFlow.collectAsState()
 
     if (!rtaSnapshot.permissionGranted) {
+        if (suppressPermissionPrompt) return
         Spacer(modifier = Modifier.height(5.dp))
         Box(
             modifier = Modifier

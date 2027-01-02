@@ -639,9 +639,9 @@ fun PresetsAndSettingsScreen(
                 }
             }
             Slider(
-                value = state.smoothnessQMultiplier.toFloat(),
-                onValueChange = { viewModel.setSmoothness(it.toDouble()) },
-                valueRange = 0.65f..1.50f,
+                value = state.smoothnessQMultiplier.toFloat().coerceIn(0.55f, 1.50f),
+                onValueChange = { viewModel.setSmoothness((it * 20f).roundToInt() / 20.0) },
+                valueRange = 0.55f..1.50f,
                 colors = SliderDefaults.colors(
                     thumbColor = uiAccent,
                     activeTrackColor = uiAccent
@@ -650,7 +650,7 @@ fun PresetsAndSettingsScreen(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Sub-Sonic / High-Pass Filter (20–35 Hz, 24 dB/oct Butterworth)
+            // Sub-Sonic / High-Pass Filter (20–35 Hz, 36 dB/oct 6th-order Butterworth)
             SettingToggleRow(
                 title = "Filter Sub-Sonic (20–35 Hz)",
                 subtitle = "Redam getaran bass terlalu rendah agar suara tetap bersih dan tidak sember.",
@@ -673,7 +673,7 @@ fun PresetsAndSettingsScreen(
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "High-Pass 24 dB/okt",
+                        text = "High-Pass 36 dB/okt",
                         color = uiAccent,
                         fontSize = 10.5.sp,
                         fontWeight = FontWeight.Bold

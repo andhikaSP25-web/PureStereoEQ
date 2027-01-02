@@ -50,9 +50,12 @@ object BiquadDspMath {
     const val MAX_FREQ_HZ = 20000.0
     const val SUBSONIC_MIN_HZ = 20.0
     const val SUBSONIC_MAX_HZ = 35.0
-    private const val SUBSONIC_DSP_MIN_FREQ_HZ = 12.0
-    private const val BUTTERWORTH_4TH_Q1 = 0.541196100146197 // 1 / (2 * cos(pi/8))
-    private const val BUTTERWORTH_4TH_Q2 = 1.3065629638763765 // 1 / (2 * sin(pi/8))
+    const val MIN_HARDWARE_FFT_BLOCK = 512
+    const val MAX_HARDWARE_FFT_BLOCK = 16384
+    const val SUBSONIC_MIN_FFT_BLOCK = 8192
+    private const val BUTTERWORTH_6TH_Q1 = 0.5176380902050415 // 1 / (2 * cos(5*pi/12))
+    private const val BUTTERWORTH_6TH_Q2 = 0.7071067811865476 // 1 / (2 * cos(3*pi/12)) = 1 / sqrt(2)
+    private const val BUTTERWORTH_6TH_Q3 = 1.9318516525781366 // 1 / (2 * cos(pi/12))
     /** Geometric midpoint between 200 Hz and 250 Hz for studio 2-way LR4 crossover (24 dB/oct). */
     const val CROSSOVER_CORNER_HZ = 223.60679774997897 // sqrt(200 * 250)
     private const val LINKWITZ_RILEY_4TH_Q = 0.7071067811865476 // 1 / sqrt(2) x 2 stages = LR4
@@ -62,6 +65,25 @@ object BiquadDspMath {
     /** Precomputed 240-point log frequency table (zero allocations during 120 FPS fader drags). */
     val CURVE_240_FREQS: DoubleArray = generateLogFrequencies(CURVE_POINT_COUNT)
     private val PEAK_360_FREQS: DoubleArray = generateLogFrequencies(PEAK_GRID_STEPS)
+
+    /**
+     * Exact continuous-time analog s-plane Peaking EQ section:
+     * `|H(j*w)|^2 = (x^2 + (A/Q)^2) / (x^2 + (1/(A*Q))^2)` where `x = f/f0 - f0/f`, `A = 10^(gainDb/40)`.
+     * Eliminates digital bilinear Nyquist cramping from 8 kHz to 20 kHz for silky, non-harsh treble.
+     */
+    data class AnalogPeakingSection(
+        val f0: Double,
+        val invF0: Double,
+        val numConst: Double, // (A / Q)^2
+        val denConst: Double  // (1 / (A * Q))^2
+    ) {
+        fun magnitudeSquaredAt(freqHz: Double): Double {
+            val f = freqHz.coerceAtLeast(1.0)
+            val x = f * invF0 - f0 / f
+            val x2 = x * x
+            return max((x2 + numConst) / max(x2 + denConst, 1e-18), 1e-12)
+        }
+    }
 
     data class BiquadCoeffs(
         val b0: Double,
@@ -198,7 +220,9 @@ object BiquadDspMath {
         val peakFreqHz: Double,
         val netPeakDb: Double,
         val effectiveInputGainDb: Float,
-        val autoHeadroomAppliedDb: Double
+        val autoHeadroomAppliedDb: Double,
+        val hardwareInputGainDb: Float = effectiveInputGainDb,
+        val hardwareGainShiftDb: Double = 0.0
     )
 
     /**
@@ -208,6 +232,73 @@ object BiquadDspMath {
     fun preferredFrameDurationMs(blockSize: Int, sampleRateHz: Int): Float {
         val sr = sampleRateHz.coerceIn(8000, 384000).toDouble()
         return (((blockSize - 0.5) * 1000.0) / sr).toFloat().coerceIn(5.0f, 400.0f)
+    }
+
+    /**
+     * Replicates AOSP DPFrequency's power-of-2 block size allocation from the read-back
+     * `DynamicsProcessing.Config.preferredFrameDuration` so AIDL-clamped phones (e.g. Android 15/16
+     * clamping to 10 ms / 512 FFT) still receive exact bin-aligned cutoffs with zero dropped bands.
+     */
+    fun resolveActualFftBlockSize(
+        preferredFrameDurationMs: Float,
+        sampleRateHz: Int,
+        fallbackBlockSize: Int
+    ): Int {
+        if (!preferredFrameDurationMs.isFinite() || preferredFrameDurationMs <= 0.1f) {
+            return fallbackBlockSize.coerceIn(MIN_HARDWARE_FFT_BLOCK, MAX_HARDWARE_FFT_BLOCK)
+        }
+        val sr = sampleRateHz.coerceIn(8000, 384000).toDouble()
+        val rawSamples = kotlin.math.ceil(preferredFrameDurationMs.toDouble() * sr / 1000.0).toInt()
+        var pow2 = MIN_HARDWARE_FFT_BLOCK
+        while (pow2 < rawSamples && pow2 < MAX_HARDWARE_FFT_BLOCK) {
+            pow2 = pow2 shl 1
+        }
+        return pow2.coerceIn(MIN_HARDWARE_FFT_BLOCK, MAX_HARDWARE_FFT_BLOCK)
+    }
+
+    /**
+     * Builds strictly-increasing integer upper FFT bin indices (`binStop[0] < binStop[1] < ... < binStop[M-1] = halfBins`)
+     * matched 1:1 to AOSP `DPFrequency.cpp`'s `binStop = (size_t)(0.5f + cutoff * mBlockSize / mSamplingRate)`.
+     * Guarantees:
+     * 1. Segment 0 isolates DC (+ sub-9 Hz infrasonic bins only at ultra-high FFT) so DC is never boosted.
+     * 2. Every low/sub-bass fine segment maps to distinct integer FFT bins -> ZERO dropped bands and
+     *    ZERO multi-stage misalignment across SINGLE_32, DUAL_63, and TRIPLE_94 at 512..16384 FFT!
+     */
+    fun buildAospAlignedBinStops(
+        fineCount: Int,
+        fftBlockSize: Int,
+        sampleRateHz: Double,
+        extendedLowGrid: Boolean
+    ): IntArray {
+        val safeBlock = fftBlockSize.coerceIn(MIN_HARDWARE_FFT_BLOCK, MAX_HARDWARE_FFT_BLOCK)
+        val halfBins = max(safeBlock / 2, fineCount + 1)
+        val binW = max(sampleRateHz, 44100.0) / safeBlock.toDouble()
+        val dcCeilingHz = if (extendedLowGrid) 9.0 else 14.0
+        val kDcTop = kotlin.math.floor(dcCeilingHz / binW).toInt()
+            .coerceIn(0, max(0, halfBins - fineCount))
+
+        val stops = IntArray(fineCount)
+        stops[0] = kDcTop
+        val rem = fineCount - 1
+        val maxInteriorBin = max(kDcTop + rem - 1, halfBins - 2)
+        val maxTargetBin = min(
+            maxInteriorBin,
+            max(
+                kDcTop + rem - 1,
+                kotlin.math.round(min(20480.0, sampleRateHz * 0.485) / binW).toInt()
+            )
+        )
+        val logStart = ln((kDcTop + 1).toDouble())
+        val logEnd = ln(max(maxTargetBin, kDcTop + 2).toDouble())
+        for (i in 1 until rem) {
+            val t = i.toDouble() / rem.toDouble()
+            val ideal = kotlin.math.round(exp(logStart + t * (logEnd - logStart))).toInt()
+            val minAllowed = stops[i - 1] + 1
+            val maxAllowed = maxInteriorBin - (rem - 1 - i)
+            stops[i] = ideal.coerceIn(minAllowed, max(minAllowed, maxAllowed))
+        }
+        stops[fineCount - 1] = halfBins
+        return stops
     }
 
     fun designBiquad(
@@ -227,16 +318,7 @@ object BiquadDspMath {
         val fs = max(sampleRateHz, 44100.0)
         val nyquist = fs * 0.5
         val f0 = band.frequencyHz.coerceIn(10.0, nyquist * 0.94)
-        val baseQ = (band.q * qMultiplier).coerceIn(0.1, 16.0)
-
-        // Gentle Orfanidis high-frequency Q de-cramping near Nyquist so 10-20 kHz stays silky
-        val normalizedRatio = f0 / nyquist
-        val compensatedQ = if (band.filterType == FilterType.PEAKING && normalizedRatio > 0.45) {
-            val decramp = 1.0 - 0.35 * ((normalizedRatio - 0.45) / 0.55).pow(1.5)
-            (baseQ * decramp).coerceAtLeast(0.15)
-        } else {
-            baseQ
-        }
+        val compensatedQ = (band.q * qMultiplier).coerceIn(0.1, 16.0)
 
         val w0 = 2.0 * PI * f0 / fs
         val cosW0 = cos(w0)
@@ -295,6 +377,26 @@ object BiquadDspMath {
         return BiquadCoeffs(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
     }
 
+    fun designAnalogPeaking(
+        band: EqBand,
+        qMultiplier: Double = 1.0
+    ): AnalogPeakingSection? {
+        if (!band.enabled || band.filterType != FilterType.PEAKING || abs(band.gainDb) < 1e-4) {
+            return null
+        }
+        val f0 = band.frequencyHz.coerceIn(10.0, 22000.0)
+        val q = (band.q * qMultiplier).coerceIn(0.1, 16.0)
+        val aAmp = 10.0.pow(band.gainDb / 40.0)
+        val numTerm = aAmp / q
+        val denTerm = 1.0 / (aAmp * q)
+        return AnalogPeakingSection(
+            f0 = f0,
+            invF0 = 1.0 / f0,
+            numConst = numTerm * numTerm,
+            denConst = denTerm * denTerm
+        )
+    }
+
     fun buildToneShelves(channel: ChannelProfile, sampleRateHz: Double): List<BiquadCoeffs> {
         val shelves = ArrayList<BiquadCoeffs>(2)
         if (abs(channel.bassToneDb) >= 0.05) {
@@ -319,9 +421,9 @@ object BiquadDspMath {
     }
 
     /**
-     * 4th-Order (24 dB/octave) Maximally-Flat Butterworth Sub-Sonic High-Pass Cascade (20–35 Hz).
-     * Delivers exact -3.01 dB at [cutoffHz], 0.000 dB passband ripple (< 0.02 dB at 2*fc),
-     * and steep rumble protection below cutoff, unaffected by eqScalePercent or smoothnessQMultiplier.
+     * 6th-Order (36 dB/octave) Maximally-Flat Butterworth Sub-Sonic High-Pass Cascade (20–35 Hz).
+     * Delivers exact -3.01 dB at [cutoffHz], 0.000 dB passband ripple (-0.1 dB @ 40 Hz for 30 Hz cutoff),
+     * and steep -36 dB/oct rumble protection below cutoff, unaffected by eqScalePercent or smoothnessQMultiplier.
      */
     fun buildSubsonicHighPassCascade(
         enabled: Boolean,
@@ -331,16 +433,21 @@ object BiquadDspMath {
         if (!enabled) return emptyList()
         val fc = cutoffHz.coerceIn(SUBSONIC_MIN_HZ, SUBSONIC_MAX_HZ)
         val stage1 = designBiquad(
-            EqBand(-20, fc, 0.0, BUTTERWORTH_4TH_Q1, FilterType.HIGH_PASS, true),
+            EqBand(-20, fc, 0.0, BUTTERWORTH_6TH_Q1, FilterType.HIGH_PASS, true),
             sampleRateHz,
             1.0
         )
         val stage2 = designBiquad(
-            EqBand(-21, fc, 0.0, BUTTERWORTH_4TH_Q2, FilterType.HIGH_PASS, true),
+            EqBand(-21, fc, 0.0, BUTTERWORTH_6TH_Q2, FilterType.HIGH_PASS, true),
             sampleRateHz,
             1.0
         )
-        return listOf(stage1, stage2)
+        val stage3 = designBiquad(
+            EqBand(-22, fc, 0.0, BUTTERWORTH_6TH_Q3, FilterType.HIGH_PASS, true),
+            sampleRateHz,
+            1.0
+        )
+        return listOf(stage1, stage2, stage3)
     }
 
     /**
@@ -405,7 +512,7 @@ object BiquadDspMath {
             null
         }
         val activePassFilter = if (mode == EqMode.GRAPHIC) channel.passFilterMode else ChannelPassFilterMode.NONE
-        val filters = ArrayList<BiquadCoeffs>(bands.size + 6)
+        val filters = ArrayList<BiquadCoeffs>(bands.size + 7)
         for (band in bands) {
             val skipPinnedStopband = when (activePassFilter) {
                 ChannelPassFilterMode.LOW_PASS -> ChannelProfile.isInLowPassCutRange(band.frequencyHz)
@@ -448,8 +555,9 @@ object BiquadDspMath {
 
     /**
      * Evaluates a channel's exact composite dB response:
-     * - CASCADE (default): True 64-bit RBJ Biquad series cascade (bold, significant, silky analog sum!)
-     * - ENVELOPE (optional): Non-overlapping PCHIP spline + tone shelves (+ LR4 LPF/HPF & Sub-Sonic HPF)
+     * - CASCADE (default): Exact continuous-time Analog s-Plane Peaking cascade (ZERO Nyquist cramping
+     *   at 8–20 kHz!) combined with 64-bit Tone Shelves, LR4 LPF/HPF crossover, and 6th-order 36 dB/oct Sub-Sonic HPF.
+     * - ENVELOPE (optional): Non-overlapping PCHIP spline + Tone Shelves + LR4 LPF/HPF + 36 dB/oct Sub-Sonic HPF.
      */
     fun createChannelEvaluator(
         channel: ChannelProfile,
@@ -484,9 +592,62 @@ object BiquadDspMath {
             }
             evaluator
         } else {
-            val cascade = buildChannelCascade(channel, mode, fs, smoothnessQMultiplier, subsonicEnabled, subsonicFreqHz)
+            val bands = channel.activeBands(mode)
+            val qMult = if (mode == EqMode.GRAPHIC) smoothnessQMultiplier else 1.0
+            val canonicalGraphicQ = if (mode == EqMode.GRAPHIC) {
+                when (bands.size) {
+                    10 -> 1.414
+                    15 -> 2.145
+                    31 -> 4.318
+                    else -> null
+                }
+            } else {
+                null
+            }
+            val activePassFilter = if (mode == EqMode.GRAPHIC) channel.passFilterMode else ChannelPassFilterMode.NONE
+            val analogPeaks = ArrayList<AnalogPeakingSection>(bands.size)
+            val biquads = ArrayList<BiquadCoeffs>(8)
+            for (band in bands) {
+                val skipPinnedStopband = when (activePassFilter) {
+                    ChannelPassFilterMode.LOW_PASS -> ChannelProfile.isInLowPassCutRange(band.frequencyHz)
+                    ChannelPassFilterMode.HIGH_PASS -> ChannelProfile.isInHighPassCutRange(band.frequencyHz)
+                    ChannelPassFilterMode.NONE -> false
+                }
+                if (skipPinnedStopband) continue
+                val effectiveBand = if (canonicalGraphicQ != null) band.copy(q = canonicalGraphicQ) else band
+                if (effectiveBand.filterType == FilterType.PEAKING) {
+                    designAnalogPeaking(effectiveBand, qMult)?.let { analogPeaks.add(it) }
+                } else {
+                    val coeffs = designBiquad(effectiveBand, fs, qMult)
+                    if (coeffs !== BiquadCoeffs.IDENTITY) biquads.add(coeffs)
+                }
+            }
+            biquads.addAll(buildToneShelves(channel, fs))
+            if (activePassFilter != ChannelPassFilterMode.NONE) {
+                biquads.addAll(buildChannelPassFilterCascade(activePassFilter, fs))
+            }
+            if (subsonicEnabled) {
+                biquads.addAll(buildSubsonicHighPassCascade(true, subsonicFreqHz, fs))
+            }
+
+            if (analogPeaks.isEmpty() && biquads.isEmpty()) {
+                return { 0.0 }
+            }
+            val nyquist = fs * 0.5
             val evaluator: (Double) -> Double = { freqHz ->
-                evaluateCascadeDb(cascade, freqHz, fs)
+                val clampedFreq = freqHz.coerceIn(1.0, nyquist * 0.995)
+                var productMagSq = 1.0
+                for (i in analogPeaks.indices) {
+                    productMagSq *= analogPeaks[i].magnitudeSquaredAt(clampedFreq)
+                }
+                if (biquads.isNotEmpty()) {
+                    val s = sin(PI * clampedFreq / fs)
+                    val phi = s * s
+                    for (i in biquads.indices) {
+                        productMagSq *= biquads[i].magnitudeSquaredAtPhi(phi)
+                    }
+                }
+                (10.0 * log10(max(productMagSq, 1e-12))).coerceIn(-48.0, 42.0)
             }
             evaluator
         }
@@ -658,8 +819,11 @@ object BiquadDspMath {
 
     /**
      * Synthesizes 94-step Triple-Stage (or 63-step Dual / 32-step Single) DynamicsProcessing specs
-     * independently for Left (Ch 0) & Right (Ch 1), preserving 100% of Cascaded Biquad punch
-     * and reporting exact peak frequencies & Net dB relative to 0.0 dB.
+     * independently for Left (Ch 0) & Right (Ch 1) with:
+     * 1. AOSP-exact integer FFT-bin-aligned band cutoffs (ZERO dropped bands, ZERO sub-low stage holes!).
+     * 2. Exact single-bin sampling in sub-low and Simpson integration across multi-bin mid/high bands.
+     * 3. Stereo headroom-safe gain centering (shifts excess positive band swing into negative Preamp
+     *    equally across L & R so OEM positive per-band clamps never hold back sub-low punch!).
      */
     fun computeStereoDynamicsSpecs(
         left: ChannelProfile,
@@ -672,9 +836,12 @@ object BiquadDspMath {
         sampleRateHz: Double = 48000.0,
         stageMode: StageResolutionMode = StageResolutionMode.TRIPLE_94,
         subsonicEnabled: Boolean = false,
-        subsonicFreqHz: Double = 25.0
+        subsonicFreqHz: Double = 25.0,
+        fftBlockSize: Int = 4096
     ): Pair<EffectiveChannelComputation, EffectiveChannelComputation> {
         val fs = max(sampleRateHz, 44100.0)
+        val safeBlock = fftBlockSize.coerceIn(MIN_HARDWARE_FFT_BLOCK, MAX_HARDWARE_FFT_BLOCK)
+        val binW = fs / safeBlock.toDouble()
         val evalL = createChannelEvaluator(left, mode, topology, fs, smoothnessQMultiplier, subsonicEnabled, subsonicFreqHz)
         val evalR = createChannelEvaluator(right, mode, topology, fs, smoothnessQMultiplier, subsonicEnabled, subsonicFreqHz)
 
@@ -684,127 +851,48 @@ object BiquadDspMath {
             StageResolutionMode.SINGLE_32 -> STAGE_BAND_COUNT
         }
 
-        // Extend hardware sub-band grid down to 12 Hz when Sub-Sonic Filter or per-channel HPF is active
-        // so Android DynamicsProcessing's lowest FFT stages physically attenuate sub-bass cleanly.
-        val dspMinFreqHz = if (needsExtendedLowGrid(subsonicEnabled, left, right)) {
-            SUBSONIC_DSP_MIN_FREQ_HZ
-        } else {
-            MIN_FREQ_HZ
-        }
-        val logMin = ln(dspMinFreqHz)
-        val upperEdgeMax = min(20480.0, fs * 0.485)
-        val logMax = ln(upperEdgeMax)
-
-        val edges = DoubleArray(fineCount + 1) { idx ->
-            if (idx == fineCount) fs * 0.495
-            else exp(logMin + (idx.toDouble() / fineCount) * (logMax - logMin))
-        }
+        val extendedLowGrid = needsExtendedLowGrid(subsonicEnabled, left, right)
+        val binStops = buildAospAlignedBinStops(
+            fineCount = fineCount,
+            fftBlockSize = safeBlock,
+            sampleRateHz = fs,
+            extendedLowGrid = extendedLowGrid
+        )
 
         val fineL = DoubleArray(fineCount)
         val fineR = DoubleArray(fineCount)
         val centerFreqs = DoubleArray(fineCount)
 
         for (j in 0 until fineCount) {
-            val fLow = edges[j]
-            val fHigh = min(edges[j + 1], fs * 0.49)
-            val fMid = sqrt(fLow * fHigh)
-            centerFreqs[j] = fMid
-
-            // Exact 3-point Simpson integration across each fine 1/9-octave bin (ZERO peak smearing!)
-            fineL[j] = (evalL(fLow) + 4.0 * evalL(fMid) + evalL(fHigh)) / 6.0
-            fineR[j] = (evalR(fLow) + 4.0 * evalR(fMid) + evalR(fHigh)) / 6.0
-        }
-
-        val preBandsL: List<SubBandSpec>
-        val mbcBandsL: List<SubBandSpec>
-        val postBandsL: List<SubBandSpec>
-        val preBandsR: List<SubBandSpec>
-        val mbcBandsR: List<SubBandSpec>
-        val postBandsR: List<SubBandSpec>
-
-        when (stageMode) {
-            StageResolutionMode.TRIPLE_94 -> {
-                val (pL, mL, qL) = solveStaggeredTripleStage(fineL)
-                val (pR, mR, qR) = solveStaggeredTripleStage(fineR)
-
-                preBandsL = List(STAGE_BAND_COUNT) { k ->
-                    val hiIdx = min(3 * k + 3, fineCount)
-                    val loIdx = 3 * k
-                    SubBandSpec(k, sqrt(edges[loIdx] * min(edges[hiIdx], fs * 0.49)), edges[hiIdx].toFloat(), pL[k].toFloat())
+            val kLo = if (j == 0) 0 else binStops[j - 1] + 1
+            val kHi = binStops[j]
+            if (j == 0) {
+                // Segment 0 isolates DC (bin 0) and sub-9/14 Hz infrasonic bins: never boost DC offset!
+                val dcCenter = if (kHi == 0) 0.0 else (kHi * binW * 0.5)
+                centerFreqs[0] = dcCenter
+                if (extendedLowGrid) {
+                    val leftCut = subsonicEnabled || left.passFilterMode == ChannelPassFilterMode.HIGH_PASS
+                    val rightCut = subsonicEnabled || right.passFilterMode == ChannelPassFilterMode.HIGH_PASS
+                    fineL[0] = if (leftCut) -48.0 else if (kHi == 0) 0.0 else min(0.0, evalL(kHi * binW))
+                    fineR[0] = if (rightCut) -48.0 else if (kHi == 0) 0.0 else min(0.0, evalR(kHi * binW))
+                } else {
+                    fineL[0] = if (kHi == 0) 0.0 else min(0.0, evalL(kHi * binW))
+                    fineR[0] = if (kHi == 0) 0.0 else min(0.0, evalR(kHi * binW))
                 }
-                mbcBandsL = List(STAGE_BAND_COUNT) { k ->
-                    val hiIdx = min(3 * k + 2, fineCount)
-                    val loIdx = max(0, 3 * k - 1)
-                    SubBandSpec(k, sqrt(edges[loIdx] * min(edges[hiIdx], fs * 0.49)), edges[hiIdx].toFloat(), mL[k].toFloat())
-                }
-                postBandsL = List(STAGE_BAND_COUNT) { k ->
-                    val hiIdx = min(3 * k + 1, fineCount)
-                    val loIdx = max(0, 3 * k - 2)
-                    SubBandSpec(k, sqrt(edges[loIdx] * min(edges[hiIdx], fs * 0.49)), edges[hiIdx].toFloat(), qL[k].toFloat())
-                }
-
-                preBandsR = List(STAGE_BAND_COUNT) { k ->
-                    val hiIdx = min(3 * k + 3, fineCount)
-                    val loIdx = 3 * k
-                    SubBandSpec(k, sqrt(edges[loIdx] * min(edges[hiIdx], fs * 0.49)), edges[hiIdx].toFloat(), pR[k].toFloat())
-                }
-                mbcBandsR = List(STAGE_BAND_COUNT) { k ->
-                    val hiIdx = min(3 * k + 2, fineCount)
-                    val loIdx = max(0, 3 * k - 1)
-                    SubBandSpec(k, sqrt(edges[loIdx] * min(edges[hiIdx], fs * 0.49)), edges[hiIdx].toFloat(), mR[k].toFloat())
-                }
-                postBandsR = List(STAGE_BAND_COUNT) { k ->
-                    val hiIdx = min(3 * k + 1, fineCount)
-                    val loIdx = max(0, 3 * k - 2)
-                    SubBandSpec(k, sqrt(edges[loIdx] * min(edges[hiIdx], fs * 0.49)), edges[hiIdx].toFloat(), qR[k].toFloat())
-                }
-            }
-
-            StageResolutionMode.DUAL_63 -> {
-                val (pL, qL) = solveStaggeredDualStage(fineL)
-                val (pR, qR) = solveStaggeredDualStage(fineR)
-                val emptyMbc = List(STAGE_BAND_COUNT) { k ->
-                    val hiIdx = min(2 * k + 2, fineCount)
-                    SubBandSpec(k, edges[hiIdx], edges[hiIdx].toFloat(), 0f)
-                }
-
-                preBandsL = List(STAGE_BAND_COUNT) { k ->
-                    val hiIdx = min(2 * k + 2, fineCount)
-                    val loIdx = 2 * k
-                    SubBandSpec(k, sqrt(edges[loIdx] * min(edges[hiIdx], fs * 0.49)), edges[hiIdx].toFloat(), pL[k].toFloat())
-                }
-                postBandsL = List(STAGE_BAND_COUNT) { k ->
-                    val hiIdx = min(2 * k + 1, fineCount)
-                    val loIdx = if (k == 0) 0 else 2 * k - 1
-                    SubBandSpec(k, sqrt(edges[loIdx] * min(edges[hiIdx], fs * 0.49)), edges[hiIdx].toFloat(), qL[k].toFloat())
-                }
-                mbcBandsL = emptyMbc
-
-                preBandsR = List(STAGE_BAND_COUNT) { k ->
-                    val hiIdx = min(2 * k + 2, fineCount)
-                    val loIdx = 2 * k
-                    SubBandSpec(k, sqrt(edges[loIdx] * min(edges[hiIdx], fs * 0.49)), edges[hiIdx].toFloat(), pR[k].toFloat())
-                }
-                postBandsR = List(STAGE_BAND_COUNT) { k ->
-                    val hiIdx = min(2 * k + 1, fineCount)
-                    val loIdx = if (k == 0) 0 else 2 * k - 1
-                    SubBandSpec(k, sqrt(edges[loIdx] * min(edges[hiIdx], fs * 0.49)), edges[hiIdx].toFloat(), qR[k].toFloat())
-                }
-                mbcBandsR = emptyMbc
-            }
-
-            StageResolutionMode.SINGLE_32 -> {
-                preBandsL = List(STAGE_BAND_COUNT) { k ->
-                    SubBandSpec(k, centerFreqs[k], edges[k + 1].toFloat(), fineL[k].toFloat())
-                }
-                preBandsR = List(STAGE_BAND_COUNT) { k ->
-                    SubBandSpec(k, centerFreqs[k], edges[k + 1].toFloat(), fineR[k].toFloat())
-                }
-                val zeros = List(STAGE_BAND_COUNT) { k ->
-                    SubBandSpec(k, centerFreqs[k], edges[k + 1].toFloat(), 0f)
-                }
-                mbcBandsL = zeros; postBandsL = zeros
-                mbcBandsR = zeros; postBandsR = zeros
+            } else if (kLo == kHi) {
+                // Single exact FFT bin (all sub-low & bass bins): evaluate directly at k * binW (zero shift!)
+                val fExact = min(kLo * binW, fs * 0.495)
+                centerFreqs[j] = fExact
+                fineL[j] = evalL(fExact)
+                fineR[j] = evalR(fExact)
+            } else {
+                // Multi-bin mid/high segment: exact 3-point Simpson integration over the actual FFT bins
+                val fLow = max(1.0, kLo * binW)
+                val fHigh = min(kHi * binW, fs * 0.495)
+                val fMid = sqrt(fLow * fHigh)
+                centerFreqs[j] = fMid
+                fineL[j] = (evalL(fLow) + 4.0 * evalL(fMid) + evalL(fHigh)) / 6.0
+                fineR[j] = (evalR(fLow) + 4.0 * evalR(fMid) + evalR(fHigh)) / 6.0
             }
         }
 
@@ -826,9 +914,150 @@ object BiquadDspMath {
             headroomMarginDb = headroomMarginDb
         )
 
-        // Full continuous per-channel volume attenuation down to -96 dB, and true digital mute (-120 dB input + -40 dB/stage = -240 dB)
+        // True logical per-channel input gain (displayed in Audio Info & used for netPeakDb)
         val finalInputGainL = if (muteL) -120.0f else (left.preampDb + left.trimDb + autoAttenuationDb).coerceIn(-96.0, 12.0).toFloat()
         val finalInputGainR = if (muteR) -120.0f else (right.preampDb + right.trimDb + autoAttenuationDb).coerceIn(-96.0, 12.0).toFloat()
+
+        // Stereo headroom-safe gain centering: when negative Preamp headroom exists alongside positive
+        // band boosts (e.g. Preamp -24 dB & Sub-Low +23 dB), shift half of the positive band swing
+        // into hardwareInputGain equally across L & R (never raising hardwareInputGain > 0 dB!).
+        // Keeps single-stage and multi-stage band gains safely inside ±12 dB (zero OEM sub-low clamping!)
+        // while preserving exact L-R stereo balance and bit-identical composite gain.
+        val maxSafeRaise = when {
+            muteL && muteR -> 0.0
+            muteL -> (-finalInputGainR.toDouble()).coerceAtLeast(0.0)
+            muteR -> (-finalInputGainL.toDouble()).coerceAtLeast(0.0)
+            else -> min(-finalInputGainL.toDouble(), -finalInputGainR.toDouble()).coerceAtLeast(0.0)
+        }
+        var maxPosBand = 0.0
+        if (!muteL) {
+            for (j in 1 until fineCount) if (fineL[j] > maxPosBand) maxPosBand = fineL[j]
+        }
+        if (!muteR) {
+            for (j in 1 until fineCount) if (fineR[j] > maxPosBand) maxPosBand = fineR[j]
+        }
+        val hardwareGainShiftDb = if (maxSafeRaise > 0.05 && maxPosBand > 0.05) {
+            min(maxSafeRaise, max(maxPosBand * 0.5, maxPosBand - 10.0))
+        } else {
+            0.0
+        }
+
+        val hardwareInputGainL = if (muteL) -120.0f else (finalInputGainL.toDouble() + hardwareGainShiftDb).coerceIn(-96.0, 12.0).toFloat()
+        val hardwareInputGainR = if (muteR) -120.0f else (finalInputGainR.toDouble() + hardwareGainShiftDb).coerceIn(-96.0, 12.0).toFloat()
+
+        val hwFineL = if (hardwareGainShiftDb > 0.0) DoubleArray(fineCount) { j -> fineL[j] - hardwareGainShiftDb } else fineL
+        val hwFineR = if (hardwareGainShiftDb > 0.0) DoubleArray(fineCount) { j -> fineR[j] - hardwareGainShiftDb } else fineR
+
+        fun stageCutoffHz(hiSegIdx: Int): Float {
+            val clamped = hiSegIdx.coerceIn(0, fineCount - 1)
+            return if (clamped >= fineCount - 1) {
+                (fs * 0.498).toFloat()
+            } else {
+                // +0.05 bin safety bias guarantees AOSP (size_t)(0.5f + cutoff * blockSize / fs) == binStops[clamped]
+                ((binStops[clamped] + 0.05) * binW).toFloat()
+            }
+        }
+
+        fun stageCenterHz(loSegIdx: Int, hiSegIdx: Int): Double {
+            val lo = loSegIdx.coerceIn(0, fineCount - 1)
+            val hi = hiSegIdx.coerceIn(lo, fineCount - 1)
+            val fLo = max(1.0, centerFreqs[lo])
+            val fHi = max(fLo, centerFreqs[hi])
+            return if (lo == 0 && hi == 0) centerFreqs[0] else sqrt(fLo * fHi)
+        }
+
+        val preBandsL: List<SubBandSpec>
+        val mbcBandsL: List<SubBandSpec>
+        val postBandsL: List<SubBandSpec>
+        val preBandsR: List<SubBandSpec>
+        val mbcBandsR: List<SubBandSpec>
+        val postBandsR: List<SubBandSpec>
+
+        when (stageMode) {
+            StageResolutionMode.TRIPLE_94 -> {
+                val (pL, mL, qL) = solveStaggeredTripleStage(hwFineL)
+                val (pR, mR, qR) = solveStaggeredTripleStage(hwFineR)
+
+                preBandsL = List(STAGE_BAND_COUNT) { k ->
+                    val loSeg = 3 * k
+                    val hiSeg = min(3 * k + 2, fineCount - 1)
+                    SubBandSpec(k, stageCenterHz(loSeg, hiSeg), stageCutoffHz(hiSeg), pL[k].toFloat())
+                }
+                mbcBandsL = List(STAGE_BAND_COUNT) { k ->
+                    val loSeg = max(0, 3 * k - 1)
+                    val hiSeg = min(3 * k + 1, fineCount - 1)
+                    SubBandSpec(k, stageCenterHz(loSeg, hiSeg), stageCutoffHz(hiSeg), mL[k].toFloat())
+                }
+                postBandsL = List(STAGE_BAND_COUNT) { k ->
+                    val loSeg = max(0, 3 * k - 2)
+                    val hiSeg = min(3 * k, fineCount - 1)
+                    SubBandSpec(k, stageCenterHz(loSeg, hiSeg), stageCutoffHz(hiSeg), qL[k].toFloat())
+                }
+
+                preBandsR = List(STAGE_BAND_COUNT) { k ->
+                    val loSeg = 3 * k
+                    val hiSeg = min(3 * k + 2, fineCount - 1)
+                    SubBandSpec(k, stageCenterHz(loSeg, hiSeg), stageCutoffHz(hiSeg), pR[k].toFloat())
+                }
+                mbcBandsR = List(STAGE_BAND_COUNT) { k ->
+                    val loSeg = max(0, 3 * k - 1)
+                    val hiSeg = min(3 * k + 1, fineCount - 1)
+                    SubBandSpec(k, stageCenterHz(loSeg, hiSeg), stageCutoffHz(hiSeg), mR[k].toFloat())
+                }
+                postBandsR = List(STAGE_BAND_COUNT) { k ->
+                    val loSeg = max(0, 3 * k - 2)
+                    val hiSeg = min(3 * k, fineCount - 1)
+                    SubBandSpec(k, stageCenterHz(loSeg, hiSeg), stageCutoffHz(hiSeg), qR[k].toFloat())
+                }
+            }
+
+            StageResolutionMode.DUAL_63 -> {
+                val (pL, qL) = solveStaggeredDualStage(hwFineL)
+                val (pR, qR) = solveStaggeredDualStage(hwFineR)
+                val emptyMbc = List(STAGE_BAND_COUNT) { k ->
+                    val hiSeg = min(2 * k + 1, fineCount - 1)
+                    SubBandSpec(k, stageCenterHz(2 * k, hiSeg), stageCutoffHz(hiSeg), 0f)
+                }
+
+                preBandsL = List(STAGE_BAND_COUNT) { k ->
+                    val loSeg = 2 * k
+                    val hiSeg = min(2 * k + 1, fineCount - 1)
+                    SubBandSpec(k, stageCenterHz(loSeg, hiSeg), stageCutoffHz(hiSeg), pL[k].toFloat())
+                }
+                postBandsL = List(STAGE_BAND_COUNT) { k ->
+                    val loSeg = if (k == 0) 0 else 2 * k - 1
+                    val hiSeg = min(2 * k, fineCount - 1)
+                    SubBandSpec(k, stageCenterHz(loSeg, hiSeg), stageCutoffHz(hiSeg), qL[k].toFloat())
+                }
+                mbcBandsL = emptyMbc
+
+                preBandsR = List(STAGE_BAND_COUNT) { k ->
+                    val loSeg = 2 * k
+                    val hiSeg = min(2 * k + 1, fineCount - 1)
+                    SubBandSpec(k, stageCenterHz(loSeg, hiSeg), stageCutoffHz(hiSeg), pR[k].toFloat())
+                }
+                postBandsR = List(STAGE_BAND_COUNT) { k ->
+                    val loSeg = if (k == 0) 0 else 2 * k - 1
+                    val hiSeg = min(2 * k, fineCount - 1)
+                    SubBandSpec(k, stageCenterHz(loSeg, hiSeg), stageCutoffHz(hiSeg), qR[k].toFloat())
+                }
+                mbcBandsR = emptyMbc
+            }
+
+            StageResolutionMode.SINGLE_32 -> {
+                preBandsL = List(STAGE_BAND_COUNT) { k ->
+                    SubBandSpec(k, centerFreqs[k], stageCutoffHz(k), hwFineL[k].toFloat())
+                }
+                preBandsR = List(STAGE_BAND_COUNT) { k ->
+                    SubBandSpec(k, centerFreqs[k], stageCutoffHz(k), hwFineR[k].toFloat())
+                }
+                val zeros = List(STAGE_BAND_COUNT) { k ->
+                    SubBandSpec(k, centerFreqs[k], stageCutoffHz(k), 0f)
+                }
+                mbcBandsL = zeros; postBandsL = zeros
+                mbcBandsR = zeros; postBandsR = zeros
+            }
+        }
 
         val outPreL = if (muteL) preBandsL.map { it.copy(gainDb = -40.0f) } else preBandsL
         val outMbcL = if (muteL) mbcBandsL.map { it.copy(gainDb = -40.0f) } else mbcBandsL
@@ -850,7 +1079,9 @@ object BiquadDspMath {
                 peakFreqHz = peakFreqL,
                 netPeakDb = if (muteL) -120.0 else peakValL + finalInputGainL,
                 effectiveInputGainDb = finalInputGainL,
-                autoHeadroomAppliedDb = autoAttenuationDb
+                autoHeadroomAppliedDb = autoAttenuationDb,
+                hardwareInputGainDb = hardwareInputGainL,
+                hardwareGainShiftDb = if (muteL) 0.0 else hardwareGainShiftDb
             ),
             EffectiveChannelComputation(
                 preEqBands = outPreR,
@@ -863,7 +1094,9 @@ object BiquadDspMath {
                 peakFreqHz = peakFreqR,
                 netPeakDb = if (muteR) -120.0 else peakValR + finalInputGainR,
                 effectiveInputGainDb = finalInputGainR,
-                autoHeadroomAppliedDb = autoAttenuationDb
+                autoHeadroomAppliedDb = autoAttenuationDb,
+                hardwareInputGainDb = hardwareInputGainR,
+                hardwareGainShiftDb = if (muteR) 0.0 else hardwareGainShiftDb
             )
         )
     }

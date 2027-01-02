@@ -415,14 +415,28 @@ class DualChannelDynamicsEngine(
         }
     }
 
+    private fun resolveEffectiveRequestedBlockSize(state: StereoEqState): Int {
+        val needsSubBassResolution = BiquadDspMath.needsExtendedLowGrid(
+            state.subsonicEnabled,
+            state.leftChannel,
+            state.rightChannel
+        )
+        return if (needsSubBassResolution) {
+            kotlin.math.max(state.fftBlockSize.samples, BiquadDspMath.SUBSONIC_MIN_FFT_BLOCK)
+        } else {
+            state.fftBlockSize.samples
+        }
+    }
+
     private suspend fun applyStateNow(state: StereoEqState) {
         engineMutex.withLock {
+            val requestedBlockSize = resolveEffectiveRequestedBlockSize(state)
             val structuralChange =
-                state.fftBlockSize.samples != lastBuiltBlockSize ||
+                requestedBlockSize != lastBuiltBlockSize ||
                     state.stageResolutionMode != lastBuiltStageMode
 
             if (structuralChange) {
-                lastBuiltBlockSize = state.fftBlockSize.samples
+                lastBuiltBlockSize = requestedBlockSize
                 lastBuiltStageMode = state.stageResolutionMode
                 rebuildAllSessionsLocked()
             }
@@ -439,12 +453,12 @@ class DualChannelDynamicsEngine(
             }
 
             val sr = resolvePrimarySampleRateHzLocked().toDouble()
-            val effectiveStageMode = sessions.values
+            val primaryHolder = sessions.values
                 .filter { it.sessionId > 0 }
                 .maxByOrNull { it.openedAtMillis }
-                ?.actualStageMode
-                ?: sessions[0]?.actualStageMode
-                ?: state.stageResolutionMode
+                ?: sessions[0]
+            val effectiveStageMode = primaryHolder?.actualStageMode ?: state.stageResolutionMode
+            val effectiveBlockSize = primaryHolder?.fftBlockSize ?: requestedBlockSize
 
             val scaledLeft = state.leftChannel.scaledForDsp(state.eqScalePercent)
             val scaledRight = state.rightChannel.scaledForDsp(state.eqScalePercent)
@@ -462,16 +476,18 @@ class DualChannelDynamicsEngine(
                 sampleRateHz = sr,
                 stageMode = effectiveStageMode,
                 subsonicEnabled = subOn,
-                subsonicFreqHz = subHz
+                subsonicFreqHz = subHz,
+                fftBlockSize = effectiveBlockSize
             )
             latestComputation = computed
             val (leftSpec, rightSpec) = computed
 
             val failedSessions = ArrayList<SessionHolder>(2)
             for (holder in sessions.values.toList()) {
-                // Recompute specifically if a session fell back to a different stage mode or sample rate
+                // Recompute specifically if a session fell back to a different stage mode, block size, or sample rate
                 val (hLeft, hRight) = if (holder.actualStageMode == effectiveStageMode &&
-                    holder.streamSampleRateHz == sr.toInt()
+                    holder.streamSampleRateHz == sr.toInt() &&
+                    holder.fftBlockSize == effectiveBlockSize
                 ) {
                     leftSpec to rightSpec
                 } else {
@@ -486,7 +502,8 @@ class DualChannelDynamicsEngine(
                         sampleRateHz = holder.streamSampleRateHz.toDouble(),
                         stageMode = holder.actualStageMode,
                         subsonicEnabled = subOn,
-                        subsonicFreqHz = subHz
+                        subsonicFreqHz = subHz,
+                        fftBlockSize = holder.fftBlockSize
                     )
                 }
                 val ok = pushSpecDiffToHolderLocked(holder, hLeft, hRight, state, forceFullPush = structuralChange)
@@ -503,7 +520,7 @@ class DualChannelDynamicsEngine(
 
             _telemetry.value = _telemetry.value.copy(
                 sampleRateHz = sr.toInt(),
-                activeFftBlockSize = state.fftBlockSize.samples,
+                activeFftBlockSize = effectiveBlockSize,
                 activeStageMode = effectiveStageMode,
                 effectivePreampLeftDb = leftSpec.effectiveInputGainDb,
                 effectivePreampRightDb = rightSpec.effectiveInputGainDb,
@@ -631,8 +648,8 @@ class DualChannelDynamicsEngine(
         if (sessions.containsKey(sessionId)) return
 
         val effectiveSr = if (streamSampleRateHz in 8000..384000) streamSampleRateHz else _telemetry.value.sampleRateHz
-        val blockSize = latestState.fftBlockSize.samples
-        val frameDurationMs = BiquadDspMath.preferredFrameDurationMs(blockSize, effectiveSr)
+        val requestedBlockSize = resolveEffectiveRequestedBlockSize(latestState)
+        val frameDurationMs = BiquadDspMath.preferredFrameDurationMs(requestedBlockSize, effectiveSr)
 
         // Graceful 3-tier fallback chain: requested -> DUAL_63 -> SINGLE_32
         val candidates = when (latestState.stageResolutionMode) {
@@ -669,6 +686,18 @@ class DualChannelDynamicsEngine(
         }
 
         try {
+            // Read back the actual frame duration accepted by the device HAL (Android 15/16 AIDL
+            // EffectProxy can silently clamp preferredFrameDuration) so bin cutoffs always match 1:1.
+            val actualBlockSize = try {
+                BiquadDspMath.resolveActualFftBlockSize(
+                    preferredFrameDurationMs = createdDp.config.preferredFrameDuration,
+                    sampleRateHz = effectiveSr,
+                    fallbackBlockSize = requestedBlockSize
+                )
+            } catch (_: Throwable) {
+                requestedBlockSize
+            }
+
             val preEqL = DynamicsProcessing.Eq(true, true, stageBandCount)
             val preEqR = DynamicsProcessing.Eq(true, true, stageBandCount)
             val useMbc = actualMode == StageResolutionMode.TRIPLE_94
@@ -690,7 +719,8 @@ class DualChannelDynamicsEngine(
                 sampleRateHz = effectiveSr.toDouble(),
                 stageMode = actualMode,
                 subsonicEnabled = latestState.subsonicEnabled,
-                subsonicFreqHz = latestState.subsonicFreqHz.toDouble()
+                subsonicFreqHz = latestState.subsonicFreqHz.toDouble(),
+                fftBlockSize = actualBlockSize
             )
 
             for (i in 0 until stageBandCount) {
@@ -732,8 +762,8 @@ class DualChannelDynamicsEngine(
                 createdDp.setPostEqByChannelIndex(0, postEqL)
                 createdDp.setPostEqByChannelIndex(1, postEqR)
             }
-            createdDp.setInputGainbyChannel(0, leftSpec.effectiveInputGainDb)
-            createdDp.setInputGainbyChannel(1, rightSpec.effectiveInputGainDb)
+            createdDp.setInputGainbyChannel(0, leftSpec.hardwareInputGainDb)
+            createdDp.setInputGainbyChannel(1, rightSpec.hardwareInputGainDb)
             createdDp.setLimiterAllChannelsTo(buildSafetyLimiter(latestState.safetyCeilingLimiter))
             createdDp.enabled = latestState.masterEnabled
 
@@ -787,7 +817,7 @@ class DualChannelDynamicsEngine(
                 appLabel = appLabel,
                 source = source,
                 streamSampleRateHz = effectiveSr,
-                fftBlockSize = blockSize,
+                fftBlockSize = actualBlockSize,
                 actualStageMode = actualMode,
                 dp = createdDp,
                 preEqLeft = preEqL,
@@ -802,13 +832,13 @@ class DualChannelDynamicsEngine(
                 lastMbcGainsR = FloatArray(stageBandCount) { rightSpec.linearMbcBands[it].gainDb },
                 lastPostGainsL = FloatArray(stageBandCount) { leftSpec.postEqBands[it].gainDb },
                 lastPostGainsR = FloatArray(stageBandCount) { rightSpec.postEqBands[it].gainDb },
-                lastInputGainL = leftSpec.effectiveInputGainDb,
-                lastInputGainR = rightSpec.effectiveInputGainDb,
+                lastInputGainL = leftSpec.hardwareInputGainDb,
+                lastInputGainR = rightSpec.hardwareInputGainDb,
                 lastEnabled = latestState.masterEnabled,
                 lastLimiterEnabled = latestState.safetyCeilingLimiter,
                 lastExtendedLowGridActive = extendedLowGrid
             )
-            Log.i(tag, "Attached $actualMode (${actualMode.steps}-step) DP session=$sessionId ($appLabel) sr=${effectiveSr}Hz block=$blockSize")
+            Log.i(tag, "Attached $actualMode (${actualMode.steps}-step) DP session=$sessionId ($appLabel) sr=${effectiveSr}Hz block=$actualBlockSize (req=$requestedBlockSize)")
         } catch (t: Throwable) {
             try {
                 createdDp.release()
@@ -820,8 +850,9 @@ class DualChannelDynamicsEngine(
 
     /**
      * Configures an MBC band as a 100% pure static linear gain stage (ZERO dynamic compression!).
-     * With ratio = 1.0, expanderRatio = 1.0, threshold = 0.0 dB, noiseGateThreshold = -120 dB:
-     * compressor slope = (1 - 1/1.0) = 0 -> output = input + preGain (pure flat static dB gain).
+     * Places gain strictly in `postGain` (applied directly to FFT bins AFTER the MBC energy detector
+     * in AOSP `DPFrequency.cpp`) with `preGain = 0.0f`, `ratio = 1.0f`, `expanderRatio = 1.0f`
+     * so high-energy sub-low bands never trip vendor MBC detector limiting or clamping.
      */
     private fun configureLinearMbcBand(
         band: DynamicsProcessing.MbcBand,
@@ -830,15 +861,15 @@ class DualChannelDynamicsEngine(
     ) {
         band.isEnabled = true
         band.cutoffFrequency = cutoffHz
-        band.attackTime = 3.0f
-        band.releaseTime = 80.0f
+        band.attackTime = 1.0f
+        band.releaseTime = 20.0f
         band.ratio = 1.0f
         band.threshold = 0.0f
         band.kneeWidth = 0.0f
         band.noiseGateThreshold = -120.0f
         band.expanderRatio = 1.0f
-        band.preGain = gainDb
-        band.postGain = 0.0f
+        band.preGain = 0.0f
+        band.postGain = gainDb
     }
 
     private fun createDynamicsProcessing(
@@ -892,7 +923,8 @@ class DualChannelDynamicsEngine(
             sampleRateHz = holder.streamSampleRateHz.toDouble(),
             stageMode = holder.actualStageMode,
             subsonicEnabled = latestState.subsonicEnabled,
-            subsonicFreqHz = latestState.subsonicFreqHz.toDouble()
+            subsonicFreqHz = latestState.subsonicFreqHz.toDouble(),
+            fftBlockSize = holder.fftBlockSize
         )
         pushSpecDiffToHolderLocked(holder, computed.first, computed.second, latestState, forceFullPush)
     }
@@ -905,21 +937,22 @@ class DualChannelDynamicsEngine(
         forceFullPush: Boolean
     ): Boolean {
         try {
-            val inL = leftSpec.effectiveInputGainDb
-            val inR = rightSpec.effectiveInputGainDb
+            val inL = leftSpec.hardwareInputGainDb
+            val inR = rightSpec.hardwareInputGainDb
             val extendedLowGrid = BiquadDspMath.needsExtendedLowGrid(
                 state.subsonicEnabled,
                 state.leftChannel,
                 state.rightChannel
             )
-            val cutoffGridChanged = holder.lastExtendedLowGridActive != extendedLowGrid
+            val cutoffGridChanged = holder.lastExtendedLowGridActive != extendedLowGrid ||
+                abs(holder.preEqLeft.getBand(0).cutoffFrequency - leftSpec.preEqBands[0].cutoffFreqHz) > 0.05f
             val reducingHeadroom = (!holder.lastInputGainL.isNaN() && inL < holder.lastInputGainL) ||
                 (!holder.lastInputGainR.isNaN() && inR < holder.lastInputGainR)
 
             if (reducingHeadroom) pushInputGainsIfChanged(holder, inL, inR, forceFullPush)
 
             if (cutoffGridChanged) {
-                // Atomic whole-stage push when cutoff frequency grid shifts (12 Hz <-> 20 Hz)
+                // Atomic whole-stage push when cutoff frequency grid shifts
                 // so per-band cutoff updates never momentarily violate AOSP monotonic ordering.
                 for (i in 0 until stageBandCount) {
                     holder.preEqLeft.getBand(i).apply {
