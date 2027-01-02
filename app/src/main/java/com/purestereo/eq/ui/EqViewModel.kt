@@ -397,6 +397,9 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     fun updateBassTone(db: Double, target: TargetChannel = TargetChannel.FOLLOW_MODE) =
         repository.updateBassTone(db, null, target)
 
+    fun updateBassFreqHz(freqHz: Double, target: TargetChannel = TargetChannel.FOLLOW_MODE) =
+        repository.updateBassFreqHz(freqHz, target)
+
     fun updateTrebleTone(db: Double, target: TargetChannel = TargetChannel.FOLLOW_MODE) =
         repository.updateTrebleTone(db, null, target)
 
@@ -456,6 +459,10 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     fun quickSaveCurrentPreset(): StereoPreset? = repository.quickSaveCurrentPreset()
     fun exportPresetJson(preset: StereoPreset): String = repository.exportPresetJson(preset)
     fun importPresetJson(rawInput: String): StereoPreset? = repository.importPresetJson(rawInput)
+    fun exportAllCustomPresetsBackupJson(): String? = repository.exportAllCustomPresetsBackupJson()
+    fun previewPresetBackupImport(rawInput: String) = repository.previewPresetBackupImport(rawInput)
+    fun importPresetBackupJson(rawInput: String, replaceConflicts: Boolean = false) =
+        repository.importPresetBackupJson(rawInput, replaceConflicts)
     fun savePresetOrder(orderedIds: List<String>) = repository.savePresetOrder(orderedIds)
     fun deletePreset(id: String) = repository.deletePreset(id)
     fun deleteAllBuiltInPresets() = repository.deleteAllBuiltInPresets()

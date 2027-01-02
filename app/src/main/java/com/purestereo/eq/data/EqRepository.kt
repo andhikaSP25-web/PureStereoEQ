@@ -117,6 +117,7 @@ class EqRepository(
         return profile.copy(
             trimDb = (kotlin.math.round(profile.trimDb * 10.0) / 10.0).coerceIn(ChannelProfile.VOL_MIN_DB, 0.0),
             bassToneDb = (kotlin.math.round(profile.bassToneDb * 10.0) / 10.0).coerceIn(0.0, 12.0),
+            bassFreqHz = kotlin.math.round(profile.bassFreqHz).coerceIn(30.0, 250.0),
             trebleToneDb = 0.0,
             graphicBands = upgradedBands
         )
@@ -398,6 +399,21 @@ class EqRepository(
                         bassFreqHz = freqHz?.coerceIn(30.0, 250.0) ?: current.rightChannel.bassFreqHz
                     )
                 } else current.rightChannel,
+                activePresetName = markModifiedName(current.activePresetName)
+            )
+        }
+    }
+
+    fun updateBassFreqHz(
+        freqHz: Double,
+        target: TargetChannel = TargetChannel.FOLLOW_MODE
+    ) {
+        val clampedHz = kotlin.math.round(freqHz).coerceIn(30.0, 250.0)
+        commitState { current ->
+            val (editL, editR) = resolveEditTargets(current, target)
+            current.copy(
+                leftChannel = if (editL) current.leftChannel.copy(bassFreqHz = clampedHz) else current.leftChannel,
+                rightChannel = if (editR) current.rightChannel.copy(bassFreqHz = clampedHz) else current.rightChannel,
                 activePresetName = markModifiedName(current.activePresetName)
             )
         }
@@ -878,7 +894,7 @@ class EqRepository(
                 channelMode = StereoChannelMode.LINKED,
                 leftChannel = safeLeft,
                 rightChannel = safeRight,
-                smoothnessQMultiplier = preset.smoothnessQMultiplier,
+                // Preserve global Lebar Filter (Q) across preset switches just like eqScalePercent & eqTopology
                 activePresetName = preset.name
             )
         }
@@ -1322,6 +1338,70 @@ class EqRepository(
     }
 
     fun importStereoPresetJson(rawJson: String): Boolean = importPresetJson(rawJson) != null
+
+    /**
+     * Exports all user custom presets into a single `.json` backup bundle preserving drag order.
+     * Returns `null` when no custom presets exist yet.
+     */
+    fun exportAllCustomPresetsBackupJson(): String? {
+        return PresetBackupCodec.encodeCustomBackup(
+            customPresets = _customPresets.value,
+            presetOrderIds = _presetOrderIds.value
+        )
+    }
+
+    /**
+     * Parses and analyzes a bulk backup (or raw array / single preset) `.json` payload without
+     * mutating state, so the UI can confirm before overwriting conflicting custom preset names.
+     */
+    fun previewPresetBackupImport(rawInput: String): BulkPresetImportPreview? {
+        val decoded = PresetBackupCodec.decodeBackupOrSinglePresets(rawInput) ?: return null
+        return PresetBackupCodec.previewBulkImport(decoded, _customPresets.value)
+    }
+
+    /**
+     * Restores custom presets from a bulk backup `.json` file (or raw preset array / single preset),
+     * preserving backup order, device bindings, and optional conflict replacement.
+     */
+    fun importPresetBackupJson(
+        rawInput: String,
+        replaceConflicts: Boolean = false
+    ): BulkPresetImportResult? {
+        val decoded = PresetBackupCodec.decodeBackupOrSinglePresets(rawInput) ?: return null
+        val visibleBuiltIns = BuiltInPresets.all.filterNot { it.id in _deletedBuiltInIds.value }
+        val outcome = PresetBackupCodec.mergeBulkImport(
+            incoming = decoded.presets,
+            existingCustom = _customPresets.value,
+            existingDeletedBuiltInIds = _deletedBuiltInIds.value,
+            existingOrderIds = _presetOrderIds.value,
+            existingBindings = _deviceBindings.value,
+            visibleBuiltIns = visibleBuiltIns,
+            replaceConflicts = replaceConflicts
+        )
+
+        if (outcome.result.addedCount > 0 || outcome.result.replacedCount > 0) {
+            if (outcome.needs24DbRange && _state.value.maxGainRangeDb < 24.0) {
+                commitState { it.copy(maxGainRangeDb = 24.0) }
+            }
+            _customPresets.value = outcome.updatedCustomPresets
+            _deletedBuiltInIds.value = outcome.updatedDeletedBuiltInIds
+            _presetOrderIds.value = outcome.updatedPresetOrderIds
+            _deviceBindings.value = outcome.updatedDeviceBindings
+
+            scope.launch {
+                try {
+                    appContext.eqDataStore.edit { prefs ->
+                        prefs[keyCustomPresets] = json.encodeToString(outcome.updatedCustomPresets)
+                        prefs[keyDeletedBuiltInIds] = json.encodeToString(outcome.updatedDeletedBuiltInIds.toList())
+                        prefs[keyPresetOrder] = json.encodeToString(outcome.updatedPresetOrderIds)
+                        prefs[keyDeviceBindings] = json.encodeToString(outcome.updatedDeviceBindings)
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return outcome.result
+    }
 
     private fun markModifiedName(name: String): String {
         return if (name.endsWith(" *")) name else "$name *"

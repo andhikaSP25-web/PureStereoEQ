@@ -296,6 +296,15 @@ data class StereoPreset(
 )
 
 @Immutable
+@Serializable
+data class PresetBackupBundle(
+    val app: String = "EqualizerSP",
+    val formatVersion: Int = 1,
+    val exportedAtMillis: Long = System.currentTimeMillis(),
+    val presets: List<StereoPreset> = emptyList()
+)
+
+@Immutable
 data class ActiveAudioSessionInfo(
     val sessionId: Int,
     val packageName: String,

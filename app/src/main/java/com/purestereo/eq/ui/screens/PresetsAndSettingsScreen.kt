@@ -1,6 +1,8 @@
 package com.purestereo.eq.ui.screens
 
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -50,6 +52,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.purestereo.eq.audio.EngineTelemetry
+import com.purestereo.eq.data.BulkPresetImportPreview
+import com.purestereo.eq.data.BulkPresetImportResult
 import com.purestereo.eq.data.EqRepository
 import com.purestereo.eq.model.EqTopology
 import com.purestereo.eq.model.FftBlockSize
@@ -64,6 +68,9 @@ import com.purestereo.eq.ui.EqViewModel
 import com.purestereo.eq.ui.theme.PowerAmoledColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 
 @Composable
@@ -85,12 +92,59 @@ fun PresetsAndSettingsScreen(
 
     val uiAccent = PowerAmoledColors.paletteColor(state.uiAccentColorIndex)
     val leftColor = PowerAmoledColors.paletteColor(state.leftChannelColorIndex)
+    val customPresetCount = remember(presets) { presets.count { !it.isBuiltIn } }
 
     var activeRouteMenuCategory by remember { mutableStateOf<OutputRouteCategory?>(null) }
     var isScanning by remember { mutableStateOf(false) }
     var scanFeedback by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
     var copyFeedback by remember { mutableStateOf<String?>(null) }
     var showResetSettingsDialog by remember { mutableStateOf(false) }
+    var pendingBackupPayload by remember { mutableStateOf<Pair<String, Int>?>(null) }
+    var pendingRestoreConflict by remember { mutableStateOf<Pair<String, BulkPresetImportPreview>?>(null) }
+
+    val bulkBackupFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        val pending = pendingBackupPayload
+        pendingBackupPayload = null
+        if (uri == null || pending == null) return@rememberLauncherForActivityResult
+        try {
+            context.contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(pending.first) }
+            Toast.makeText(
+                context,
+                "Backup ${pending.second} preset custom berhasil disimpan",
+                Toast.LENGTH_SHORT
+            ).show()
+        } catch (_: Throwable) {
+            Toast.makeText(context, "Gagal menyimpan file backup preset", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val bulkRestoreFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        try {
+            val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+            val preview = raw?.let { viewModel.previewPresetBackupImport(it) }
+            if (raw == null || preview == null) {
+                Toast.makeText(context, "File backup preset tidak valid atau kosong", Toast.LENGTH_SHORT).show()
+                return@rememberLauncherForActivityResult
+            }
+            if (preview.conflictNames.isNotEmpty()) {
+                pendingRestoreConflict = raw to preview
+            } else {
+                val res = viewModel.importPresetBackupJson(raw, replaceConflicts = false)
+                if (res != null) {
+                    Toast.makeText(context, formatBulkRestoreMessage(res), Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "File backup preset tidak valid atau rusak", Toast.LENGTH_SHORT).show()
+                }
+            }
+        } catch (_: Throwable) {
+            Toast.makeText(context, "Gagal membaca file backup preset", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     LaunchedEffect(scanFeedback) {
         if (scanFeedback != null) {
@@ -1021,7 +1075,106 @@ fun PresetsAndSettingsScreen(
                 onToggle = { viewModel.setKeepScreenOn(it) }
             )
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Bulk Custom Preset Backup & Restore (.json)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(PowerAmoledColors.SurfaceCard)
+                    .border(1.dp, PowerAmoledColors.BorderSubtle, RoundedCornerShape(12.dp))
+                    .padding(11.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Cadangan Preset Custom",
+                        color = PowerAmoledColors.TextPrimary,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "$customPresetCount preset",
+                        color = if (customPresetCount > 0) uiAccent else PowerAmoledColors.TextMuted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Text(
+                    text = "Simpan semua preset buatan sendiri ke 1 file .json agar aman saat ganti HP atau instal ulang.",
+                    color = PowerAmoledColors.TextSecondary,
+                    fontSize = 10.5.sp
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                if (customPresetCount > 0) uiAccent.copy(alpha = 0.16f)
+                                else PowerAmoledColors.SurfaceDark
+                            )
+                            .border(
+                                1.dp,
+                                if (customPresetCount > 0) uiAccent.copy(alpha = 0.65f)
+                                else PowerAmoledColors.BorderSubtle,
+                                RoundedCornerShape(10.dp)
+                            )
+                            .clickable {
+                                val payload = viewModel.exportAllCustomPresetsBackupJson()
+                                if (payload == null) {
+                                    Toast.makeText(
+                                        context,
+                                        "Belum ada preset buatan sendiri untuk dibackup",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                } else {
+                                    val dateStamp = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+                                    pendingBackupPayload = payload to customPresetCount
+                                    bulkBackupFileLauncher.launch("EqualizerSP_Backup_Presets_$dateStamp.json")
+                                }
+                            }
+                            .padding(vertical = 9.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Backup (.json)",
+                            color = if (customPresetCount > 0) uiAccent else PowerAmoledColors.TextMuted,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(PowerAmoledColors.SurfaceDark)
+                            .border(1.dp, uiAccent.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                            .clickable {
+                                bulkRestoreFileLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                            }
+                            .padding(vertical = 9.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Pulihkan (.json)",
+                            color = PowerAmoledColors.TextPrimary,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
 
             Box(
                 modifier = Modifier
@@ -1041,6 +1194,85 @@ fun PresetsAndSettingsScreen(
                 )
             }
         }
+    }
+
+    pendingRestoreConflict?.let { (rawBackup, preview) ->
+        val listedNames = preview.conflictNames.take(4).joinToString(", ")
+        val moreSuffix = if (preview.conflictNames.size > 4) " (+${preview.conflictNames.size - 4} lainnya)" else ""
+        AlertDialog(
+            onDismissRequest = { pendingRestoreConflict = null },
+            containerColor = PowerAmoledColors.SurfaceCard,
+            title = {
+                Text(
+                    text = "Pulihkan Preset Custom",
+                    color = PowerAmoledColors.TextPrimary,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Ditemukan ${preview.conflictNames.size} preset dengan nama sama ($listedNames$moreSuffix).",
+                        color = PowerAmoledColors.TextSecondary,
+                        fontSize = 12.5.sp
+                    )
+                    if (preview.newCount > 0) {
+                        Text(
+                            text = "Ada juga ${preview.newCount} preset baru di file backup ini.",
+                            color = uiAccent,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(uiAccent.copy(alpha = 0.18f))
+                                .border(1.dp, uiAccent, RoundedCornerShape(10.dp))
+                                .clickable {
+                                    val res = viewModel.importPresetBackupJson(rawBackup, replaceConflicts = true)
+                                    pendingRestoreConflict = null
+                                    if (res != null) {
+                                        Toast.makeText(context, formatBulkRestoreMessage(res), Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                                .padding(vertical = 9.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("Timpa Semua", color = uiAccent, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(PowerAmoledColors.SurfaceDark)
+                                .border(1.dp, PowerAmoledColors.BorderSubtle, RoundedCornerShape(10.dp))
+                                .clickable {
+                                    val res = viewModel.importPresetBackupJson(rawBackup, replaceConflicts = false)
+                                    pendingRestoreConflict = null
+                                    if (res != null) {
+                                        Toast.makeText(context, formatBulkRestoreMessage(res), Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                                .padding(vertical = 9.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("Lewati yang Sama", color = PowerAmoledColors.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { pendingRestoreConflict = null }) {
+                    Text("Batal", color = PowerAmoledColors.TextSecondary)
+                }
+            }
+        )
     }
 
     if (showResetSettingsDialog) {
@@ -1078,6 +1310,21 @@ fun PresetsAndSettingsScreen(
                 }
             }
         )
+    }
+}
+
+internal fun formatBulkRestoreMessage(result: BulkPresetImportResult): String {
+    return when {
+        result.addedCount > 0 && result.replacedCount > 0 ->
+            "Pulihkan selesai: ${result.addedCount} ditambah, ${result.replacedCount} ditimpa"
+        result.addedCount > 0 && result.skippedCount > 0 ->
+            "Berhasil memulihkan ${result.addedCount} preset (${result.skippedCount} sudah ada)"
+        result.addedCount > 0 ->
+            "Berhasil memulihkan ${result.addedCount} preset custom"
+        result.replacedCount > 0 ->
+            "Berhasil memperbarui ${result.replacedCount} preset custom"
+        else ->
+            "Semua preset dari backup sudah ada (${result.skippedCount} dilewati)"
     }
 }
 

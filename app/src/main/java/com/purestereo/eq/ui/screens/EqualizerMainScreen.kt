@@ -171,7 +171,22 @@ fun EqualizerMainScreen(
         if (uri == null) return@rememberLauncherForActivityResult
         try {
             val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-            val imported = raw?.let { viewModel.importPresetJson(it) }
+            if (raw == null) {
+                Toast.makeText(context, "File preset kosong atau tidak terbaca", Toast.LENGTH_SHORT).show()
+                return@rememberLauncherForActivityResult
+            }
+            val bulkPreview = viewModel.previewPresetBackupImport(raw)
+            if (bulkPreview != null && bulkPreview.isBulkBundle) {
+                val res = viewModel.importPresetBackupJson(raw, replaceConflicts = false)
+                if (res != null) {
+                    showImportPresetDialog = false
+                    Toast.makeText(context, formatBulkRestoreMessage(res), Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "File backup preset tidak valid atau rusak", Toast.LENGTH_SHORT).show()
+                }
+                return@rememberLauncherForActivityResult
+            }
+            val imported = viewModel.importPresetJson(raw)
             if (imported != null) {
                 showImportPresetDialog = false
                 showPresetSheet = false
@@ -820,12 +835,15 @@ fun EqualizerMainScreen(
             else -> ""
         }
 
+        val activeBassHz = activeChannelProfile.bassFreqHz.roundToInt()
+        val bassBarTitle = if (activeBassHz != 90) "Bass$chSuffix • ${activeBassHz}Hz" else "Bass$chSuffix"
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             LinearPrecisionBar(
-                title = "Bass$chSuffix",
+                title = bassBarTitle,
                 valueDb = activeChannelProfile.bassToneDb.coerceIn(0.0, 12.0),
                 minDb = 0.0,
                 maxDb = 12.0,
@@ -1186,6 +1204,17 @@ fun EqualizerMainScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
+                        val bulkPreview = viewModel.previewPresetBackupImport(importText)
+                        if (bulkPreview != null && bulkPreview.isBulkBundle) {
+                            val res = viewModel.importPresetBackupJson(importText, replaceConflicts = false)
+                            if (res != null) {
+                                showImportPresetDialog = false
+                                Toast.makeText(context, formatBulkRestoreMessage(res), Toast.LENGTH_SHORT).show()
+                            } else {
+                                importError = "Format backup preset tidak valid."
+                            }
+                            return@TextButton
+                        }
                         val imported = viewModel.importPresetJson(importText)
                         if (imported != null) {
                             showImportPresetDialog = false
@@ -1371,6 +1400,64 @@ fun EqualizerMainScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+
+                    if (target.kind == PrecisionTargetKind.BASS) {
+                        val currentBassHz = activeChannelProfile.bassFreqHz.roundToInt()
+                        val bassFreqOptions = remember { listOf(50, 60, 80, 90, 120) }
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Frekuensi Bass",
+                                    color = PowerAmoledColors.TextSecondary,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "$currentBassHz Hz",
+                                    color = uiAccentColor,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                bassFreqOptions.forEach { hz ->
+                                    val selected = currentBassHz == hz
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(
+                                                if (selected) uiAccentColor.copy(alpha = 0.20f)
+                                                else PowerAmoledColors.SurfaceDark
+                                            )
+                                            .border(
+                                                1.dp,
+                                                if (selected) uiAccentColor else PowerAmoledColors.BorderSubtle,
+                                                RoundedCornerShape(8.dp)
+                                            )
+                                            .clickable { viewModel.updateBassFreqHz(hz.toDouble()) }
+                                            .padding(vertical = 7.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "${hz}Hz",
+                                            color = if (selected) uiAccentColor else PowerAmoledColors.TextPrimary,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
@@ -1639,11 +1726,24 @@ private fun AudioInfoDialog(
                             fontSize = 16.sp,
                             fontWeight = FontWeight.ExtraBold
                         )
+                        val fftClampedByOs = telemetry.isFftClampedByOs
                         Text(
-                            text = "FFT ${telemetry.activeFftBlockSize} • ${telemetry.framesPerBuffer}f",
-                            color = PowerAmoledColors.TextSecondary,
-                            fontSize = 10.5.sp
+                            text = if (fftClampedByOs) {
+                                "FFT ${telemetry.activeFftBlockSize} (Batas OS)"
+                            } else {
+                                "FFT ${telemetry.activeFftBlockSize} • ${telemetry.framesPerBuffer}f"
+                            },
+                            color = if (fftClampedByOs) PowerAmoledColors.HeadroomWarnYellow else PowerAmoledColors.TextSecondary,
+                            fontSize = 10.5.sp,
+                            fontWeight = if (fftClampedByOs) FontWeight.SemiBold else FontWeight.Normal
                         )
+                        if (fftClampedByOs) {
+                            Text(
+                                text = "Target ${telemetry.requestedFftBlockSize} • ${telemetry.framesPerBuffer}f",
+                                color = PowerAmoledColors.TextMuted,
+                                fontSize = 9.5.sp
+                            )
+                        }
                     }
                 }
 
@@ -1717,6 +1817,13 @@ private fun AudioInfoDialog(
                 }
 
                 // Row C: Tone & Volume 3-Column Strip
+                val bassFreqL = state.leftChannel.bassFreqHz.roundToInt()
+                val bassFreqR = state.rightChannel.bassFreqHz.roundToInt()
+                val bassSecondaryText = if (bassFreqL != bassFreqR) {
+                    "L ${bassFreqL}Hz / R ${bassFreqR}Hz"
+                } else {
+                    "${bassFreqL}Hz • $bassPct%"
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(7.dp)
@@ -1724,7 +1831,7 @@ private fun AudioInfoDialog(
                     AudioInfoMiniCard(
                         title = "BASS",
                         primary = bassPrimaryText,
-                        secondary = "${state.leftChannel.bassFreqHz.roundToInt()}Hz • $bassPct%",
+                        secondary = bassSecondaryText,
                         accent = uiAccentColor,
                         modifier = Modifier.weight(1f)
                     )

@@ -1,7 +1,11 @@
 package com.purestereo.eq
 
 import com.purestereo.eq.audio.BiquadDspMath
+import com.purestereo.eq.audio.DualChannelDynamicsEngine
+import com.purestereo.eq.audio.EngineTelemetry
 import com.purestereo.eq.data.AutoEqParser
+import com.purestereo.eq.data.PresetBackupCodec
+import com.purestereo.eq.model.ActiveAudioSessionInfo
 import com.purestereo.eq.model.ChannelProfile
 import com.purestereo.eq.model.EqBand
 import com.purestereo.eq.model.EqMode
@@ -9,8 +13,11 @@ import com.purestereo.eq.model.EqTopology
 import com.purestereo.eq.model.FilterType
 import com.purestereo.eq.model.GraphicBandCount
 import com.purestereo.eq.model.StageResolutionMode
+import com.purestereo.eq.model.StereoPreset
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
@@ -1194,6 +1201,152 @@ class BiquadDspAndAutoEqTest {
         assertEquals(4096, BiquadDspMath.resolveActualFftBlockSize(BiquadDspMath.preferredFrameDurationMs(4096, 48000), 48000, 4096))
         assertEquals(8192, BiquadDspMath.resolveActualFftBlockSize(BiquadDspMath.preferredFrameDurationMs(8192, 48000), 48000, 8192))
         assertEquals(16384, BiquadDspMath.resolveActualFftBlockSize(BiquadDspMath.preferredFrameDurationMs(16384, 48000), 48000, 16384))
+    }
+
+    @Test
+    fun safetyCeilingLimiterCalibrationIsTransparentBelowThresholdAndClampsHotPeaks() {
+        assertEquals(-0.3f, DualChannelDynamicsEngine.SAFETY_LIMITER_THRESHOLD_DB, 0.001f)
+        assertEquals(20.0f, DualChannelDynamicsEngine.SAFETY_LIMITER_RATIO, 0.001f)
+        assertEquals(0.5f, DualChannelDynamicsEngine.SAFETY_LIMITER_ATTACK_MS, 0.001f)
+        assertEquals(60.0f, DualChannelDynamicsEngine.SAFETY_LIMITER_RELEASE_MS, 0.001f)
+
+        // 100% transparent up to -0.3 dBFS
+        assertEquals(-6.0, DualChannelDynamicsEngine.computeSafetyLimiterSteadyStateOutputDb(-6.0), 1e-6)
+        assertEquals(-0.3, DualChannelDynamicsEngine.computeSafetyLimiterSteadyStateOutputDb(-0.3), 1e-6)
+
+        // +3.0 dBFS peak stays strictly below 0 dBFS; +5.7 dBFS sits right at 0.0 dBFS
+        val outAtPlus3 = DualChannelDynamicsEngine.computeSafetyLimiterSteadyStateOutputDb(3.0)
+        assertTrue("Expected +3 dBFS limited strictly below 0 dBFS, got $outAtPlus3", outAtPlus3 < -0.1)
+        val outAtPlus5 = DualChannelDynamicsEngine.computeSafetyLimiterSteadyStateOutputDb(5.0)
+        assertTrue("Expected +5 dBFS limited strictly below 0 dBFS, got $outAtPlus5", outAtPlus5 < 0.0)
+    }
+
+    @Test
+    fun selectableBassShelfFrequencyShapesSubBassVsUpperBassAccurately() {
+        val bass50 = ChannelProfile(bassToneDb = 8.0, bassFreqHz = 50.0)
+        val bass120 = ChannelProfile(bassToneDb = 8.0, bassFreqHz = 120.0)
+
+        val eval50 = BiquadDspMath.createChannelEvaluator(bass50, EqMode.GRAPHIC, EqTopology.CASCADE, 48000.0, 1.0)
+        val eval120 = BiquadDspMath.createChannelEvaluator(bass120, EqMode.GRAPHIC, EqTopology.CASCADE, 48000.0, 1.0)
+
+        // At 120 Hz, the 120 Hz shelf has much more boost (~+4 dB half-gain) than the 50 Hz sub shelf
+        assertTrue("Expected 120Hz shelf > 50Hz shelf at 120Hz by >= 2.5 dB", eval120(120.0) - eval50(120.0) >= 2.5)
+        // Both still deliver full low-shelf energy down at 25 Hz
+        assertTrue("Expected 50Hz shelf >= +6.5 dB at 25Hz, got ${eval50(25.0)}", eval50(25.0) >= 6.5)
+        assertTrue("Expected 120Hz shelf >= +7.5 dB at 25Hz, got ${eval120(25.0)}", eval120(25.0) >= 7.5)
+    }
+
+    @Test
+    fun engineTelemetryDetectsOsFftClampingOnlyWhenActiveSessionIsClamped() {
+        val session0 = ActiveAudioSessionInfo(0, "android.global.mix", "Output Global", true, "Output Global", 48000)
+
+        val idle = EngineTelemetry(activeFftBlockSize = 512, requestedFftBlockSize = 8192, attachedSessions = emptyList())
+        assertFalse("Idle telemetry with no attached sessions must not show OS clamp", idle.isFftClampedByOs)
+
+        val matching = EngineTelemetry(activeFftBlockSize = 8192, requestedFftBlockSize = 8192, attachedSessions = listOf(session0))
+        assertFalse("Matching FFT block size must not show OS clamp", matching.isFftClampedByOs)
+
+        val clamped = EngineTelemetry(activeFftBlockSize = 512, requestedFftBlockSize = 8192, attachedSessions = listOf(session0))
+        assertTrue("Active session clamped to 512 vs requested 8192 must report isFftClampedByOs", clamped.isFftClampedByOs)
+    }
+
+    @Test
+    fun bulkPresetBackupCodecRoundTripsOrderConflictsDeviceBindingsAndEdgeCases() {
+        val bands15Boost = GraphicBandCount.BANDS_15.frequencies().mapIndexed { idx, f ->
+            EqBand(idx, f, if (idx == 0) 6.0 else 0.0, GraphicBandCount.BANDS_15.baseQ, FilterType.PEAKING, true)
+        }
+        val bands15Extreme = GraphicBandCount.BANDS_15.frequencies().mapIndexed { idx, f ->
+            EqBand(idx, f, if (idx == 1) 18.5 else 0.0, GraphicBandCount.BANDS_15.baseQ, FilterType.PEAKING, true)
+        }
+        val p1 = StereoPreset(
+            id = "custom_1",
+            name = "Bluetooth Mobil",
+            graphicBandCount = GraphicBandCount.BANDS_15,
+            leftChannel = ChannelProfile(bassToneDb = 4.0, bassFreqHz = 60.0, graphicBands = bands15Boost),
+            rightChannel = ChannelProfile(bassToneDb = 4.0, bassFreqHz = 60.0, graphicBands = bands15Boost)
+        )
+        val p2 = StereoPreset(
+            id = "custom_2",
+            name = "Subwoofer Rumah",
+            graphicBandCount = GraphicBandCount.BANDS_15,
+            leftChannel = ChannelProfile(bassToneDb = 7.0, bassFreqHz = 50.0, graphicBands = bands15Extreme),
+            rightChannel = ChannelProfile(bassToneDb = 7.0, bassFreqHz = 50.0, graphicBands = bands15Extreme)
+        )
+
+        // Empty custom list returns null
+        assertNull(PresetBackupCodec.encodeCustomBackup(emptyList(), emptyList()))
+        assertNull(PresetBackupCodec.decodeBackupOrSinglePresets("not valid json"))
+
+        // Encode preserves explicit drag order (p2 first, p1 second)
+        val jsonBackup = PresetBackupCodec.encodeCustomBackup(
+            customPresets = listOf(p1, p2),
+            presetOrderIds = listOf("custom_2", "custom_1"),
+            exportedAtMillis = 1700000000000L
+        )
+        assertNotNull(jsonBackup)
+
+        val decoded = PresetBackupCodec.decodeBackupOrSinglePresets(jsonBackup!!)
+        assertNotNull(decoded)
+        assertTrue(decoded!!.isBulkBundle)
+        assertEquals(listOf("Subwoofer Rumah", "Bluetooth Mobil"), decoded.presets.map { it.name })
+        assertEquals(50.0, decoded.presets[0].leftChannel.bassFreqHz, 0.01)
+
+        // Fresh restore on empty device: 0 conflicts, unlocks 24dB because p2 has +18.5 dB
+        val freshPreview = PresetBackupCodec.previewBulkImport(decoded, emptyList())
+        assertEquals(2, freshPreview.newCount)
+        assertEquals(0, freshPreview.identicalCount)
+        assertTrue(freshPreview.conflictNames.isEmpty())
+
+        var seq = 100
+        val freshOutcome = PresetBackupCodec.mergeBulkImport(
+            incoming = decoded.presets,
+            existingCustom = emptyList(),
+            existingDeletedBuiltInIds = emptySet(),
+            existingOrderIds = emptyList(),
+            existingBindings = emptyMap(),
+            visibleBuiltIns = emptyList(),
+            replaceConflicts = false,
+            idGenerator = { "restored_${seq++}" }
+        )
+        assertEquals(2, freshOutcome.result.addedCount)
+        assertEquals(0, freshOutcome.result.replacedCount)
+        assertEquals(0, freshOutcome.result.skippedCount)
+        assertTrue(freshOutcome.needs24DbRange)
+        assertEquals(listOf("Subwoofer Rumah", "Bluetooth Mobil"), freshOutcome.updatedCustomPresets.map { it.name })
+
+        // Re-importing exact same backup is idempotent (all skipped, 0 conflicts)
+        val repeatPreview = PresetBackupCodec.previewBulkImport(decoded, freshOutcome.updatedCustomPresets)
+        assertEquals(0, repeatPreview.newCount)
+        assertEquals(2, repeatPreview.identicalCount)
+        assertTrue(repeatPreview.conflictNames.isEmpty())
+
+        // Modifying "Bluetooth Mobil" locally produces 1 conflict; replacing preserves existing ID & device binding!
+        val editedExisting = freshOutcome.updatedCustomPresets.map {
+            if (it.name == "Bluetooth Mobil") {
+                it.copy(leftChannel = it.leftChannel.copy(bassToneDb = 1.0))
+            } else it
+        }
+        val btId = editedExisting.first { it.name == "Bluetooth Mobil" }.id
+        val conflictPreview = PresetBackupCodec.previewBulkImport(decoded, editedExisting)
+        assertEquals(listOf("Bluetooth Mobil"), conflictPreview.conflictNames)
+        assertEquals(1, conflictPreview.identicalCount)
+
+        val replaceOutcome = PresetBackupCodec.mergeBulkImport(
+            incoming = decoded.presets,
+            existingCustom = editedExisting,
+            existingDeletedBuiltInIds = emptySet(),
+            existingOrderIds = editedExisting.map { it.id },
+            existingBindings = mapOf("route_bluetooth" to btId),
+            visibleBuiltIns = emptyList(),
+            replaceConflicts = true
+        )
+        assertEquals(0, replaceOutcome.result.addedCount)
+        assertEquals(1, replaceOutcome.result.replacedCount)
+        assertEquals(1, replaceOutcome.result.skippedCount)
+        val restoredBt = replaceOutcome.updatedCustomPresets.first { it.name == "Bluetooth Mobil" }
+        assertEquals(btId, restoredBt.id)
+        assertEquals(btId, replaceOutcome.updatedDeviceBindings["route_bluetooth"])
+        assertEquals(4.0, restoredBt.leftChannel.bassToneDb, 0.01)
     }
 }
 

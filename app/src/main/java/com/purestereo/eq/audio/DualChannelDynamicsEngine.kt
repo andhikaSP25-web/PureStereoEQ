@@ -38,6 +38,7 @@ data class EngineTelemetry(
     val sampleRateHz: Int = 48000,
     val framesPerBuffer: Int = 256,
     val activeFftBlockSize: Int = FftBlockSize.FAST_2048.samples,
+    val requestedFftBlockSize: Int = FftBlockSize.FAST_2048.samples,
     val activeStageMode: StageResolutionMode = StageResolutionMode.SINGLE_32,
     val attachedSessions: List<ActiveAudioSessionInfo> = emptyList(),
     val primarySessionId: Int = 0,
@@ -64,7 +65,10 @@ data class EngineTelemetry(
         routeCategory = OutputRouteCategory.SPEAKER
     ),
     val lastError: String? = null
-)
+) {
+    val isFftClampedByOs: Boolean
+        get() = attachedSessions.isNotEmpty() && activeFftBlockSize < requestedFftBlockSize
+}
 
 /**
  * Studio-Grade Android Global Dual-Channel Cascade Equalizer Engine (v3.0).
@@ -139,6 +143,7 @@ class DualChannelDynamicsEngine(
 
     private var latestState: StereoEqState = StereoEqState()
     private var globalMixBlockedByOem: Boolean = false
+    @Volatile
     private var hardwareSampleRateHz: Int = 48000
     private var lastBuiltBlockSize: Int = FftBlockSize.FAST_2048.samples
     private var lastBuiltStageMode: StageResolutionMode = StageResolutionMode.SINGLE_32
@@ -191,12 +196,19 @@ class DualChannelDynamicsEngine(
         val frames = fpbProp?.toIntOrNull()?.takeIf { it > 0 } ?: 256
 
         val outDevice = detectActiveOutputDevice(sampleRate)
-        hardwareSampleRateHz = outDevice.sampleRateHz.takeIf { it in 8000..384000 } ?: sampleRate
-        val activeSessionSr = sessions.values
-            .filter { it.sessionId > 0 && it.streamSampleRateHz in 8000..384000 }
+        val newHardwareSr = outDevice.sampleRateHz.takeIf { it in 8000..384000 } ?: sampleRate
+        hardwareSampleRateHz = newHardwareSr
+
+        val activeAdbSessionSr = sessions.values
+            .filter { it.sessionId > 0 && it.source == "ADB DUMP" && it.streamSampleRateHz in 8000..384000 }
             .maxByOrNull { it.openedAtMillis }
             ?.streamSampleRateHz
-        val effectiveSr = activeSessionSr ?: hardwareSampleRateHz
+        val effectiveSr = activeAdbSessionSr ?: newHardwareSr
+
+        val hasDriftedSession = sessions.values.any { holder ->
+            (holder.sessionId == 0 || holder.source != "ADB DUMP") &&
+                holder.streamSampleRateHz != newHardwareSr
+        }
 
         val prevDevice = _telemetry.value.outputDevice
         _telemetry.value = _telemetry.value.copy(
@@ -206,6 +218,9 @@ class DualChannelDynamicsEngine(
         )
         if (prevDevice.routeCategory != outDevice.routeCategory || prevDevice.deviceKey != outDevice.deviceKey) {
             _outputDeviceChanged.value = outDevice
+        }
+        if (hasDriftedSession && latestState.masterEnabled) {
+            scope.launch { applyStateNow(latestState) }
         }
     }
 
@@ -431,22 +446,51 @@ class DualChannelDynamicsEngine(
     private suspend fun applyStateNow(state: StereoEqState) {
         engineMutex.withLock {
             val requestedBlockSize = resolveEffectiveRequestedBlockSize(state)
-            val structuralChange =
+            val currentHardwareSr = hardwareSampleRateHz
+            val blockOrStageChanged =
                 requestedBlockSize != lastBuiltBlockSize ||
                     state.stageResolutionMode != lastBuiltStageMode
 
-            if (structuralChange) {
+            val driftedSessions = if (blockOrStageChanged) {
+                emptyList()
+            } else {
+                sessions.values.filter { holder ->
+                    (holder.sessionId == 0 || holder.source != "ADB DUMP") &&
+                        holder.streamSampleRateHz != currentHardwareSr
+                }
+            }
+
+            if (blockOrStageChanged) {
                 lastBuiltBlockSize = requestedBlockSize
                 lastBuiltStageMode = state.stageResolutionMode
                 rebuildAllSessionsLocked()
+            } else if (driftedSessions.isNotEmpty()) {
+                for (drifted in driftedSessions) {
+                    Log.i(
+                        tag,
+                        "Auto-resyncing session=${drifted.sessionId} sample rate ${drifted.streamSampleRateHz}Hz -> ${currentHardwareSr}Hz"
+                    )
+                    releaseSessionLocked(drifted.sessionId)
+                    if (drifted.sessionId > 0 && knownAppSessions.containsKey(drifted.sessionId)) {
+                        knownAppSessions[drifted.sessionId] = KnownSessionMeta(
+                            packageName = drifted.packageName,
+                            source = drifted.source,
+                            sampleRateHz = currentHardwareSr
+                        )
+                    }
+                    attachSessionLocked(drifted.sessionId, drifted.packageName, drifted.source, currentHardwareSr)
+                }
             }
+
+            val structuralChange = blockOrStageChanged || driftedSessions.isNotEmpty()
 
             reconcileGlobalMixExclusivityLocked()
 
             if (!isPureGlobalModeLocked()) {
                 for ((sid, meta) in knownAppSessions) {
                     if (!sessions.containsKey(sid)) {
-                        attachSessionLocked(sid, meta.packageName, meta.source, meta.sampleRateHz)
+                        val attachSr = if (meta.source == "ADB DUMP") meta.sampleRateHz else currentHardwareSr
+                        attachSessionLocked(sid, meta.packageName, meta.source, attachSr)
                     }
                 }
                 reconcileGlobalMixExclusivityLocked()
@@ -514,13 +558,19 @@ class DualChannelDynamicsEngine(
                 for (dead in failedSessions) {
                     Log.w(tag, "Auto-healing invalidated DP handle on session=${dead.sessionId}")
                     releaseSessionLocked(dead.sessionId)
-                    attachSessionLocked(dead.sessionId, dead.packageName, dead.source, dead.streamSampleRateHz)
+                    val healSr = if (dead.sessionId == 0 || dead.source != "ADB DUMP") {
+                        hardwareSampleRateHz
+                    } else {
+                        dead.streamSampleRateHz
+                    }
+                    attachSessionLocked(dead.sessionId, dead.packageName, dead.source, healSr)
                 }
             }
 
             _telemetry.value = _telemetry.value.copy(
                 sampleRateHz = sr.toInt(),
                 activeFftBlockSize = effectiveBlockSize,
+                requestedFftBlockSize = requestedBlockSize,
                 activeStageMode = effectiveStageMode,
                 effectivePreampLeftDb = leftSpec.effectiveInputGainDb,
                 effectivePreampRightDb = rightSpec.effectiveInputGainDb,
@@ -550,15 +600,24 @@ class DualChannelDynamicsEngine(
                 if (!latestState.masterEnabled) return@withLock
                 reconcileGlobalMixExclusivityLocked()
                 val nowMs = SystemClock.elapsedRealtime()
+                val currentHardwareSr = hardwareSampleRateHz
                 var changed = false
                 for (holder in sessions.values.toList()) {
                     try {
                         val dpEnabled = holder.dp.enabled
                         val hasControl = holder.dp.hasControl()
-                        if (!hasControl && nowMs - holder.lastReclaimElapsedMs >= 2000L) {
+                        val sampleRateDrifted = (holder.sessionId == 0 || holder.source != "ADB DUMP") &&
+                            holder.streamSampleRateHz != currentHardwareSr
+                        if (sampleRateDrifted) {
+                            Log.i(tag, "Watchdog resyncing session=${holder.sessionId} sample rate ${holder.streamSampleRateHz}Hz -> ${currentHardwareSr}Hz")
+                            releaseSessionLocked(holder.sessionId)
+                            attachSessionLocked(holder.sessionId, holder.packageName, holder.source, currentHardwareSr)
+                            changed = true
+                        } else if (!hasControl && nowMs - holder.lastReclaimElapsedMs >= 2000L) {
                             Log.w(tag, "Reclaiming DSP priority control on session=${holder.sessionId}")
                             releaseSessionLocked(holder.sessionId)
-                            attachSessionLocked(holder.sessionId, holder.packageName, holder.source, holder.streamSampleRateHz)
+                            val reclaimSr = if (holder.sessionId == 0 || holder.source != "ADB DUMP") currentHardwareSr else holder.streamSampleRateHz
+                            attachSessionLocked(holder.sessionId, holder.packageName, holder.source, reclaimSr)
                             sessions[holder.sessionId]?.lastReclaimElapsedMs = nowMs
                             changed = true
                         } else if (!dpEnabled) {
@@ -569,11 +628,23 @@ class DualChannelDynamicsEngine(
                     } catch (t: Throwable) {
                         Log.w(tag, "Dead DP session=${holder.sessionId} detected during health check: ${t.message}")
                         releaseSessionLocked(holder.sessionId)
-                        attachSessionLocked(holder.sessionId, holder.packageName, holder.source, holder.streamSampleRateHz)
+                        val recoverSr = if (holder.sessionId == 0 || holder.source != "ADB DUMP") currentHardwareSr else holder.streamSampleRateHz
+                        attachSessionLocked(holder.sessionId, holder.packageName, holder.source, recoverSr)
                         changed = true
                     }
                 }
                 if (changed) {
+                    val primaryHolder = sessions.values
+                        .filter { it.sessionId > 0 }
+                        .maxByOrNull { it.openedAtMillis }
+                        ?: sessions[0]
+                    val requestedBlockSize = resolveEffectiveRequestedBlockSize(latestState)
+                    _telemetry.value = _telemetry.value.copy(
+                        sampleRateHz = resolvePrimarySampleRateHzLocked(),
+                        activeFftBlockSize = primaryHolder?.fftBlockSize ?: requestedBlockSize,
+                        requestedFftBlockSize = requestedBlockSize,
+                        activeStageMode = primaryHolder?.actualStageMode ?: latestState.stageResolutionMode
+                    )
                     publishTelemetryLocked()
                 }
             }
@@ -620,20 +691,25 @@ class DualChannelDynamicsEngine(
     }
 
     private fun rebuildAllSessionsLocked() {
+        val currentHardwareSr = hardwareSampleRateHz
         val snapshot = sessions.values.map {
-            Triple(it.sessionId, it.packageName, Pair(it.source, it.streamSampleRateHz))
+            val targetSr = if (it.sessionId == 0 || it.source != "ADB DUMP") currentHardwareSr else it.streamSampleRateHz
+            Triple(it.sessionId, it.packageName, Pair(it.source, targetSr))
         }
         for (sid in sessions.keys.toList()) {
             releaseSessionLocked(sid)
         }
         for ((sid, pkg, extra) in snapshot) {
+            if (sid > 0 && extra.first != "ADB DUMP" && knownAppSessions.containsKey(sid)) {
+                knownAppSessions[sid] = KnownSessionMeta(pkg, extra.first, extra.second)
+            }
             attachSessionLocked(sid, pkg, extra.first, extra.second)
         }
     }
 
     private fun resolvePrimarySampleRateHzLocked(): Int {
         return sessions.values
-            .filter { it.sessionId > 0 && it.streamSampleRateHz in 8000..384000 }
+            .filter { it.sessionId > 0 && it.source == "ADB DUMP" && it.streamSampleRateHz in 8000..384000 }
             .maxByOrNull { it.openedAtMillis }
             ?.streamSampleRateHz
             ?: hardwareSampleRateHz
@@ -796,7 +872,8 @@ class DualChannelDynamicsEngine(
                             if (latestState.masterEnabled && nowMs - h.lastReclaimElapsedMs >= 2000L) {
                                 Log.w(tag, "Control preempted on session=$sessionId; reclaiming priority")
                                 releaseSessionLocked(sessionId)
-                                attachSessionLocked(sessionId, h.packageName, h.source, h.streamSampleRateHz)
+                                val reclaimSr = if (sessionId == 0 || h.source != "ADB DUMP") hardwareSampleRateHz else h.streamSampleRateHz
+                                attachSessionLocked(sessionId, h.packageName, h.source, reclaimSr)
                                 sessions[sessionId]?.lastReclaimElapsedMs = nowMs
                                 publishTelemetryLocked()
                             }
@@ -1104,15 +1181,20 @@ class DualChannelDynamicsEngine(
         }
     }
 
+    /**
+     * Calibrated true-ceiling safety limiter (OFF by default for pure uncompressed output).
+     * Stays 100% transparent below -0.3 dBFS and catches hot peaks cleanly with 0.5 ms attack,
+     * 60 ms release, and 20:1 limiting ratio when explicitly enabled by the user.
+     */
     private fun buildSafetyLimiter(enabled: Boolean): DynamicsProcessing.Limiter {
         return DynamicsProcessing.Limiter(
             /* inUse = */ true,
             /* enabled = */ enabled,
             /* linkGroup = */ 0,
-            /* attackTime = */ 2.0f,
-            /* releaseTime = */ 120.0f,
-            /* ratio = */ 4.0f,
-            /* threshold = */ -0.8f,
+            /* attackTime = */ SAFETY_LIMITER_ATTACK_MS,
+            /* releaseTime = */ SAFETY_LIMITER_RELEASE_MS,
+            /* ratio = */ SAFETY_LIMITER_RATIO,
+            /* threshold = */ SAFETY_LIMITER_THRESHOLD_DB,
             /* postGain = */ 0.0f
         )
     }
@@ -1185,6 +1267,19 @@ class DualChannelDynamicsEngine(
         try {
             dspDispatcher.close()
         } catch (_: Throwable) {
+        }
+    }
+
+    companion object {
+        const val SAFETY_LIMITER_ATTACK_MS = 0.5f
+        const val SAFETY_LIMITER_RELEASE_MS = 60.0f
+        const val SAFETY_LIMITER_RATIO = 20.0f
+        const val SAFETY_LIMITER_THRESHOLD_DB = -0.3f
+
+        fun computeSafetyLimiterSteadyStateOutputDb(inputDb: Double): Double {
+            val threshold = SAFETY_LIMITER_THRESHOLD_DB.toDouble()
+            if (inputDb <= threshold) return inputDb
+            return threshold + (inputDb - threshold) / SAFETY_LIMITER_RATIO.toDouble()
         }
     }
 }
