@@ -232,6 +232,30 @@ data class ChannelProfile(
     }
 }
 
+@Serializable
+enum class AppLanguage(
+    val code: String,
+    val nativeName: String,
+    val englishName: String
+) {
+    INDONESIAN("id", "Bahasa Indonesia", "Indonesian"),
+    ENGLISH("en", "English", "English"),
+    MALAY("ms", "Bahasa Melayu", "Malay"),
+    SPANISH("es", "Español", "Spanish"),
+    PORTUGUESE("pt", "Português", "Portuguese"),
+    FRENCH("fr", "Français", "French"),
+    GERMAN("de", "Deutsch", "German"),
+    RUSSIAN("ru", "Русский", "Russian"),
+    JAPANESE("ja", "日本語", "Japanese"),
+    KOREAN("ko", "한국어", "Korean"),
+    CHINESE("zh", "中文 (简体)", "Chinese (Simplified)"),
+    ARABIC("ar", "العربية", "Arabic"),
+    HINDI("hi", "हिन्दी", "Hindi"),
+    THAI("th", "ไทย", "Thai"),
+    VIETNAMESE("vi", "Tiếng Việt", "Vietnamese"),
+    TURKISH("tr", "Türkçe", "Turkish")
+}
+
 @Immutable
 @Serializable
 data class StereoEqState(
@@ -251,12 +275,14 @@ data class StereoEqState(
     val combinedRtaEnabled: Boolean = false,
     val liveSpectrumEnabled: Boolean = false,
     val outputPeakMeterEnabled: Boolean = true,
+    val hardwareMonitorEnabled: Boolean = true,
     val adbDumpTrackingEnabled: Boolean = true,
     val globalMixFallback: Boolean = false,
     val headroomMarginDb: Double = -0.5,
     val maxGainRangeDb: Double = 15.0,
     val startOnBoot: Boolean = false,
     val keepScreenOn: Boolean = false,
+    val appLanguage: AppLanguage = AppLanguage.INDONESIAN,
     val activePresetName: String = "Flat",
     val slidersLocked: Boolean = false,
     val eqScalePercent: Int = 100,

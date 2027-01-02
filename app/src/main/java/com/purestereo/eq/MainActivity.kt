@@ -51,6 +51,7 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -70,6 +71,8 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.purestereo.eq.ui.EqViewModel
+import com.purestereo.eq.ui.i18n.AppStrings
+import com.purestereo.eq.ui.i18n.LocalAppStrings
 import com.purestereo.eq.ui.screens.EqualizerMainScreen
 import com.purestereo.eq.ui.screens.PresetsAndSettingsScreen
 import com.purestereo.eq.ui.theme.PowerAmoledColors
@@ -140,6 +143,7 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         viewModel.ensureEngineServiceStarted()
         viewModel.startRtaIfEnabled()
+        viewModel.startHardwareMonitorIfEnabled()
     }
 
     override fun onResume() {
@@ -151,10 +155,12 @@ class MainActivity : ComponentActivity() {
             viewModel.scanAudioSessions()
         }
         viewModel.startRtaIfEnabled()
+        viewModel.startHardwareMonitorIfEnabled()
     }
 
     override fun onStop() {
         viewModel.stopRta()
+        viewModel.stopHardwareMonitor()
         super.onStop()
     }
 
@@ -304,58 +310,63 @@ private fun PureStereoRootApp(
         telemetry.primarySessionId,
         eqState.liveSpectrumEnabled,
         eqState.combinedRtaEnabled,
-        eqState.outputPeakMeterEnabled
+        eqState.outputPeakMeterEnabled,
+        eqState.hardwareMonitorEnabled
     ) {
         viewModel.setEqualizerTabVisible(selectedTab == 0)
     }
 
-    PureStereoTheme(
-        primaryAccent = uiAccent,
-        secondaryAccent = curveAccent,
-        tertiaryAccent = rightAccent
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(PowerAmoledColors.BgPitchBlack)
-                .windowInsetsPadding(WindowInsets.safeDrawing)
+    val localizedStrings = remember(eqState.appLanguage) { AppStrings.forLanguage(eqState.appLanguage) }
+
+    CompositionLocalProvider(LocalAppStrings provides localizedStrings) {
+        PureStereoTheme(
+            primaryAccent = uiAccent,
+            secondaryAccent = curveAccent,
+            tertiaryAccent = rightAccent
         ) {
-            Box(modifier = Modifier.weight(1f)) {
-                when (selectedTab) {
-                    0 -> {
-                        val masterVolumePercent by viewModel.masterVolumePercent.collectAsState()
-                        EqualizerMainScreen(
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(PowerAmoledColors.BgPitchBlack)
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+            ) {
+                Box(modifier = Modifier.weight(1f)) {
+                    when (selectedTab) {
+                        0 -> {
+                            val masterVolumePercent by viewModel.masterVolumePercent.collectAsState()
+                            EqualizerMainScreen(
+                                state = eqState,
+                                telemetry = telemetry,
+                                curveDataFlow = viewModel.curveData,
+                                rtaSnapshotFlow = viewModel.rtaSnapshot,
+                                presets = allPresets,
+                                masterVolumePercent = masterVolumePercent,
+                                faderScrollState = eqFaderScrollState,
+                                viewModel = viewModel,
+                                onJumpToSettings = { selectedTab = 1 },
+                                onRequestRtaPermission = onRequestRtaPermission
+                            )
+                        }
+                        else -> PresetsAndSettingsScreen(
                             state = eqState,
                             telemetry = telemetry,
-                            curveDataFlow = viewModel.curveData,
-                            rtaSnapshotFlow = viewModel.rtaSnapshot,
                             presets = allPresets,
-                            masterVolumePercent = masterVolumePercent,
-                            faderScrollState = eqFaderScrollState,
+                            deviceBindings = deviceBindings,
+                            batteryUnrestricted = batteryUnrestricted,
+                            scrollState = settingsScrollState,
                             viewModel = viewModel,
-                            onJumpToSettings = { selectedTab = 1 },
-                            onRequestRtaPermission = onRequestRtaPermission
+                            onRequestBatteryUnrestricted = onRequestBatteryUnrestricted,
+                            onOpenBackgroundPrioritySettings = onOpenBackgroundPrioritySettings
                         )
                     }
-                    else -> PresetsAndSettingsScreen(
-                        state = eqState,
-                        telemetry = telemetry,
-                        presets = allPresets,
-                        deviceBindings = deviceBindings,
-                        batteryUnrestricted = batteryUnrestricted,
-                        scrollState = settingsScrollState,
-                        viewModel = viewModel,
-                        onRequestBatteryUnrestricted = onRequestBatteryUnrestricted,
-                        onOpenBackgroundPrioritySettings = onOpenBackgroundPrioritySettings
-                    )
                 }
-            }
 
-            PowerampBottomNavDock(
-                selectedTab = selectedTab.coerceIn(0, 1),
-                accentColor = uiAccent,
-                onSelectTab = { selectedTab = it }
-            )
+                PowerampBottomNavDock(
+                    selectedTab = selectedTab.coerceIn(0, 1),
+                    accentColor = uiAccent,
+                    onSelectTab = { selectedTab = it }
+                )
+            }
         }
     }
 }
@@ -366,9 +377,10 @@ private fun PowerampBottomNavDock(
     accentColor: Color,
     onSelectTab: (Int) -> Unit
 ) {
+    val strings = LocalAppStrings.current
     val items: List<Pair<ImageVector, String>> = listOf(
-        Icons.Default.Equalizer to "Equalizer",
-        Icons.Default.Tune to "Pengaturan"
+        Icons.Default.Equalizer to strings.tabEqualizer,
+        Icons.Default.Tune to strings.tabSettings
     )
 
     BoxWithConstraints(

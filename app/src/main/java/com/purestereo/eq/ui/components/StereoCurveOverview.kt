@@ -36,13 +36,16 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.purestereo.eq.audio.LiveRtaSnapshot
 import com.purestereo.eq.model.formatDbOneDecimal
 import com.purestereo.eq.model.formatFrequencyCompact
+import com.purestereo.eq.service.HardwareTelemetrySnapshot
 import com.purestereo.eq.ui.StereoCurveUiData
+import com.purestereo.eq.ui.i18n.LocalAppStrings
 import com.purestereo.eq.ui.theme.PowerAmoledColors
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.ln
@@ -65,8 +68,8 @@ private val LOG_AXIS_MARKERS: List<Pair<String, Float>> = listOf(
  * plus optional Side-by-Side Dual RTA (RTA L & RTA R) cards below.
  *
  * Performance & Accuracy architecture (60–120 FPS smooth across all Android phones):
- * - [rtaSnapshotFlow] is collected ONLY inside dedicated leaf composables so 60 FPS RTA updates
- *   never trigger recomposition of the EQ curve paths, Peak header, or 31 vertical faders.
+ * - [rtaSnapshotFlow] & [hardwareSnapshotFlow] are collected ONLY inside dedicated leaf composables so
+ *   periodic updates never trigger recomposition of the EQ curve paths, Peak header, or 31 vertical faders.
  * - Canvas [Path] instances are cached via [remember] and reset in-place to eliminate per-frame GC.
  * - Frequency axis markers (`20`, `100`, `500`, `2K`, `8K`, `20K`) and vertical grid ticks sit at
  *   their exact logarithmic X coordinates `ln(f / 20) / ln(1000)`, matching the EQ curve & RTA 1:1.
@@ -75,6 +78,8 @@ private val LOG_AXIS_MARKERS: List<Pair<String, Float>> = listOf(
 fun StereoCurveOverviewBox(
     curveDataFlow: StateFlow<StereoCurveUiData>,
     rtaSnapshotFlow: StateFlow<LiveRtaSnapshot>,
+    hardwareSnapshotFlow: StateFlow<HardwareTelemetrySnapshot>,
+    hardwareMonitorEnabled: Boolean,
     combinedRtaEnabled: Boolean,
     splitRtaEnabled: Boolean,
     outputPeakMeterEnabled: Boolean,
@@ -87,10 +92,12 @@ fun StereoCurveOverviewBox(
     viewportWidthFraction: Float,
     onScrubFraction: (Float) -> Unit,
     onSnapPreampZeroDb: () -> Unit,
+    onHardwareMonitorClick: () -> Unit,
     onResetRtaPeaks: () -> Unit,
     onRequestRtaPermission: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val strings = LocalAppStrings.current
     val curveData by curveDataFlow.collectAsState()
     val latestOnScrub by rememberUpdatedState(onScrubFraction)
     val latestWidthFrac by rememberUpdatedState(viewportWidthFraction)
@@ -108,7 +115,7 @@ fun StereoCurveOverviewBox(
     val clipPathR = remember { Path() }
 
     Column(modifier = modifier.fillMaxWidth()) {
-        // 1. Exact EQ Peak & 1-Tap 0 dB Header
+        // 1. Exact EQ Peak + Compact CPU/GPU/Temp/RAM Pill + 1-Tap 0 dB Header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -117,17 +124,17 @@ fun StereoCurveOverviewBox(
             verticalAlignment = Alignment.CenterVertically
         ) {
             val eqPeakText = when {
-                bothMuted -> "Peak EQ: MUTE"
+                bothMuted -> "${strings.peak} EQ: MUTE"
                 curveData.isIdentical && !curveData.leftMuted -> {
                     val sign = if (curveData.leftPeakNetDb > 0.04f) "+" else ""
-                    "Peak EQ: ${formatFrequencyCompact(curveData.leftPeakFreqHz)}Hz ($sign${formatDbOneDecimal(curveData.leftPeakNetDb.toDouble())}dB)"
+                    "${strings.peak}: ${formatFrequencyCompact(curveData.leftPeakFreqHz)}Hz ($sign${formatDbOneDecimal(curveData.leftPeakNetDb.toDouble())}dB)"
                 }
                 else -> {
                     val lStr = if (curveData.leftMuted) "MUTE"
                     else "${formatFrequencyCompact(curveData.leftPeakFreqHz)}Hz (${formatDbOneDecimal(curveData.leftPeakNetDb.toDouble())}dB)"
                     val rStr = if (curveData.rightMuted) "MUTE"
                     else "${formatFrequencyCompact(curveData.rightPeakFreqHz)}Hz (${formatDbOneDecimal(curveData.rightPeakNetDb.toDouble())}dB)"
-                    "Peak L: $lStr • R: $rStr"
+                    "${strings.peak} L:$lStr R:$rStr"
                 }
             }
             Text(
@@ -138,36 +145,53 @@ fun StereoCurveOverviewBox(
                     worstEqNetPeak >= -1.0f -> curveMainColor
                     else -> PowerAmoledColors.TextSecondary
                 },
-                fontSize = 10.sp,
+                fontSize = 9.5.sp,
                 fontWeight = FontWeight.Bold,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 4.dp)
             )
 
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(
-                        if (eqOverZeroDb) PowerAmoledColors.ClipRed.copy(alpha = 0.22f)
-                        else PowerAmoledColors.SurfaceCard
-                    )
-                    .border(
-                        1.dp,
-                        if (eqOverZeroDb) PowerAmoledColors.ClipRed else PowerAmoledColors.BorderSubtle,
-                        RoundedCornerShape(8.dp)
-                    )
-                    .clickable(enabled = !bothMuted) { onSnapPreampZeroDb() }
-                    .padding(horizontal = 7.dp, vertical = 2.dp)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "→ 0dB",
-                    color = when {
-                        bothMuted -> PowerAmoledColors.TextMuted
-                        eqOverZeroDb -> PowerAmoledColors.ClipRed
-                        else -> accentColor
-                    },
-                    fontSize = 9.5.sp,
-                    fontWeight = FontWeight.ExtraBold
-                )
+                if (hardwareMonitorEnabled) {
+                    CompactHardwareMonitorChip(
+                        hardwareSnapshotFlow = hardwareSnapshotFlow,
+                        accentColor = accentColor,
+                        onClick = onHardwareMonitorClick
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(
+                            if (eqOverZeroDb) PowerAmoledColors.ClipRed.copy(alpha = 0.22f)
+                            else PowerAmoledColors.SurfaceCard
+                        )
+                        .border(
+                            1.dp,
+                            if (eqOverZeroDb) PowerAmoledColors.ClipRed else PowerAmoledColors.BorderSubtle,
+                            RoundedCornerShape(8.dp)
+                        )
+                        .clickable(enabled = !bothMuted) { onSnapPreampZeroDb() }
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = "→ 0dB",
+                        color = when {
+                            bothMuted -> PowerAmoledColors.TextMuted
+                            eqOverZeroDb -> PowerAmoledColors.ClipRed
+                            else -> accentColor
+                        },
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
             }
         }
 
@@ -548,6 +572,7 @@ private fun TotalOutputPeakMeterStrip(
     val hasLiveLevel = peakMaxDb > -70.0f
 
     if (!rta.permissionGranted) {
+        val strings = LocalAppStrings.current
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -560,13 +585,13 @@ private fun TotalOutputPeakMeterStrip(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "Meter Output Total",
+                text = strings.outputTotalMeter,
                 color = PowerAmoledColors.TextSecondary,
                 fontSize = 9.5.sp,
                 fontWeight = FontWeight.SemiBold
             )
             Text(
-                text = "Izinkan Akses Audio",
+                text = strings.allow,
                 color = accentColor,
                 fontSize = 9.5.sp,
                 fontWeight = FontWeight.Bold
@@ -789,6 +814,7 @@ private fun SplitRtaSection(
 
     if (!rtaSnapshot.permissionGranted) {
         if (suppressPermissionPrompt) return
+        val strings = LocalAppStrings.current
         Spacer(modifier = Modifier.height(5.dp))
         Box(
             modifier = Modifier
@@ -801,7 +827,7 @@ private fun SplitRtaSection(
             contentAlignment = Alignment.Center
         ) {
             Text(
-                text = "Ketuk untuk Mengaktifkan Grafik RTA",
+                text = strings.allowAudioForRta,
                 color = accentColor,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold
@@ -970,6 +996,89 @@ private fun SingleChannelRtaCard(
                 }
             }
         }
+    }
+}
+
+/**
+ * Isolated leaf composable collecting [hardwareSnapshotFlow] without recomposing the EQ curve
+ * or 60–120 FPS RTA layers. Sits compactly beside the `→ 0dB` button and opens full details on tap.
+ */
+@Composable
+private fun CompactHardwareMonitorChip(
+    hardwareSnapshotFlow: StateFlow<HardwareTelemetrySnapshot>,
+    accentColor: Color,
+    onClick: () -> Unit
+) {
+    val hw by hardwareSnapshotFlow.collectAsState()
+    val cpuVal = hw.cpuPercent
+    val tempVal = hw.tempCelsius
+    val gpuVal = hw.gpuPercent
+    val fpsVal = hw.liveFps
+    val ramVal = hw.ramPercent
+
+    val cpuColor = when {
+        cpuVal != null && cpuVal >= 85 -> PowerAmoledColors.HeadroomWarnYellow
+        else -> PowerAmoledColors.TextPrimary
+    }
+    val tempColor = when {
+        tempVal != null && tempVal >= 46f -> PowerAmoledColors.ClipRed
+        tempVal != null && tempVal >= 42f -> PowerAmoledColors.HeadroomWarnYellow
+        else -> accentColor
+    }
+    val dotColor = PowerAmoledColors.TextMuted.copy(alpha = 0.65f)
+
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(PowerAmoledColors.SurfaceCard)
+            .border(1.dp, PowerAmoledColors.BorderSubtle, RoundedCornerShape(8.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 5.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = "C:${cpuVal?.toString() ?: "--"}%",
+            color = cpuColor,
+            fontSize = 8.5.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
+        )
+        if (gpuVal != null) {
+            Text(text = "·", color = dotColor, fontSize = 8.5.sp, maxLines = 1)
+            Text(
+                text = "G:$gpuVal%",
+                color = PowerAmoledColors.TextPrimary,
+                fontSize = 8.5.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
+            )
+        } else if (fpsVal != null) {
+            Text(text = "·", color = dotColor, fontSize = 8.5.sp, maxLines = 1)
+            Text(
+                text = "${fpsVal}f",
+                color = PowerAmoledColors.TextSecondary,
+                fontSize = 8.5.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
+            )
+        }
+        Text(text = "·", color = dotColor, fontSize = 8.5.sp, maxLines = 1)
+        Text(
+            text = "${tempVal?.roundToInt()?.toString() ?: "--"}°",
+            color = tempColor,
+            fontSize = 8.5.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
+        )
+        Text(text = "·", color = dotColor, fontSize = 8.5.sp, maxLines = 1)
+        Text(
+            text = "R:${ramVal?.toString() ?: "--"}%",
+            color = PowerAmoledColors.TextSecondary,
+            fontSize = 8.5.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
+        )
     }
 }
 

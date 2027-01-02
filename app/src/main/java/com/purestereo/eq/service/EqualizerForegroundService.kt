@@ -25,6 +25,8 @@ import androidx.core.content.ContextCompat
 import com.purestereo.eq.MainActivity
 import com.purestereo.eq.PureStereoApp
 import com.purestereo.eq.R
+import com.purestereo.eq.model.AppLanguage
+import com.purestereo.eq.ui.i18n.AppStrings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -43,7 +45,8 @@ class EqualizerForegroundService : Service() {
         val presetName: String,
         val channelsLinked: Boolean,
         val sampleRateHz: Int,
-        val sessionLabel: String
+        val sessionLabel: String,
+        val appLanguage: AppLanguage
     )
 
     private val tag = "EqForegroundService"
@@ -194,20 +197,22 @@ class EqualizerForegroundService : Service() {
 
         serviceScope.launch {
             combine(app.repository.state, app.engine.telemetry) { eqState, telemetry ->
+                val strings = AppStrings.forLanguage(eqState.appLanguage)
                 val appSessions = telemetry.attachedSessions.filter { it.sessionId > 0 }
                 val sessionLabel = when {
-                    telemetry.isPureGlobalMode && telemetry.globalMixAttached -> "Output Global"
+                    telemetry.isPureGlobalMode && telemetry.globalMixAttached -> strings.globalOutputTitle
                     appSessions.size == 1 -> appSessions[0].appLabel
-                    appSessions.size > 1 -> "${appSessions.size} aplikasi aktif"
-                    telemetry.globalMixAttached -> "Output Global"
-                    else -> "Siaga"
+                    appSessions.size > 1 -> "${appSessions.size} ${strings.active}"
+                    telemetry.globalMixAttached -> strings.globalOutputTitle
+                    else -> strings.standbyStatus
                 }
                 NotifSnapshot(
                     enabled = eqState.masterEnabled,
                     presetName = eqState.activePresetName.removeSuffix(" *"),
                     channelsLinked = eqState.isChannelsIdentical,
                     sampleRateHz = telemetry.sampleRateHz,
-                    sessionLabel = sessionLabel
+                    sessionLabel = sessionLabel,
+                    appLanguage = eqState.appLanguage
                 )
             }
                 .distinctUntilChanged()
@@ -448,20 +453,22 @@ class EqualizerForegroundService : Service() {
     private fun currentNotifSnapshot(): NotifSnapshot {
         val eq = app.repository.state.value
         val tel = app.engine.telemetry.value
+        val strings = AppStrings.forLanguage(eq.appLanguage)
         val appSessions = tel.attachedSessions.filter { it.sessionId > 0 }
         val sessionLabel = when {
-            tel.isPureGlobalMode && tel.globalMixAttached -> "Output Global"
+            tel.isPureGlobalMode && tel.globalMixAttached -> strings.globalOutputTitle
             appSessions.size == 1 -> appSessions[0].appLabel
-            appSessions.size > 1 -> "${appSessions.size} aplikasi aktif"
-            tel.globalMixAttached -> "Output Global"
-            else -> "Siaga"
+            appSessions.size > 1 -> "${appSessions.size} ${strings.active}"
+            tel.globalMixAttached -> strings.globalOutputTitle
+            else -> strings.standbyStatus
         }
         return NotifSnapshot(
             enabled = eq.masterEnabled,
             presetName = eq.activePresetName.removeSuffix(" *"),
             channelsLinked = eq.isChannelsIdentical,
             sampleRateHz = tel.sampleRateHz,
-            sessionLabel = sessionLabel
+            sessionLabel = sessionLabel,
+            appLanguage = eq.appLanguage
         )
     }
 
@@ -480,6 +487,7 @@ class EqualizerForegroundService : Service() {
     }
 
     private fun buildStatusNotification(snap: NotifSnapshot): Notification {
+        val strings = AppStrings.forLanguage(snap.appLanguage)
         val openAppIntent = PendingIntent.getActivity(
             this,
             100,
@@ -522,7 +530,7 @@ class EqualizerForegroundService : Service() {
         } else {
             String.format(java.util.Locale.US, "%.1f kHz", snap.sampleRateHz / 1000.0)
         }
-        val title = if (snap.enabled) "EqualizerSP • ${snap.presetName}" else "EqualizerSP • Nonaktif"
+        val title = if (snap.enabled) "EqualizerSP • ${snap.presetName}" else "EqualizerSP • ${strings.inactive}"
         val subtitle = "$stereoTag • $srKhz • ${snap.sessionLabel}"
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -538,8 +546,8 @@ class EqualizerForegroundService : Service() {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .addAction(0, if (snap.enabled) "Nonaktifkan" else "Aktifkan", toggleIntent)
-            .addAction(0, "Tutup", stopIntent)
+            .addAction(0, if (snap.enabled) strings.disable else strings.enable, toggleIntent)
+            .addAction(0, strings.close, stopIntent)
             .build()
             .apply {
                 flags = flags or Notification.FLAG_NO_CLEAR or Notification.FLAG_ONGOING_EVENT

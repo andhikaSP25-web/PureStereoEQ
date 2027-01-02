@@ -23,6 +23,7 @@ import com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer
 import com.purestereo.eq.audio.LiveRtaSnapshot
 import com.purestereo.eq.data.BuiltInPresets
 import com.purestereo.eq.data.TargetChannel
+import com.purestereo.eq.model.AppLanguage
 import com.purestereo.eq.model.ChannelPassFilterMode
 import com.purestereo.eq.model.EqTopology
 import com.purestereo.eq.model.FftBlockSize
@@ -34,6 +35,7 @@ import com.purestereo.eq.model.StereoPreset
 import com.purestereo.eq.model.ThemeColorTarget
 import com.purestereo.eq.service.AudioPipelineDiagnostics
 import com.purestereo.eq.service.EqualizerForegroundService
+import com.purestereo.eq.service.HardwareTelemetrySnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -73,6 +75,7 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     val eqState: StateFlow<StereoEqState> = repository.state
     val telemetry: StateFlow<EngineTelemetry> = engine.telemetry
     val rtaSnapshot: StateFlow<LiveRtaSnapshot> = rtaAnalyzer.snapshot
+    val hardwareSnapshot: StateFlow<HardwareTelemetrySnapshot> = app.hardwareMonitor.snapshot
     val deviceBindings: StateFlow<Map<String, String>> = repository.deviceBindings
     val knownBluetoothDevices: StateFlow<Map<String, String>> = repository.knownBluetoothDevices
     val serviceRunning: StateFlow<Boolean> = app.serviceRunning
@@ -353,8 +356,10 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
         equalizerTabVisible = visible
         if (visible) {
             startRtaIfEnabled()
+            startHardwareMonitorIfEnabled()
         } else {
             rtaAnalyzer.stop()
+            app.hardwareMonitor.stop()
         }
     }
 
@@ -368,9 +373,23 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun startHardwareMonitorIfEnabled() {
+        if (equalizerTabVisible && eqState.value.hardwareMonitorEnabled) {
+            app.hardwareMonitor.start()
+        } else {
+            app.hardwareMonitor.stop()
+        }
+    }
+
     fun stopRta() {
         rtaAnalyzer.stop()
     }
+
+    fun stopHardwareMonitor() {
+        app.hardwareMonitor.stop()
+    }
+
+    fun getThermalStatusHint(): String = app.hardwareMonitor.getThermalStatusHint()
 
     fun resetRtaPeaks() {
         rtaAnalyzer.resetPeakHolds()
@@ -425,6 +444,7 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     fun resetAppSettingsToDefaults() {
         repository.resetAppSettingsToDefaults()
         startRtaIfEnabled()
+        startHardwareMonitorIfEnabled()
     }
 
     fun setSmoothness(mult: Double) = repository.setSmoothnessQMultiplier(mult)
@@ -435,6 +455,11 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     fun setFftBlockSize(blockSize: FftBlockSize) = repository.setFftBlockSize(blockSize)
     fun setStageResolutionMode(mode: StageResolutionMode) = repository.setStageResolutionMode(mode)
     fun setAdbDumpTrackingEnabled(enabled: Boolean) = repository.setAdbDumpTrackingEnabled(enabled)
+    fun setHardwareMonitorEnabled(enabled: Boolean) {
+        repository.setHardwareMonitorEnabled(enabled)
+        startHardwareMonitorIfEnabled()
+    }
+    fun setAppLanguage(language: AppLanguage) = repository.setAppLanguage(language)
     fun setHeadroomMarginDb(marginDb: Double) = repository.setHeadroomMarginDb(marginDb)
 
     fun setCombinedRtaEnabled(enabled: Boolean) {
@@ -501,6 +526,7 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
         } catch (_: Throwable) {
         }
         rtaAnalyzer.stop()
+        app.hardwareMonitor.stop()
         super.onCleared()
     }
 

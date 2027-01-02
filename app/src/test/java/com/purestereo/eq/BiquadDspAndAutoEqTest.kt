@@ -1498,7 +1498,107 @@ class BiquadDspAndAutoEqTest {
         assertTrue("Expected fitted GraphicEQ 40Hz close to +3.0 dB, got ${gEval(40.0)}", abs(gEval(40.0) - 3.0) < 0.6)
         assertTrue("Expected fitted GraphicEQ 250Hz close to -2.0 dB, got ${gEval(250.0)}", abs(gEval(250.0) - (-2.0)) < 0.6)
     }
+
+    @Test
+    fun systemHardwareMonitorParsersDecodeProcStatDumpsysAndThermalAccurately() {
+        // 1. /proc/stat line parsing (total vs idle+iowait jiffies)
+        val stat1 = com.purestereo.eq.service.SystemHardwareMonitor.parseProcStatLine(
+            "cpu  1000 100 500 8000 400 0 0 0 0 0"
+        )
+        assertNotNull(stat1)
+        assertEquals(10000L, stat1!!.first)
+        assertEquals(8400L, stat1.second)
+        assertEquals(null, com.purestereo.eq.service.SystemHardwareMonitor.parseProcStatLine("cpu0 100 0 50 850"))
+
+        // 2. dumpsys cpuinfo TOTAL% parsing
+        val cpuDump = """
+            Load: 3.12 / 2.88 / 2.40
+            CPU usage from 5021ms to 15ms ago:
+              12% 2401/audioserver: 8% user + 4% kernel
+            24.6% TOTAL: 14.1% user + 9.8% kernel + 0.7% softirq
+        """.trimIndent()
+        assertEquals(25, com.purestereo.eq.service.SystemHardwareMonitor.parseDumpsysCpuInfoPercent(cpuDump))
+        assertEquals(null, com.purestereo.eq.service.SystemHardwareMonitor.parseDumpsysCpuInfoPercent("no total line"))
+
+        // 3. dumpsys thermalservice priority parsing (CPU > Skin > GPU > Battery)
+        val thermalDump = """
+            Current temperatures from HAL:
+              Temperature{mValue=34.2, mType=2, mName=battery, mStatus=0}
+              Temperature{mValue=38.5, mType=3, mName=skin-therm, mStatus=0}
+              Temperature{mValue=41.8, mType=0, mName=cpu-0-0, mStatus=0}
+              Temperature{mValue=40.1, mType=1, mName=gpuss-0, mStatus=0}
+        """.trimIndent()
+        val parsedThermal = com.purestereo.eq.service.SystemHardwareMonitor.parseDumpsysThermalCelsius(thermalDump)
+        assertNotNull(parsedThermal)
+        assertEquals(41.8f, parsedThermal!!.first, 0.01f)
+        assertEquals("CPU", parsedThermal.second)
+
+        val skinOnlyThermal = com.purestereo.eq.service.SystemHardwareMonitor.parseDumpsysThermalCelsius(
+            "Temperature{mValue=36.4, mType=3, mName=xo-therm-skin, mStatus=0}"
+        )
+        assertNotNull(skinOnlyThermal)
+        assertEquals(36.4f, skinOnlyThermal!!.first, 0.01f)
+        assertEquals("Perangkat", skinOnlyThermal.second)
+
+        // 4. GPU busy percentage parsers (Adreno kgsl, MediaTek GED, dumpsys gpu)
+        assertEquals(37, com.purestereo.eq.service.SystemHardwareMonitor.parseSinglePercentToken(" 37 %"))
+        assertEquals(42, com.purestereo.eq.service.SystemHardwareMonitor.parseSinglePercentToken("42 100 0"))
+        assertEquals(null, com.purestereo.eq.service.SystemHardwareMonitor.parseSinglePercentToken("145"))
+        assertEquals(25, com.purestereo.eq.service.SystemHardwareMonitor.parseBusyTotalPairPercent("250000 1000000"))
+        assertEquals(64, com.purestereo.eq.service.SystemHardwareMonitor.parseDumpsysGpuPercent("GPU status: gpu_busy: 63.7%"))
+
+        // 5. sysfs thermal normalization (millidegrees, decidegrees, whole degrees, bogus values)
+        assertEquals(42.5f, com.purestereo.eq.service.SystemHardwareMonitor.normalizeThermalValueCelsius(42500L)!!, 0.01f)
+        assertEquals(35.8f, com.purestereo.eq.service.SystemHardwareMonitor.normalizeThermalValueCelsius(358L)!!, 0.01f)
+        assertEquals(39.0f, com.purestereo.eq.service.SystemHardwareMonitor.normalizeThermalValueCelsius(39L)!!, 0.01f)
+        assertEquals(null, com.purestereo.eq.service.SystemHardwareMonitor.normalizeThermalValueCelsius(-5000L))
+        assertEquals(null, com.purestereo.eq.service.SystemHardwareMonitor.normalizeThermalValueCelsius(500000L))
+    }
+
+    @Test
+    fun appStringsCoversAll16LanguagesWithNonBlankCriticalLabels() {
+        val languages = com.purestereo.eq.model.AppLanguage.entries
+        assertEquals(16, languages.size)
+        assertEquals(16, languages.map { it.code }.distinct().size)
+
+        for (lang in languages) {
+            val s = com.purestereo.eq.ui.i18n.AppStrings.forLanguage(lang)
+            assertTrue("Blank tabEqualizer for $lang", s.tabEqualizer.isNotBlank())
+            assertTrue("Blank tabSettings for $lang", s.tabSettings.isNotBlank())
+            assertTrue("Blank hardwareMonitorTitle for $lang", s.hardwareMonitorTitle.isNotBlank())
+            assertTrue("Blank languageTitle for $lang", s.languageTitle.isNotBlank())
+            assertTrue("Blank secOutputSystem for $lang", s.secOutputSystem.isNotBlank())
+            assertTrue("Blank audioInfoTitle for $lang", s.audioInfoTitle.isNotBlank())
+            assertTrue("Blank savePreset for $lang", s.savePreset.isNotBlank())
+
+            for (cat in OutputRouteCategory.entries) {
+                assertTrue("Blank routeLabel($cat) for $lang", s.routeLabel(cat).isNotBlank())
+            }
+            for (stage in StageResolutionMode.entries) {
+                assertTrue("Blank stageLabel($stage) for $lang", s.stageLabel(stage).isNotBlank())
+                assertTrue("Blank stageDetail($stage) for $lang", s.stageDetail(stage).isNotBlank())
+            }
+            for (fft in com.purestereo.eq.model.FftBlockSize.entries) {
+                assertTrue("Blank fftLabel($fft) for $lang", s.fftLabel(fft).isNotBlank())
+                assertTrue("Blank fftDetail($fft) for $lang", s.fftDetail(fft).isNotBlank())
+            }
+            for (target in com.purestereo.eq.model.ThemeColorTarget.entries) {
+                assertTrue("Blank colorTargetLabel($target) for $lang", s.colorTargetLabel(target).isNotBlank())
+            }
+            for (pf in com.purestereo.eq.model.ChannelPassFilterMode.entries) {
+                assertTrue("Blank passFilterLabel($pf) for $lang", s.passFilterLabel(pf).isNotBlank())
+            }
+        }
+
+        val idStrings = com.purestereo.eq.ui.i18n.AppStrings.forLanguage(com.purestereo.eq.model.AppLanguage.INDONESIAN)
+        val enStrings = com.purestereo.eq.ui.i18n.AppStrings.forLanguage(com.purestereo.eq.model.AppLanguage.ENGLISH)
+        val jaStrings = com.purestereo.eq.ui.i18n.AppStrings.forLanguage(com.purestereo.eq.model.AppLanguage.JAPANESE)
+        assertEquals("Pengaturan", idStrings.tabSettings)
+        assertEquals("Settings", enStrings.tabSettings)
+        assertTrue(jaStrings.tabSettings != enStrings.tabSettings)
+    }
 }
+
 
 
 

@@ -777,7 +777,7 @@ class EqRepository(
      */
     fun resetAppSettingsToDefaults() {
         hasUserCommitted.set(true)
-        val defaults = StereoEqState()
+        val defaults = StereoEqState(appLanguage = _state.value.appLanguage)
         _state.value = defaults
         engine.updateState(defaults, immediate = true)
         schedulePersist(defaults)
@@ -785,6 +785,15 @@ class EqRepository(
 
     fun setAdbDumpTrackingEnabled(enabled: Boolean) {
         commitState { it.copy(adbDumpTrackingEnabled = enabled) }
+    }
+
+    fun setHardwareMonitorEnabled(enabled: Boolean) {
+        commitState { it.copy(hardwareMonitorEnabled = enabled) }
+    }
+
+    fun setAppLanguage(language: com.purestereo.eq.model.AppLanguage) {
+        commitState { it.copy(appLanguage = language) }
+        com.purestereo.eq.service.EqualizerQuickTileService.requestTileSync(appContext)
     }
 
     fun setHeadroomMarginDb(marginDb: Double) {

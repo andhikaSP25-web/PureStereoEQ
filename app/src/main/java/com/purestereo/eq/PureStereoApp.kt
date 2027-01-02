@@ -13,6 +13,7 @@ import com.purestereo.eq.model.OutputRouteCategory
 import com.purestereo.eq.service.AdbAudioFlingerTracker
 import com.purestereo.eq.service.AudioPipelineDiagnostics
 import com.purestereo.eq.service.EngineKeepAliveJobService
+import com.purestereo.eq.service.SystemHardwareMonitor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -42,6 +43,9 @@ class PureStereoApp : Application() {
         private set
 
     lateinit var rtaAnalyzer: LiveAudioSpectrumAnalyzer
+        private set
+
+    lateinit var hardwareMonitor: SystemHardwareMonitor
         private set
 
     private val _serviceRunning = MutableStateFlow(false)
@@ -85,6 +89,7 @@ class PureStereoApp : Application() {
         repository = EqRepository(applicationContext, engine)
         adbTracker = AdbAudioFlingerTracker(applicationContext)
         rtaAnalyzer = LiveAudioSpectrumAnalyzer(applicationContext)
+        hardwareMonitor = SystemHardwareMonitor(applicationContext, adbTracker)
         engine.setAdbDumpGranted(adbTracker.isDumpPermissionGranted())
         refreshBatteryOptimizationStatus()
 

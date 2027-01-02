@@ -8,6 +8,8 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import com.purestereo.eq.PureStereoApp
 import com.purestereo.eq.R
+import com.purestereo.eq.model.AppLanguage
+import com.purestereo.eq.ui.i18n.AppStrings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,13 +29,13 @@ class EqualizerQuickTileService : TileService() {
         super.onStartListening()
         val app = PureStereoApp.from(applicationContext)
         val snap = app.repository.state.value
-        updateTileUi(snap.masterEnabled, snap.activePresetName)
+        updateTileUi(snap.masterEnabled, snap.activePresetName, snap.appLanguage)
 
         syncJob?.cancel()
         syncJob = tileScope.launch {
             app.repository.awaitInitialLoad()
             val latest = app.repository.state.value
-            updateTileUi(latest.masterEnabled, latest.activePresetName)
+            updateTileUi(latest.masterEnabled, latest.activePresetName, latest.appLanguage)
         }
     }
 
@@ -51,20 +53,21 @@ class EqualizerQuickTileService : TileService() {
         if (nextEnabled) {
             EqualizerForegroundService.startOrSync(applicationContext)
         }
-        updateTileUi(nextEnabled, current.activePresetName)
+        updateTileUi(nextEnabled, current.activePresetName, current.appLanguage)
     }
 
-    private fun updateTileUi(enabled: Boolean, activePresetName: String) {
+    private fun updateTileUi(enabled: Boolean, activePresetName: String, language: AppLanguage) {
         val tile = qsTile ?: return
+        val strings = AppStrings.forLanguage(language)
         val cleanPreset = activePresetName.removeSuffix(" *").ifBlank { "Flat" }
         tile.label = getString(R.string.app_name)
         tile.icon = Icon.createWithResource(this, R.drawable.ic_stat_eq)
         tile.state = if (enabled) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            tile.subtitle = if (enabled) cleanPreset else "Nonaktif"
+            tile.subtitle = if (enabled) cleanPreset else strings.inactive
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            tile.stateDescription = if (enabled) "Aktif • $cleanPreset" else "Nonaktif"
+            tile.stateDescription = if (enabled) "${strings.active} • $cleanPreset" else strings.inactive
         }
         tile.updateTile()
     }
