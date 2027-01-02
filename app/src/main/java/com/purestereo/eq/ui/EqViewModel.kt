@@ -389,8 +389,6 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
         app.hardwareMonitor.stop()
     }
 
-    fun getThermalStatusHint(): String = app.hardwareMonitor.getThermalStatusHint()
-
     fun resetRtaPeaks() {
         rtaAnalyzer.resetPeakHolds()
     }

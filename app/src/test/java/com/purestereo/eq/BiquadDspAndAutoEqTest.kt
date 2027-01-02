@@ -1500,7 +1500,7 @@ class BiquadDspAndAutoEqTest {
     }
 
     @Test
-    fun systemHardwareMonitorParsersDecodeProcStatDumpsysAndThermalAccurately() {
+    fun systemHardwareMonitorParsersDecodeProcStatDumpsysBatteryTempAndRollingFpsAccurately() {
         // 1. /proc/stat line parsing (total vs idle+iowait jiffies)
         val stat1 = com.purestereo.eq.service.SystemHardwareMonitor.parseProcStatLine(
             "cpu  1000 100 500 8000 400 0 0 0 0 0"
@@ -1520,39 +1520,30 @@ class BiquadDspAndAutoEqTest {
         assertEquals(25, com.purestereo.eq.service.SystemHardwareMonitor.parseDumpsysCpuInfoPercent(cpuDump))
         assertEquals(null, com.purestereo.eq.service.SystemHardwareMonitor.parseDumpsysCpuInfoPercent("no total line"))
 
-        // 3. dumpsys thermalservice priority parsing (CPU > Skin > GPU > Battery)
-        val thermalDump = """
-            Current temperatures from HAL:
-              Temperature{mValue=34.2, mType=2, mName=battery, mStatus=0}
-              Temperature{mValue=38.5, mType=3, mName=skin-therm, mStatus=0}
-              Temperature{mValue=41.8, mType=0, mName=cpu-0-0, mStatus=0}
-              Temperature{mValue=40.1, mType=1, mName=gpuss-0, mStatus=0}
-        """.trimIndent()
-        val parsedThermal = com.purestereo.eq.service.SystemHardwareMonitor.parseDumpsysThermalCelsius(thermalDump)
-        assertNotNull(parsedThermal)
-        assertEquals(41.8f, parsedThermal!!.first, 0.01f)
-        assertEquals("CPU", parsedThermal.second)
+        // 3. BatteryManager.EXTRA_TEMPERATURE tenths-of-degree normalization
+        assertEquals(36.4f, com.purestereo.eq.service.SystemHardwareMonitor.normalizeBatteryTempTenths(364)!!, 0.01f)
+        assertEquals(42.1f, com.purestereo.eq.service.SystemHardwareMonitor.normalizeBatteryTempTenths(421)!!, 0.01f)
+        assertEquals(null, com.purestereo.eq.service.SystemHardwareMonitor.normalizeBatteryTempTenths(Int.MIN_VALUE))
+        assertEquals(null, com.purestereo.eq.service.SystemHardwareMonitor.normalizeBatteryTempTenths(0))
+        assertEquals(null, com.purestereo.eq.service.SystemHardwareMonitor.normalizeBatteryTempTenths(980))
 
-        val skinOnlyThermal = com.purestereo.eq.service.SystemHardwareMonitor.parseDumpsysThermalCelsius(
-            "Temperature{mValue=36.4, mType=3, mName=xo-therm-skin, mStatus=0}"
-        )
-        assertNotNull(skinOnlyThermal)
-        assertEquals(36.4f, skinOnlyThermal!!.first, 0.01f)
-        assertEquals("Perangkat", skinOnlyThermal.second)
-
-        // 4. GPU busy percentage parsers (Adreno kgsl, MediaTek GED, dumpsys gpu)
-        assertEquals(37, com.purestereo.eq.service.SystemHardwareMonitor.parseSinglePercentToken(" 37 %"))
-        assertEquals(42, com.purestereo.eq.service.SystemHardwareMonitor.parseSinglePercentToken("42 100 0"))
-        assertEquals(null, com.purestereo.eq.service.SystemHardwareMonitor.parseSinglePercentToken("145"))
-        assertEquals(25, com.purestereo.eq.service.SystemHardwareMonitor.parseBusyTotalPairPercent("250000 1000000"))
-        assertEquals(64, com.purestereo.eq.service.SystemHardwareMonitor.parseDumpsysGpuPercent("GPU status: gpu_busy: 63.7%"))
-
-        // 5. sysfs thermal normalization (millidegrees, decidegrees, whole degrees, bogus values)
-        assertEquals(42.5f, com.purestereo.eq.service.SystemHardwareMonitor.normalizeThermalValueCelsius(42500L)!!, 0.01f)
+        // 4. Battery sysfs fallback thermal normalization
+        assertEquals(37.5f, com.purestereo.eq.service.SystemHardwareMonitor.normalizeThermalValueCelsius(37500L)!!, 0.01f)
         assertEquals(35.8f, com.purestereo.eq.service.SystemHardwareMonitor.normalizeThermalValueCelsius(358L)!!, 0.01f)
         assertEquals(39.0f, com.purestereo.eq.service.SystemHardwareMonitor.normalizeThermalValueCelsius(39L)!!, 0.01f)
         assertEquals(null, com.purestereo.eq.service.SystemHardwareMonitor.normalizeThermalValueCelsius(-5000L))
         assertEquals(null, com.purestereo.eq.service.SystemHardwareMonitor.normalizeThermalValueCelsius(500000L))
+
+        // 5. Rolling VSYNC window FPS calculation (exact 60 Hz, 90 Hz, 120 Hz, and 45 Hz drop)
+        val ts60 = LongArray(31) { i -> 1_000_000_000L + kotlin.math.round(i * (1_000_000_000.0 / 60.0)).toLong() }
+        val ts90 = LongArray(46) { i -> 1_000_000_000L + kotlin.math.round(i * (1_000_000_000.0 / 90.0)).toLong() }
+        val ts120 = LongArray(61) { i -> 1_000_000_000L + kotlin.math.round(i * (1_000_000_000.0 / 120.0)).toLong() }
+        val ts45 = LongArray(23) { i -> 1_000_000_000L + kotlin.math.round(i * (1_000_000_000.0 / 45.0)).toLong() }
+        assertEquals(60, com.purestereo.eq.service.SystemHardwareMonitor.computeRollingFps(ts60, ts60.size))
+        assertEquals(90, com.purestereo.eq.service.SystemHardwareMonitor.computeRollingFps(ts90, ts90.size))
+        assertEquals(120, com.purestereo.eq.service.SystemHardwareMonitor.computeRollingFps(ts120, ts120.size))
+        assertEquals(45, com.purestereo.eq.service.SystemHardwareMonitor.computeRollingFps(ts45, ts45.size))
+        assertEquals(null, com.purestereo.eq.service.SystemHardwareMonitor.computeRollingFps(longArrayOf(100L), 1))
     }
 
     @Test

@@ -35,6 +35,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
@@ -48,6 +49,7 @@ import com.purestereo.eq.ui.StereoCurveUiData
 import com.purestereo.eq.ui.i18n.LocalAppStrings
 import com.purestereo.eq.ui.theme.PowerAmoledColors
 import kotlinx.coroutines.flow.StateFlow
+import java.util.Locale
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -92,7 +94,6 @@ fun StereoCurveOverviewBox(
     viewportWidthFraction: Float,
     onScrubFraction: (Float) -> Unit,
     onSnapPreampZeroDb: () -> Unit,
-    onHardwareMonitorClick: () -> Unit,
     onResetRtaPeaks: () -> Unit,
     onRequestRtaPermission: () -> Unit,
     modifier: Modifier = Modifier
@@ -115,7 +116,7 @@ fun StereoCurveOverviewBox(
     val clipPathR = remember { Path() }
 
     Column(modifier = modifier.fillMaxWidth()) {
-        // 1. Exact EQ Peak + Compact CPU/GPU/Temp/RAM Pill + 1-Tap 0 dB Header
+        // 1. Exact EQ Peak + Plain Read-Only Hardware Telemetry Text (CPU, FPS, RAM, Temp) + 1-Tap 0 dB Header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -155,14 +156,12 @@ fun StereoCurveOverviewBox(
             )
 
             Row(
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (hardwareMonitorEnabled) {
-                    CompactHardwareMonitorChip(
-                        hardwareSnapshotFlow = hardwareSnapshotFlow,
-                        accentColor = accentColor,
-                        onClick = onHardwareMonitorClick
+                    CompactHardwareTelemetryText(
+                        hardwareSnapshotFlow = hardwareSnapshotFlow
                     )
                 }
 
@@ -1000,85 +999,82 @@ private fun SingleChannelRtaCard(
 }
 
 /**
- * Isolated leaf composable collecting [hardwareSnapshotFlow] without recomposing the EQ curve
- * or 60–120 FPS RTA layers. Sits compactly beside the `→ 0dB` button and opens full details on tap.
+ * Isolated read-only leaf composable collecting [hardwareSnapshotFlow] without recomposing the EQ curve
+ * or 60–120 FPS RTA layers. Plain display-only text beside `→ 0dB` (no button chrome, non-clickable)
+ * in exact order: CPU %, Device FPS, RAM %, Battery Temperature (°C).
  */
 @Composable
-private fun CompactHardwareMonitorChip(
-    hardwareSnapshotFlow: StateFlow<HardwareTelemetrySnapshot>,
-    accentColor: Color,
-    onClick: () -> Unit
+private fun CompactHardwareTelemetryText(
+    hardwareSnapshotFlow: StateFlow<HardwareTelemetrySnapshot>
 ) {
     val hw by hardwareSnapshotFlow.collectAsState()
     val cpuVal = hw.cpuPercent
-    val tempVal = hw.tempCelsius
-    val gpuVal = hw.gpuPercent
     val fpsVal = hw.liveFps
     val ramVal = hw.ramPercent
+    val tempVal = hw.batteryTempCelsius
 
     val cpuColor = when {
+        cpuVal != null && cpuVal >= 95 -> PowerAmoledColors.ClipRed
         cpuVal != null && cpuVal >= 85 -> PowerAmoledColors.HeadroomWarnYellow
-        else -> PowerAmoledColors.TextPrimary
+        else -> PowerAmoledColors.TextSecondary
+    }
+    val fpsColor = when {
+        fpsVal != null && fpsVal < 45 -> PowerAmoledColors.HeadroomWarnYellow
+        else -> PowerAmoledColors.TextSecondary
+    }
+    val ramColor = when {
+        ramVal != null && ramVal >= 88 -> PowerAmoledColors.HeadroomWarnYellow
+        else -> PowerAmoledColors.TextSecondary
     }
     val tempColor = when {
-        tempVal != null && tempVal >= 46f -> PowerAmoledColors.ClipRed
-        tempVal != null && tempVal >= 42f -> PowerAmoledColors.HeadroomWarnYellow
-        else -> accentColor
+        tempVal != null && tempVal >= 42.0f -> PowerAmoledColors.ClipRed
+        tempVal != null && tempVal >= 39.0f -> PowerAmoledColors.HeadroomWarnYellow
+        else -> PowerAmoledColors.TextSecondary
     }
-    val dotColor = PowerAmoledColors.TextMuted.copy(alpha = 0.65f)
+    val numStyle = remember { TextStyle(fontFeatureSettings = "tnum") }
+    val tempText = tempVal?.let { String.format(Locale.US, "%.1f°C", it) } ?: "--°C"
 
     Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(PowerAmoledColors.SurfaceCard)
-            .border(1.dp, PowerAmoledColors.BorderSubtle, RoundedCornerShape(8.dp))
-            .clickable { onClick() }
-            .padding(horizontal = 5.dp, vertical = 2.dp),
-        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
-            text = "C:${cpuVal?.toString() ?: "--"}%",
+            text = "CPU ${cpuVal?.toString() ?: "--"}%",
             color = cpuColor,
             fontSize = 8.5.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1
+            fontWeight = FontWeight.SemiBold,
+            style = numStyle,
+            maxLines = 1,
+            softWrap = false
         )
-        if (gpuVal != null) {
-            Text(text = "·", color = dotColor, fontSize = 8.5.sp, maxLines = 1)
-            Text(
-                text = "G:$gpuVal%",
-                color = PowerAmoledColors.TextPrimary,
-                fontSize = 8.5.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1
-            )
-        } else if (fpsVal != null) {
-            Text(text = "·", color = dotColor, fontSize = 8.5.sp, maxLines = 1)
-            Text(
-                text = "${fpsVal}f",
-                color = PowerAmoledColors.TextSecondary,
-                fontSize = 8.5.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1
-            )
-        }
-        Text(text = "·", color = dotColor, fontSize = 8.5.sp, maxLines = 1)
         Text(
-            text = "${tempVal?.roundToInt()?.toString() ?: "--"}°",
+            text = "${fpsVal?.toString() ?: "--"}fps",
+            color = fpsColor,
+            fontSize = 8.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            style = numStyle,
+            maxLines = 1,
+            softWrap = false
+        )
+        Text(
+            text = "RAM ${ramVal?.toString() ?: "--"}%",
+            color = ramColor,
+            fontSize = 8.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            style = numStyle,
+            maxLines = 1,
+            softWrap = false
+        )
+        Text(
+            text = tempText,
             color = tempColor,
             fontSize = 8.5.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1
-        )
-        Text(text = "·", color = dotColor, fontSize = 8.5.sp, maxLines = 1)
-        Text(
-            text = "R:${ramVal?.toString() ?: "--"}%",
-            color = PowerAmoledColors.TextSecondary,
-            fontSize = 8.5.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1
+            fontWeight = FontWeight.SemiBold,
+            style = numStyle,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }
+
 

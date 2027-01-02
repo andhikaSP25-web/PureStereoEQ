@@ -13,8 +13,8 @@ android {
         applicationId = "com.purestereo.eq"
         minSdk = 28 // Android 9+ required for dual-channel DynamicsProcessing API
         targetSdk = 35
-        versionCode = 21
-        versionName = "3.2.15"
+        versionCode = 22
+        versionName = "3.2.16"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

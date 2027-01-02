@@ -47,7 +47,6 @@ import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
-import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
@@ -111,7 +110,6 @@ import com.purestereo.eq.model.StereoPreset
 import com.purestereo.eq.model.formatDbOneDecimal
 import com.purestereo.eq.model.formatFrequencyCompact
 import com.purestereo.eq.service.AudioPipelineDiagnostics
-import com.purestereo.eq.service.HardwareTelemetrySnapshot
 import com.purestereo.eq.ui.EqViewModel
 import com.purestereo.eq.ui.StereoCurveUiData
 import com.purestereo.eq.ui.components.LinearPrecisionBar
@@ -172,7 +170,6 @@ fun EqualizerMainScreen(
     var pendingReplacePresetName by remember { mutableStateOf<String?>(null) }
     var showMasterToggleConfirmDialog by remember { mutableStateOf(false) }
     var showAudioInfoDialog by remember { mutableStateOf(false) }
-    var showHardwareMonitorDialog by remember { mutableStateOf(false) }
     var precisionTarget by remember { mutableStateOf<PrecisionDbTarget?>(null) }
 
     val importPresetFileLauncher = rememberLauncherForActivityResult(
@@ -635,7 +632,6 @@ fun EqualizerMainScreen(
                 }
             },
             onSnapPreampZeroDb = { if (!state.slidersLocked) viewModel.snapPreampToZeroDb() },
-            onHardwareMonitorClick = { showHardwareMonitorDialog = true },
             onResetRtaPeaks = { viewModel.resetRtaPeaks() },
             onRequestRtaPermission = onRequestRtaPermission
         )
@@ -992,18 +988,6 @@ fun EqualizerMainScreen(
                     Text(strings.cancel, color = PowerAmoledColors.TextSecondary)
                 }
             }
-        )
-    }
-
-    // Detailed Hardware Monitor Modal (opened by tapping the compact CPU/GPU/Temp/RAM chip beside → 0dB)
-    if (showHardwareMonitorDialog) {
-        val hwSnapshot by viewModel.hardwareSnapshot.collectAsState()
-        HardwareMonitorDialog(
-            snapshot = hwSnapshot,
-            thermalStatusHint = viewModel.getThermalStatusHint(),
-            adbDumpGranted = telemetry.adbDumpGranted,
-            uiAccentColor = uiAccentColor,
-            onDismiss = { showHardwareMonitorDialog = false }
         )
     }
 
@@ -2813,255 +2797,6 @@ private fun FloatingPresetDialog(
     }
 }
 
-/**
- * Detailed Hardware Telemetry Modal opened by tapping the compact CPU/GPU/Temp/RAM chip beside `→ 0dB`.
- * Displays real sensor values, active hardware sensor source, clock/cores, thermal status, and RAM footprint.
- */
-@Composable
-private fun HardwareMonitorDialog(
-    snapshot: HardwareTelemetrySnapshot,
-    thermalStatusHint: String,
-    adbDumpGranted: Boolean,
-    uiAccentColor: Color,
-    onDismiss: () -> Unit
-) {
-    val strings = LocalAppStrings.current
-    val cpuColor = when {
-        snapshot.cpuPercent != null && snapshot.cpuPercent >= 95 -> PowerAmoledColors.ClipRed
-        snapshot.cpuPercent != null && snapshot.cpuPercent >= 85 -> PowerAmoledColors.HeadroomWarnYellow
-        else -> uiAccentColor
-    }
-    val tempColor = when {
-        snapshot.tempCelsius != null && snapshot.tempCelsius >= 46f -> PowerAmoledColors.ClipRed
-        snapshot.tempCelsius != null && snapshot.tempCelsius >= 42f -> PowerAmoledColors.HeadroomWarnYellow
-        else -> uiAccentColor
-    }
-    val ramColor = when {
-        snapshot.ramPercent != null && snapshot.ramPercent >= 92 -> PowerAmoledColors.ClipRed
-        snapshot.ramPercent != null && snapshot.ramPercent >= 85 -> PowerAmoledColors.HeadroomWarnYellow
-        else -> uiAccentColor
-    }
-
-    val cpuPrimary = snapshot.cpuPercent?.let { "$it%" } ?: "--"
-    val cpuDetail = buildString {
-        if (snapshot.cpuClockMhz != null && snapshot.cpuClockMhz > 0) {
-            append("${snapshot.cpuClockMhz} MHz • ")
-        }
-        append("${snapshot.cpuCoreCount} ${strings.hwCores}")
-    }
-    val gpuPrimary = when {
-        snapshot.gpuPercent != null -> "${snapshot.gpuPercent}%"
-        snapshot.liveFps != null -> "${snapshot.liveFps} FPS"
-        else -> "--"
-    }
-    val gpuDetail = when {
-        snapshot.gpuPercent != null && snapshot.liveFps != null -> "${snapshot.liveFps} FPS"
-        snapshot.gpuPercent == null -> strings.hwOsBlockedFallbackFps
-        else -> ""
-    }
-    val tempPrimary = snapshot.tempCelsius?.let { String.format(Locale.US, "%.1f°C", it) } ?: "--"
-    val ramPrimary = snapshot.ramPercent?.let { "$it%" } ?: "--"
-    val ramDetail = if (snapshot.ramTotalMb > 0L) {
-        String.format(Locale.US, "%.2f / %.2f GB", snapshot.ramUsedMb / 1024.0, snapshot.ramTotalMb / 1024.0)
-    } else {
-        "--"
-    }
-
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth(0.92f)
-                .heightIn(max = 560.dp)
-                .clip(RoundedCornerShape(24.dp))
-                .background(PowerAmoledColors.SurfaceCard)
-                .border(1.dp, uiAccentColor.copy(alpha = 0.35f), RoundedCornerShape(24.dp))
-                .padding(16.dp)
-        ) {
-            // Header
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(11.dp))
-                            .background(uiAccentColor.copy(alpha = 0.16f))
-                            .border(1.dp, uiAccentColor.copy(alpha = 0.5f), RoundedCornerShape(11.dp)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Memory,
-                            contentDescription = null,
-                            tint = uiAccentColor,
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-                    Column {
-                        Text(
-                            text = strings.hardwareMonitorTitle,
-                            color = PowerAmoledColors.TextPrimary,
-                            fontSize = 15.5.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = if (adbDumpGranted || snapshot.adbEnhanced) "ADB DUMP ✓" else "Sensor Real-Time",
-                            color = if (adbDumpGranted || snapshot.adbEnhanced) uiAccentColor else PowerAmoledColors.TextMuted,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(14.dp))
-
-            Column(
-                modifier = Modifier
-                    .weight(1f, fill = false)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(IntrinsicSize.Min),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    HardwareMetricTile(
-                        title = strings.hwCpu.uppercase(),
-                        primary = cpuPrimary,
-                        detail = cpuDetail,
-                        sourceLabel = "${strings.hwSource}: ${snapshot.cpuSource.ifBlank { "--" }}",
-                        accent = cpuColor,
-                        modifier = Modifier.weight(1f).fillMaxHeight()
-                    )
-                    HardwareMetricTile(
-                        title = strings.hwGpu.uppercase(),
-                        primary = gpuPrimary,
-                        detail = gpuDetail,
-                        sourceLabel = "${strings.hwSource}: ${snapshot.gpuSource.ifBlank { "Choreographer FPS" }}",
-                        accent = uiAccentColor,
-                        modifier = Modifier.weight(1f).fillMaxHeight()
-                    )
-                }
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(IntrinsicSize.Min),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    HardwareMetricTile(
-                        title = strings.hwTemp.uppercase(),
-                        primary = tempPrimary,
-                        detail = thermalStatusHint,
-                        sourceLabel = "${strings.hwSource}: ${snapshot.tempSource.ifBlank { "--" }}",
-                        accent = tempColor,
-                        modifier = Modifier.weight(1f).fillMaxHeight()
-                    )
-                    HardwareMetricTile(
-                        title = strings.hwRam.uppercase(),
-                        primary = ramPrimary,
-                        detail = ramDetail,
-                        sourceLabel = "${strings.hwSource}: ActivityManager",
-                        accent = ramColor,
-                        modifier = Modifier.weight(1f).fillMaxHeight()
-                    )
-                }
-
-                if (!adbDumpGranted) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(PowerAmoledColors.SurfaceDark)
-                            .border(1.dp, PowerAmoledColors.BorderSubtle.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
-                            .padding(horizontal = 11.dp, vertical = 9.dp)
-                    ) {
-                        Text(
-                            text = strings.hwAdbTip,
-                            color = PowerAmoledColors.TextSecondary,
-                            fontSize = 10.5.sp,
-                            lineHeight = 14.sp
-                        )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End
-            ) {
-                TextButton(onClick = onDismiss) {
-                    Text(strings.close, color = uiAccentColor, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun HardwareMetricTile(
-    title: String,
-    primary: String,
-    detail: String,
-    sourceLabel: String,
-    accent: Color,
-    modifier: Modifier = Modifier
-) {
-    Column(
-        modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(PowerAmoledColors.SurfaceDark)
-            .border(1.dp, PowerAmoledColors.BorderSubtle.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
-            .padding(11.dp),
-        verticalArrangement = Arrangement.spacedBy(3.dp)
-    ) {
-        Text(
-            text = title,
-            color = PowerAmoledColors.TextMuted,
-            fontSize = 9.5.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1
-        )
-        Text(
-            text = primary,
-            color = accent,
-            fontSize = 18.sp,
-            fontWeight = FontWeight.ExtraBold,
-            maxLines = 1
-        )
-        if (detail.isNotBlank()) {
-            Text(
-                text = detail,
-                color = PowerAmoledColors.TextPrimary,
-                fontSize = 10.5.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        Spacer(modifier = Modifier.height(2.dp))
-        Text(
-            text = sourceLabel,
-            color = PowerAmoledColors.TextMuted,
-            fontSize = 9.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-    }
-}
 
 
 
