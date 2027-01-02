@@ -32,6 +32,7 @@ import com.purestereo.eq.model.StereoChannelMode
 import com.purestereo.eq.model.StereoEqState
 import com.purestereo.eq.model.StereoPreset
 import com.purestereo.eq.model.ThemeColorTarget
+import com.purestereo.eq.service.AudioPipelineDiagnostics
 import com.purestereo.eq.service.EqualizerForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -73,8 +74,10 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     val telemetry: StateFlow<EngineTelemetry> = engine.telemetry
     val rtaSnapshot: StateFlow<LiveRtaSnapshot> = rtaAnalyzer.snapshot
     val deviceBindings: StateFlow<Map<String, String>> = repository.deviceBindings
+    val knownBluetoothDevices: StateFlow<Map<String, String>> = repository.knownBluetoothDevices
     val serviceRunning: StateFlow<Boolean> = app.serviceRunning
     val batteryUnrestricted: StateFlow<Boolean> = app.batteryUnrestricted
+    val pipelineDiagnostics: StateFlow<AudioPipelineDiagnostics> = app.pipelineDiagnostics
 
     private var lastSliderVolumeSetAtMs: Long = 0L
     private val _masterVolumePercent = MutableStateFlow(readSystemMediaVolumePercent())
@@ -341,6 +344,8 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun scanAudioSessions(): AudioScanResult = app.scanAudioFlingerSessionsNow()
 
+    suspend fun refreshPipelineDiagnostics(): AudioPipelineDiagnostics = app.refreshPipelineDiagnostics()
+
     @Volatile
     private var equalizerTabVisible: Boolean = true
 
@@ -459,6 +464,8 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
     fun quickSaveCurrentPreset(): StereoPreset? = repository.quickSaveCurrentPreset()
     fun exportPresetJson(preset: StereoPreset): String = repository.exportPresetJson(preset)
     fun importPresetJson(rawInput: String): StereoPreset? = repository.importPresetJson(rawInput)
+    fun importPresetOrAutoEq(rawInput: String, suggestedFileName: String? = null): StereoPreset? =
+        repository.importPresetOrAutoEq(rawInput, suggestedFileName)
     fun exportAllCustomPresetsBackupJson(): String? = repository.exportAllCustomPresetsBackupJson()
     fun previewPresetBackupImport(rawInput: String) = repository.previewPresetBackupImport(rawInput)
     fun importPresetBackupJson(rawInput: String, replaceConflicts: Boolean = false) =
@@ -469,6 +476,14 @@ class EqViewModel(application: Application) : AndroidViewModel(application) {
 
     fun bindPresetToRoute(routeKey: String, presetId: String?) {
         repository.bindPresetToRoute(routeKey, presetId)
+    }
+
+    fun bindPresetToDevice(deviceKey: String, presetId: String?) {
+        repository.bindPresetToDevice(deviceKey, presetId)
+    }
+
+    fun removeKnownBluetoothDevice(deviceKey: String) {
+        repository.removeKnownBluetoothDevice(deviceKey)
     }
 
     fun bindPresetToCurrentDevice(presetId: String?) {

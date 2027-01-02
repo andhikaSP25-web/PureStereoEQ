@@ -651,6 +651,26 @@ class DualChannelDynamicsEngine(
         }
     }
 
+    /**
+     * Rebuilds and re-attaches active DynamicsProcessing handles once a phone or VoIP
+     * (WhatsApp/Telegram/etc.) call finishes and Android restores the media audio route.
+     */
+    fun recoverAfterVoiceCall() {
+        refreshHardwareAudioInfo()
+        if (!latestState.masterEnabled) return
+        scope.launch {
+            engineMutex.withLock {
+                if (!latestState.masterEnabled) return@withLock
+                Log.i(tag, "Recovering DSP sessions after voice call ended (sr=${hardwareSampleRateHz}Hz)")
+                if (sessions.isNotEmpty()) {
+                    rebuildAllSessionsLocked()
+                }
+                reconcileGlobalMixExclusivityLocked()
+            }
+            applyStateNow(latestState)
+        }
+    }
+
     private fun reconcileGlobalMixExclusivityLocked() {
         if (isPureGlobalModeLocked()) {
             // Pure Global Output mode: detach any per-app sessions so ALL audio flows through

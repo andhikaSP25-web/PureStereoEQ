@@ -35,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -93,8 +94,10 @@ fun PresetsAndSettingsScreen(
     val uiAccent = PowerAmoledColors.paletteColor(state.uiAccentColorIndex)
     val leftColor = PowerAmoledColors.paletteColor(state.leftChannelColorIndex)
     val customPresetCount = remember(presets) { presets.count { !it.isBuiltIn } }
+    val knownBluetoothDevices by viewModel.knownBluetoothDevices.collectAsState()
 
     var activeRouteMenuCategory by remember { mutableStateOf<OutputRouteCategory?>(null) }
+    var activeBtDeviceMenuKey by remember { mutableStateOf<String?>(null) }
     var isScanning by remember { mutableStateOf(false) }
     var scanFeedback by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
     var copyFeedback by remember { mutableStateOf<String?>(null) }
@@ -257,6 +260,18 @@ fun PresetsAndSettingsScreen(
                 )
             }
 
+            Spacer(modifier = Modifier.height(7.dp))
+
+            CommandCopyBox(
+                title = "Anti-Kill Tingkat Sistem (Brevent / LADB):",
+                command = AdbAudioFlingerTracker.BREVENT_ANTI_KILL_CMD,
+                accentColor = uiAccent,
+                onCopy = {
+                    clipboard.setText(AnnotatedString(AdbAudioFlingerTracker.BREVENT_ANTI_KILL_CMD))
+                    Toast.makeText(context, "Perintah Anti-Kill ADB berhasil disalin", Toast.LENGTH_SHORT).show()
+                }
+            )
+
             Spacer(modifier = Modifier.height(10.dp))
 
             val pureGlobalActive = state.globalMixFallback && telemetry.globalMixSupported
@@ -321,6 +336,27 @@ fun PresetsAndSettingsScreen(
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
+
+                if (!telemetry.adbDumpGranted) {
+                    CommandCopyBox(
+                        title = "Opsional ADB (Deteksi Efek OEM & Codec Bluetooth):",
+                        command = AdbAudioFlingerTracker.BREVENT_GRANT_DUMP_CMD,
+                        accentColor = uiAccent,
+                        onCopy = {
+                            clipboard.setText(AnnotatedString(AdbAudioFlingerTracker.BREVENT_GRANT_DUMP_CMD))
+                            copyFeedback = "Perintah izin DUMP berhasil disalin."
+                        }
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                } else {
+                    Text(
+                        text = "Diagnostik ADB (Efek OEM & Codec BT): Aktif ✓",
+                        color = uiAccent,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(bottom = 6.dp)
+                    )
+                }
 
                 CommandCopyBox(
                     title = "Opsional Bluetooth (Matikan Absolute Volume):",
@@ -943,6 +979,183 @@ fun PresetsAndSettingsScreen(
                             }
                         }
                     }
+                }
+
+                // B6: Specific named Bluetooth device preset bindings (e.g. XFW-BT, TWS, Bluetooth Mobil)
+                val activeDev = telemetry.outputDevice
+                val displayedBtDevices = remember(knownBluetoothDevices, activeDev) {
+                    val map = LinkedHashMap<String, String>()
+                    if (activeDev.routeCategory == OutputRouteCategory.BLUETOOTH &&
+                        activeDev.deviceKey != OutputRouteCategory.BLUETOOTH.routeKey &&
+                        activeDev.deviceKey.isNotBlank()
+                    ) {
+                        val activeName = activeDev.displayName
+                            .removePrefix("${activeDev.routeType} • ")
+                            .removePrefix("Bluetooth • ")
+                            .trim()
+                            .ifBlank { activeDev.displayName }
+                        map[activeDev.deviceKey] = activeName
+                    }
+                    for ((k, v) in knownBluetoothDevices) {
+                        if (!map.containsKey(k)) {
+                            map[k] = v
+                        }
+                    }
+                    map.entries.toList()
+                }
+
+                if (displayedBtDevices.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Perangkat Bluetooth Spesifik",
+                        color = PowerAmoledColors.TextMuted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    displayedBtDevices.forEach { (btKey, btName) ->
+                        val isCurrentBt = activeDev.routeCategory == OutputRouteCategory.BLUETOOTH &&
+                            activeDev.deviceKey == btKey
+                        val boundId = deviceBindings[btKey]
+                        val boundLabel = when {
+                            boundId == EqRepository.DEVICE_BINDING_MANUAL -> "Tidak Diubah (Manual)"
+                            boundId != null -> presets.firstOrNull { it.id == boundId }?.name ?: "Ikuti Bluetooth Umum"
+                            else -> "Ikuti Bluetooth Umum"
+                        }
+                        val labelColor = when {
+                            boundId == null -> PowerAmoledColors.TextSecondary
+                            boundId == EqRepository.DEVICE_BINDING_MANUAL -> PowerAmoledColors.TextSecondary
+                            else -> uiAccent
+                        }
+
+                        Box {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(PowerAmoledColors.SurfaceCard)
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (isCurrentBt) uiAccent.copy(alpha = 0.65f) else PowerAmoledColors.BorderSubtle,
+                                        shape = RoundedCornerShape(10.dp)
+                                    )
+                                    .clickable { activeBtDeviceMenuKey = btKey }
+                                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = btName,
+                                            color = PowerAmoledColors.TextPrimary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        if (isCurrentBt) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(uiAccent.copy(alpha = 0.18f))
+                                                    .padding(horizontal = 6.dp, vertical = 1.dp)
+                                            ) {
+                                                Text(
+                                                    text = "Aktif",
+                                                    color = uiAccent,
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        text = boundLabel,
+                                        color = labelColor,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                Text(
+                                    text = "Pilih",
+                                    color = uiAccent,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+
+                            DropdownMenu(
+                                expanded = activeBtDeviceMenuKey == btKey,
+                                onDismissRequest = { activeBtDeviceMenuKey = null },
+                                modifier = Modifier.background(PowerAmoledColors.SurfaceCard)
+                            ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "Ikuti Bluetooth Umum",
+                                            color = uiAccent,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    },
+                                    onClick = {
+                                        viewModel.bindPresetToDevice(btKey, null)
+                                        activeBtDeviceMenuKey = null
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "Tidak Diubah (Manual)",
+                                            color = PowerAmoledColors.TextSecondary
+                                        )
+                                    },
+                                    onClick = {
+                                        viewModel.bindPresetToDevice(btKey, EqRepository.DEVICE_BINDING_MANUAL)
+                                        activeBtDeviceMenuKey = null
+                                    }
+                                )
+                                presets.forEach { preset ->
+                                    val isBound = boundId == preset.id
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = preset.name,
+                                                color = if (isBound) uiAccent else PowerAmoledColors.TextPrimary,
+                                                fontWeight = if (isBound) FontWeight.Bold else FontWeight.Normal
+                                            )
+                                        },
+                                        onClick = {
+                                            viewModel.bindPresetToDevice(btKey, preset.id)
+                                            activeBtDeviceMenuKey = null
+                                        }
+                                    )
+                                }
+                                if (!isCurrentBt) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = "Hapus dari Daftar",
+                                                color = PowerAmoledColors.ClipRed,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        },
+                                        onClick = {
+                                            viewModel.removeKnownBluetoothDevice(btKey)
+                                            activeBtDeviceMenuKey = null
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "Sambungkan perangkat Bluetooth untuk mengatur preset khusus per nama perangkat.",
+                        color = PowerAmoledColors.TextMuted,
+                        fontSize = 10.5.sp,
+                        modifier = Modifier.padding(top = 2.dp)
+                    )
                 }
             }
         }

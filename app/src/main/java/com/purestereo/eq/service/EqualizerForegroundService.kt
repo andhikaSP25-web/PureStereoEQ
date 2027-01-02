@@ -55,9 +55,38 @@ class EqualizerForegroundService : Service() {
     private lateinit var powerManager: PowerManager
     private var wakeLock: PowerManager.WakeLock? = null
     private var adbPollJob: Job? = null
+    private var postCallRecoveryJob: Job? = null
+    private var audioModeListenerApi31: Any? = null
     private var explicitStopRequested = false
     @Volatile
+    private var wasInVoiceCall = false
+    @Volatile
     private var lastAudioActiveElapsedMs: Long = 0L
+
+    private fun handleAudioModeTransition(currentMode: Int) {
+        val nowInCall = isVoiceCallAudioMode(currentMode)
+        val endedCall = wasInVoiceCall && !nowInCall
+        wasInVoiceCall = nowInCall
+        if (endedCall) {
+            postCallRecoveryJob?.cancel()
+            postCallRecoveryJob = serviceScope.launch {
+                // Stage 1: Allow AudioFlinger to finish switching from voice SCO/call route to media
+                delay(650L)
+                if (!isVoiceCallAudioMode(audioManager.mode) && app.repository.state.value.masterEnabled) {
+                    app.engine.recoverAfterVoiceCall()
+                    triggerSingleAdbScan()
+                    syncWakeLockState()
+                }
+                // Stage 2: Catch delayed Bluetooth HFP -> A2DP media route restoration
+                delay(1400L)
+                if (!isVoiceCallAudioMode(audioManager.mode) && app.repository.state.value.masterEnabled) {
+                    app.engine.refreshHardwareAudioInfo()
+                    app.engine.verifyAttachedSessionsHealthy()
+                    triggerSingleAdbScan()
+                }
+            }
+        }
+    }
 
     private val dynamicSessionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent?) {
@@ -67,7 +96,8 @@ class EqualizerForegroundService : Service() {
                 AudioManager.ACTION_AUDIO_BECOMING_NOISY,
                 "android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED" -> {
                     app.engine.refreshHardwareAudioInfo()
-                    if (app.repository.state.value.masterEnabled) {
+                    handleAudioModeTransition(audioManager.mode)
+                    if (app.repository.state.value.masterEnabled && !isVoiceCallAudioMode(audioManager.mode)) {
                         promoteToForeground()
                         app.engine.verifyAttachedSessionsHealthy()
                         triggerSingleAdbScan()
@@ -92,6 +122,8 @@ class EqualizerForegroundService : Service() {
 
     private val playbackCallback = object : AudioManager.AudioPlaybackCallback() {
         override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+            handleAudioModeTransition(audioManager.mode)
+            if (isVoiceCallAudioMode(audioManager.mode)) return
             if (!configs.isNullOrEmpty()) {
                 lastAudioActiveElapsedMs = SystemClock.elapsedRealtime()
             }
@@ -122,6 +154,7 @@ class EqualizerForegroundService : Service() {
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wasInVoiceCall = isVoiceCallAudioMode(audioManager.mode)
 
         wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PureStereoEQ:AudioEngineLock").apply {
             setReferenceCounted(false)
@@ -147,6 +180,16 @@ class EqualizerForegroundService : Service() {
             ContextCompat.RECEIVER_EXPORTED
         )
         audioManager.registerAudioPlaybackCallback(playbackCallback, null)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                val modeListener = AudioManager.OnModeChangedListener { mode ->
+                    handleAudioModeTransition(mode)
+                }
+                audioManager.addOnModeChangedListener(ContextCompat.getMainExecutor(this), modeListener)
+                audioModeListenerApi31 = modeListener
+            } catch (_: Throwable) {
+            }
+        }
         startAdbAudioFlingerPollingLoop()
 
         serviceScope.launch {
@@ -172,6 +215,7 @@ class EqualizerForegroundService : Service() {
                     syncWakeLockState()
                     val notification = buildStatusNotification(snap)
                     notificationManager.notify(NOTIFICATION_ID, notification)
+                    EqualizerQuickTileService.requestTileSync(applicationContext)
                 }
         }
     }
@@ -206,30 +250,35 @@ class EqualizerForegroundService : Service() {
             var tickCount = 0
             while (isActive) {
                 tickCount++
+                val currentAudioMode = audioManager.mode
+                handleAudioModeTransition(currentAudioMode)
+                val inCall = isVoiceCallAudioMode(currentAudioMode)
                 syncWakeLockState()
                 val eqState = app.repository.state.value
-                val musicActive = audioManager.isMusicActive
+                val musicActive = !inCall && audioManager.isMusicActive
                 val pureGlobal = eqState.globalMixFallback && app.engine.isPureGlobalOutputActive()
-                if (pureGlobal) {
-                    if (eqState.masterEnabled) {
-                        if (!app.engine.telemetry.value.globalMixAttached) {
-                            app.engine.updateState(eqState, immediate = true)
-                        } else if (musicActive || tickCount % 3 == 0) {
+                if (!inCall) {
+                    if (pureGlobal) {
+                        if (eqState.masterEnabled) {
+                            if (!app.engine.telemetry.value.globalMixAttached) {
+                                app.engine.updateState(eqState, immediate = true)
+                            } else if (musicActive || tickCount % 3 == 0) {
+                                app.engine.verifyAttachedSessionsHealthy()
+                            }
+                        }
+                    } else {
+                        val granted = app.adbTracker.isDumpPermissionGranted()
+                        app.engine.setAdbDumpGranted(granted)
+                        if (granted && eqState.masterEnabled && eqState.adbDumpTrackingEnabled) {
+                            val hasAdbSession = app.engine.telemetry.value.attachedSessions.any { it.source == "ADB DUMP" }
+                            if (musicActive || hasAdbSession) {
+                                val active = app.adbTracker.pollActivePlaybackSessions()
+                                app.engine.syncAdbDumpedSessions(active)
+                            }
+                        }
+                        if (eqState.masterEnabled && (musicActive || tickCount % 3 == 0)) {
                             app.engine.verifyAttachedSessionsHealthy()
                         }
-                    }
-                } else {
-                    val granted = app.adbTracker.isDumpPermissionGranted()
-                    app.engine.setAdbDumpGranted(granted)
-                    if (granted && eqState.masterEnabled && eqState.adbDumpTrackingEnabled) {
-                        val hasAdbSession = app.engine.telemetry.value.attachedSessions.any { it.source == "ADB DUMP" }
-                        if (musicActive || hasAdbSession) {
-                            val active = app.adbTracker.pollActivePlaybackSessions()
-                            app.engine.syncAdbDumpedSessions(active)
-                        }
-                    }
-                    if (eqState.masterEnabled && (musicActive || tickCount % 3 == 0)) {
-                        app.engine.verifyAttachedSessionsHealthy()
                     }
                 }
                 delay(if (musicActive) 2500L else 5000L)
@@ -320,6 +369,7 @@ class EqualizerForegroundService : Service() {
         val shouldRevive = !explicitStopRequested && app.repository.state.value.masterEnabled
         app.setServiceRunning(false)
         adbPollJob?.cancel()
+        postCallRecoveryJob?.cancel()
         serviceScope.cancel()
         releaseWakeLockSafely()
         try {
@@ -329,6 +379,15 @@ class EqualizerForegroundService : Service() {
         try {
             audioManager.unregisterAudioPlaybackCallback(playbackCallback)
         } catch (_: Throwable) {
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                (audioModeListenerApi31 as? AudioManager.OnModeChangedListener)?.let {
+                    audioManager.removeOnModeChangedListener(it)
+                }
+                audioModeListenerApi31 = null
+            } catch (_: Throwable) {
+            }
         }
         if (shouldRevive) {
             scheduleSelfHealAlarm(1500L)
@@ -526,6 +585,16 @@ class EqualizerForegroundService : Service() {
             } else if (app.repository.state.value.masterEnabled) {
                 startOrSync(context)
             }
+        }
+
+        fun isVoiceCallAudioMode(mode: Int): Boolean {
+            return mode == AudioManager.MODE_IN_CALL ||
+                mode == AudioManager.MODE_IN_COMMUNICATION ||
+                mode == AudioManager.MODE_RINGTONE ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    (mode == AudioManager.MODE_CALL_SCREENING ||
+                        mode == AudioManager.MODE_CALL_REDIRECT ||
+                        mode == AudioManager.MODE_COMMUNICATION_REDIRECT))
         }
     }
 }

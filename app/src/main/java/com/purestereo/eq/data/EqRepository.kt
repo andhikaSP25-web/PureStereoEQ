@@ -65,6 +65,7 @@ class EqRepository(
     private val keyDeletedBuiltInIds = stringPreferencesKey("deleted_builtin_preset_ids_v1")
     private val keyPresetOrder = stringPreferencesKey("preset_order_v1")
     private val keyDeviceBindings = stringPreferencesKey("device_preset_bindings_v1")
+    private val keyKnownBluetoothDevices = stringPreferencesKey("known_bluetooth_devices_v1")
 
     private val _state = MutableStateFlow(StereoEqState())
     val state: StateFlow<StereoEqState> = _state.asStateFlow()
@@ -80,6 +81,9 @@ class EqRepository(
 
     private val _deviceBindings = MutableStateFlow<Map<String, String>>(emptyMap())
     val deviceBindings: StateFlow<Map<String, String>> = _deviceBindings.asStateFlow()
+
+    private val _knownBluetoothDevices = MutableStateFlow<Map<String, String>>(emptyMap())
+    val knownBluetoothDevices: StateFlow<Map<String, String>> = _knownBluetoothDevices.asStateFlow()
 
     private val initialLoadComplete = CompletableDeferred<Unit>()
     private val hasUserCommitted = AtomicBoolean(false)
@@ -143,6 +147,35 @@ class EqRepository(
         return migrated
     }
 
+    private fun recordBluetoothDeviceIfNamed(device: OutputDeviceProfile) {
+        if (device.routeCategory != OutputRouteCategory.BLUETOOTH) return
+        if (device.deviceKey == OutputRouteCategory.BLUETOOTH.routeKey || device.deviceKey.isBlank()) return
+        val cleanName = device.displayName
+            .removePrefix("${device.routeType} • ")
+            .removePrefix("Bluetooth • ")
+            .trim()
+            .ifBlank { device.displayName }
+        val current = _knownBluetoothDevices.value
+        if (current[device.deviceKey] == cleanName) return
+
+        val updated = LinkedHashMap<String, String>(current.size + 1)
+        updated[device.deviceKey] = cleanName
+        for ((k, v) in current) {
+            if (k != device.deviceKey && updated.size < 20) {
+                updated[k] = v
+            }
+        }
+        _knownBluetoothDevices.value = updated
+        scope.launch {
+            try {
+                appContext.eqDataStore.edit { prefs ->
+                    prefs[keyKnownBluetoothDevices] = json.encodeToString(updated)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     private suspend fun loadPersistedData() {
         try {
             val prefs = appContext.eqDataStore.data.first()
@@ -163,6 +196,10 @@ class EqRepository(
             prefs[keyDeviceBindings]?.let { raw ->
                 loadedBindings = migrateLegacyDeviceBindings(json.decodeFromString<Map<String, String>>(raw))
                 _deviceBindings.value = loadedBindings
+            }
+
+            prefs[keyKnownBluetoothDevices]?.let { raw ->
+                _knownBluetoothDevices.value = json.decodeFromString<Map<String, String>>(raw)
             }
 
             prefs[keyEqState]?.let { raw ->
@@ -204,6 +241,7 @@ class EqRepository(
         } finally {
             // Seed active device baseline BEFORE starting auto-switch observer so cold-start never overwrites unsaved tweaks
             val curDev = engine.telemetry.value.outputDevice
+            recordBluetoothDeviceIfNamed(curDev)
             lastObservedRouteKey = curDev.routeCategory.routeKey
             lastObservedDeviceKey = curDev.deviceKey
             initialLoadComplete.complete(Unit)
@@ -211,13 +249,14 @@ class EqRepository(
     }
 
     private fun resolveBoundPresetId(device: OutputDeviceProfile, bindings: Map<String, String>): String? {
-        return bindings[device.routeCategory.routeKey] ?: bindings[device.deviceKey]
+        return resolveBoundPresetIdForDevice(device, bindings)
     }
 
     private fun observeOutputDeviceAutoSwitch() {
         scope.launch {
             engine.outputDeviceChanged.collect { device ->
                 if (device == null) return@collect
+                recordBluetoothDeviceIfNamed(device)
                 val routeKey = device.routeCategory.routeKey
                 if (routeKey == lastObservedRouteKey && device.deviceKey == lastObservedDeviceKey) {
                     return@collect
@@ -272,6 +311,7 @@ class EqRepository(
 
     fun setMasterEnabled(enabled: Boolean) {
         commitState { it.copy(masterEnabled = enabled) }
+        com.purestereo.eq.service.EqualizerQuickTileService.requestTileSync(appContext)
     }
 
     fun setChannelMode(mode: StereoChannelMode) {
@@ -898,19 +938,34 @@ class EqRepository(
                 activePresetName = preset.name
             )
         }
+        com.purestereo.eq.service.EqualizerQuickTileService.requestTileSync(appContext)
         if (rememberForActiveDevice) {
             rememberPresetForActiveRouteIfAuto(preset.id)
         }
     }
 
+    private fun isAutoBindingLockedManual(device: OutputDeviceProfile, bindings: Map<String, String>): Boolean {
+        val key = resolveAutoRememberKey(device)
+        val direct = bindings[key]
+        if (direct == DEVICE_BINDING_MANUAL) return true
+        if (direct == null && key != device.routeCategory.routeKey &&
+            bindings[device.routeCategory.routeKey] == DEVICE_BINDING_MANUAL
+        ) {
+            return true
+        }
+        return false
+    }
+
     private fun rememberPresetForActiveRouteIfAuto(presetId: String) {
         if (!_state.value.autoDevicePresetEnabled) return
-        val activeRouteKey = engine.telemetry.value.outputDevice.routeCategory.routeKey
-        val existingBinding = _deviceBindings.value[activeRouteKey]
-        // Do not overwrite if user explicitly locked this route to "Tidak Diubah (Manual)"
-        if (existingBinding == DEVICE_BINDING_MANUAL || existingBinding == presetId) return
-        val updated = _deviceBindings.value.toMutableMap()
-        updated[activeRouteKey] = presetId
+        val activeDevice = engine.telemetry.value.outputDevice
+        recordBluetoothDeviceIfNamed(activeDevice)
+        val bindingKey = resolveAutoRememberKey(activeDevice)
+        val currentBindings = _deviceBindings.value
+        if (isAutoBindingLockedManual(activeDevice, currentBindings)) return
+        if (currentBindings[bindingKey] == presetId) return
+        val updated = currentBindings.toMutableMap()
+        updated[bindingKey] = presetId
         _deviceBindings.value = updated
         scope.launch {
             try {
@@ -987,10 +1042,12 @@ class EqRepository(
             }
         }
         if (snap.autoDevicePresetEnabled) {
-            val activeRouteKey = engine.telemetry.value.outputDevice.routeCategory.routeKey
-            if (updatedBindings[activeRouteKey] != DEVICE_BINDING_MANUAL) {
+            val activeDevice = engine.telemetry.value.outputDevice
+            recordBluetoothDeviceIfNamed(activeDevice)
+            val bindingKey = resolveAutoRememberKey(activeDevice)
+            if (!isAutoBindingLockedManual(activeDevice, updatedBindings)) {
                 updatedBindings = updatedBindings.toMutableMap().apply {
-                    put(activeRouteKey, targetId)
+                    put(bindingKey, targetId)
                 }
             }
         }
@@ -1010,6 +1067,7 @@ class EqRepository(
         _presetOrderIds.value = updatedOrder
 
         commitState { it.copy(activePresetName = preset.name) }
+        com.purestereo.eq.service.EqualizerQuickTileService.requestTileSync(appContext)
         scope.launch {
             try {
                 appContext.eqDataStore.edit { prefs ->
@@ -1078,10 +1136,12 @@ class EqRepository(
             }
         }
         if (snap.autoDevicePresetEnabled) {
-            val activeRouteKey = engine.telemetry.value.outputDevice.routeCategory.routeKey
-            if (updatedBindings[activeRouteKey] != DEVICE_BINDING_MANUAL) {
+            val activeDevice = engine.telemetry.value.outputDevice
+            recordBluetoothDeviceIfNamed(activeDevice)
+            val bindingKey = resolveAutoRememberKey(activeDevice)
+            if (!isAutoBindingLockedManual(activeDevice, updatedBindings)) {
                 updatedBindings = updatedBindings.toMutableMap().apply {
-                    put(activeRouteKey, targetId)
+                    put(bindingKey, targetId)
                 }
             }
         }
@@ -1107,6 +1167,7 @@ class EqRepository(
         _presetOrderIds.value = updatedOrder
 
         commitState { it.copy(activePresetName = preset.name) }
+        com.purestereo.eq.service.EqualizerQuickTileService.requestTileSync(appContext)
         scope.launch {
             try {
                 appContext.eqDataStore.edit { prefs ->
@@ -1188,16 +1249,29 @@ class EqRepository(
         if (presetId == null) updated.remove(routeKey) else updated[routeKey] = presetId
         _deviceBindings.value = updated
 
+        val activeDevice = engine.telemetry.value.outputDevice
+        val activeRouteKey = activeDevice.routeCategory.routeKey
+        val matchesCurrentSpecific = routeKey == activeDevice.deviceKey
+        val matchesCurrentCategoryFallback = routeKey == activeRouteKey && updated[activeDevice.deviceKey] == null
+
         if (presetId != null && presetId != DEVICE_BINDING_MANUAL) {
             if (!_state.value.autoDevicePresetEnabled) {
                 commitState { it.copy(autoDevicePresetEnabled = true) }
             }
-            val activeRouteKey = engine.telemetry.value.outputDevice.routeCategory.routeKey
-            if (routeKey == activeRouteKey) {
+            if (matchesCurrentSpecific || matchesCurrentCategoryFallback) {
                 val visibleBuiltIns = BuiltInPresets.all.filterNot { it.id in _deletedBuiltInIds.value }
                 val targetPreset = (_customPresets.value + visibleBuiltIns).firstOrNull { it.id == presetId }
                 if (targetPreset != null) {
                     applyPresetInternal(targetPreset, rememberForActiveDevice = false)
+                }
+            }
+        } else if (presetId == null && matchesCurrentSpecific && _state.value.autoDevicePresetEnabled) {
+            val fallbackId = updated[activeRouteKey]
+            if (fallbackId != null && fallbackId != DEVICE_BINDING_MANUAL) {
+                val visibleBuiltIns = BuiltInPresets.all.filterNot { it.id in _deletedBuiltInIds.value }
+                val fallbackPreset = (_customPresets.value + visibleBuiltIns).firstOrNull { it.id == fallbackId }
+                if (fallbackPreset != null) {
+                    applyPresetInternal(fallbackPreset, rememberForActiveDevice = false)
                 }
             }
         }
@@ -1213,6 +1287,22 @@ class EqRepository(
     }
 
     fun bindPresetToDevice(deviceKey: String, presetId: String?) = bindPresetToRoute(deviceKey, presetId)
+
+    fun removeKnownBluetoothDevice(deviceKey: String) {
+        val updatedKnown = _knownBluetoothDevices.value.toMutableMap().apply { remove(deviceKey) }
+        val updatedBindings = _deviceBindings.value.toMutableMap().apply { remove(deviceKey) }
+        _knownBluetoothDevices.value = updatedKnown
+        _deviceBindings.value = updatedBindings
+        scope.launch {
+            try {
+                appContext.eqDataStore.edit { prefs ->
+                    prefs[keyKnownBluetoothDevices] = json.encodeToString(updatedKnown)
+                    prefs[keyDeviceBindings] = json.encodeToString(updatedBindings)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
 
     fun importAutoEq(
         rawText: String,
@@ -1340,6 +1430,63 @@ class EqRepository(
     fun importStereoPresetJson(rawJson: String): Boolean = importPresetJson(rawJson) != null
 
     /**
+     * Unified preset importer for the existing `Impor Preset` dialog:
+     * tries EqualizerSP JSON first, then falls back seamlessly to AutoEQ `.txt`
+     * (both GraphicEQ and ParametricEQ, fitted accurately to 31-Band ISO Cascade).
+     */
+    fun importPresetOrAutoEq(rawInput: String, suggestedFileName: String? = null): StereoPreset? {
+        importPresetJson(rawInput)?.let { return it }
+
+        val sr = engine.telemetry.value.sampleRateHz.toDouble().coerceIn(8000.0, 384000.0)
+        val parsed = AutoEqParser.parseToGraphic31Profile(rawInput, sampleRateHz = sr) ?: return null
+        val safeProfile = sanitizeProfile(parsed.profile)
+
+        val baseName = AutoEqParser.extractSuggestedName(rawInput, suggestedFileName)
+        var uniqueName = baseName
+        if (findPresetByNameIgnoreCase(uniqueName) != null) {
+            uniqueName = "$baseName (AutoEQ)"
+            var suffix = 2
+            while (findPresetByNameIgnoreCase(uniqueName) != null && suffix <= 99) {
+                uniqueName = "$baseName (AutoEQ $suffix)"
+                suffix++
+            }
+        }
+
+        val imported = StereoPreset(
+            id = "custom_${UUID.randomUUID()}",
+            name = uniqueName,
+            category = "AutoEQ",
+            isBuiltIn = false,
+            eqMode = EqMode.GRAPHIC,
+            graphicBandCount = GraphicBandCount.BANDS_31,
+            leftChannel = safeProfile,
+            rightChannel = safeProfile,
+            smoothnessQMultiplier = _state.value.smoothnessQMultiplier
+        )
+
+        val maxAbsBandGain = safeProfile.graphicBands.maxOfOrNull { kotlin.math.abs(it.gainDb) } ?: 0.0
+        if (maxAbsBandGain > 15.05 && _state.value.maxGainRangeDb < 24.0) {
+            commitState { it.copy(maxGainRangeDb = 24.0) }
+        }
+
+        val updatedList = listOf(imported) + _customPresets.value
+        val updatedOrder = listOf(imported.id) + _presetOrderIds.value.filterNot { it == imported.id }
+        _customPresets.value = updatedList
+        _presetOrderIds.value = updatedOrder
+        scope.launch {
+            try {
+                appContext.eqDataStore.edit { prefs ->
+                    prefs[keyCustomPresets] = json.encodeToString(updatedList)
+                    prefs[keyPresetOrder] = json.encodeToString(updatedOrder)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        applyPreset(imported)
+        return imported
+    }
+
+    /**
      * Exports all user custom presets into a single `.json` backup bundle preserving drag order.
      * Returns `null` when no custom presets exist yet.
      */
@@ -1415,5 +1562,23 @@ class EqRepository(
 
     companion object {
         const val DEVICE_BINDING_MANUAL = "__MANUAL__"
+
+        fun resolveBoundPresetIdForDevice(
+            device: OutputDeviceProfile,
+            bindings: Map<String, String>
+        ): String? {
+            return bindings[device.deviceKey] ?: bindings[device.routeCategory.routeKey]
+        }
+
+        fun resolveAutoRememberKey(device: OutputDeviceProfile): String {
+            return if (device.routeCategory == OutputRouteCategory.BLUETOOTH &&
+                device.deviceKey != OutputRouteCategory.BLUETOOTH.routeKey &&
+                device.deviceKey.isNotBlank()
+            ) {
+                device.deviceKey
+            } else {
+                device.routeCategory.routeKey
+            }
+        }
     }
 }

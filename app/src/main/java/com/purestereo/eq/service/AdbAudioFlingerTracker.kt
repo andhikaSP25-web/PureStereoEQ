@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.util.Log
+import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -15,6 +16,16 @@ data class DumpedAudioSession(
     val packageName: String,
     val sampleRateHz: Int,
     val isActive: Boolean
+)
+
+@Immutable
+data class AudioPipelineDiagnostics(
+    val dumpPermissionGranted: Boolean = false,
+    val conflictingOemEffects: List<String> = emptyList(),
+    val bluetoothCodec: String? = null,
+    val outputFormat: String? = null,
+    val mixerType: String? = null,
+    val lastUpdatedMillis: Long = 0L
 )
 
 /**
@@ -347,6 +358,38 @@ class AdbAudioFlingerTracker(
         return results.values.toList()
     }
 
+    /**
+     * Collects live ADB diagnostics from `media.audio_flinger` and `bluetooth_manager`:
+     * - A2: Active conflicting OEM audio effects (Dolby Atmos, Dirac, Mi Sound, SoundAlive, etc.)
+     * - A3: Native AudioFlinger PCM output format, mixer type, and active Bluetooth A2DP/LE codec
+     */
+    fun pollAudioPipelineDiagnostics(isBluetoothRouteActive: Boolean): AudioPipelineDiagnostics {
+        val granted = isDumpPermissionGranted()
+        if (!granted) {
+            return AudioPipelineDiagnostics(dumpPermissionGranted = false)
+        }
+
+        val afDump = runDumpsys("media.audio_flinger")
+        val btDump = if (isBluetoothRouteActive) runDumpsys("bluetooth_manager") else null
+
+        val conflictingEffects = afDump?.let { parseConflictingOemEffects(it) }.orEmpty()
+        val (outputFormat, mixerType) = afDump?.let { parseAudioPipelineFormatAndMixer(it) } ?: (null to null)
+        val btCodec = if (isBluetoothRouteActive) {
+            parseBluetoothCodecFromDump(btDump.orEmpty(), afDump)
+        } else {
+            null
+        }
+
+        return AudioPipelineDiagnostics(
+            dumpPermissionGranted = true,
+            conflictingOemEffects = conflictingEffects,
+            bluetoothCodec = btCodec,
+            outputFormat = outputFormat,
+            mixerType = mixerType,
+            lastUpdatedMillis = System.currentTimeMillis()
+        )
+    }
+
     private fun resolvePackageFromUid(uid: Int): String {
         if (uid < 10000) return ""
         return try {
@@ -360,5 +403,303 @@ class AdbAudioFlingerTracker(
     companion object {
         const val BREVENT_GRANT_DUMP_CMD = "pm grant com.purestereo.eq android.permission.DUMP"
         const val BREVENT_DISABLE_BT_ABS_VOL_CMD = "settings put secure bluetooth_disable_absolute_volume 1"
+        const val BREVENT_ANTI_KILL_CMD =
+            "dumpsys deviceidle whitelist +com.purestereo.eq; cmd appops set com.purestereo.eq RUN_ANY_IN_BACKGROUND allow; am set-standby-bucket com.purestereo.eq active"
+
+        private val effectHeaderRegex = Regex("""^\s*Effect\s+\d+\s*:""", RegexOption.IGNORE_CASE)
+        private val effectNameLineRegex = Regex("""^\s*(?:Name|Effect\s+Name|Descriptor)\s*[:=]\s*(.+)$""", RegexOption.IGNORE_CASE)
+        private val effectStateActiveRegex = Regex(
+            """(?:^|\s)(?:State|Engine\s+state)\s*[:=]\s*(?:\d+\s*\()?(ACTIVE|ENABLED)\b|(?:^|\s)(?:Enabled|Active)\s*[:=]\s*(YES|TRUE|1|ON)\b""",
+            RegexOption.IGNORE_CASE
+        )
+        private val effectStateInactiveRegex = Regex(
+            """(?:^|\s)(?:State|Engine\s+state)\s*[:=]\s*(?:\d+\s*\()?(INACTIVE|IDLE|DISABLED|DESTROYED|STOPPED)\b|(?:^|\s)(?:Enabled|Active)\s*[:=]\s*(NO|FALSE|0|OFF)\b""",
+            RegexOption.IGNORE_CASE
+        )
+        private val outputThreadTypeRegex = Regex("""type\s+\d+\s*\(([^)]+)\)""", RegexOption.IGNORE_CASE)
+        private val formatLineRegex = Regex("""^\s*(?:HAL\s+|Mixer\s+)?Format\s*:\s*(.+)$""", RegexOption.IGNORE_CASE)
+        private val codecNameRegex = Regex(
+            """(?:codecName|mCodecType|codecType|Active\s+codec|Selected\s+codec|Codec)\s*[:=]\s*(?:\d+\s*\()?\s*(LDAC|LHDC(?:_V\d+)?|LLAC|APTX[_\s-]?ADAPTIVE|APTX[_\s-]?HD|APTX[_\s-]?TWS|APTX|LC3|OPUS|AAC|SBC)\b""",
+            RegexOption.IGNORE_CASE
+        )
+        private val bitsPerSampleRegex = Regex(
+            """(?:mBitsPerSample|bitsPerSample)\s*[:=]\s*(?:0x[0-9a-f]+\s*\()?(\d{2})""",
+            RegexOption.IGNORE_CASE
+        )
+        private val ldacQualityRegex = Regex("""codecSpecific1\s*[:=]\s*(1000|1001|1002|1003)\b""", RegexOption.IGNORE_CASE)
+
+        /**
+         * Parses `dumpsys media.audio_flinger` Effect Chains to detect active OEM / third-party
+         * audio effects that conflict with EqualizerSP (Dolby Atmos, Dirac, Mi Sound, SoundAlive, etc.).
+         * Ignores inactive/disabled effects and EqualizerSP's own DynamicsProcessing / Visualizer.
+         */
+        fun parseConflictingOemEffects(audioFlingerDump: String): List<String> {
+            if (audioFlingerDump.isBlank()) return emptyList()
+            val found = LinkedHashSet<String>()
+            var currentName: String? = null
+            var currentActive: Boolean? = null
+
+            fun flushCurrent() {
+                val name = currentName
+                if (name != null && currentActive == true) {
+                    classifyConflictingEffectName(name)?.let { found.add(it) }
+                }
+                currentName = null
+                currentActive = null
+            }
+
+            for (raw in audioFlingerDump.lines()) {
+                val trimmed = raw.trim()
+                if (trimmed.isEmpty()) {
+                    flushCurrent()
+                    continue
+                }
+                if (trimmed.startsWith("Output thread", ignoreCase = true) ||
+                    trimmed.startsWith("Input thread", ignoreCase = true) ||
+                    trimmed.startsWith("Global session", ignoreCase = true) ||
+                    trimmed.startsWith("Effect Chains", ignoreCase = true) ||
+                    trimmed.startsWith("- Session", ignoreCase = true) ||
+                    effectHeaderRegex.containsMatchIn(trimmed)
+                ) {
+                    flushCurrent()
+                    continue
+                }
+
+                // Block-format effect name line
+                effectNameLineRegex.find(trimmed)?.let { m ->
+                    currentName = m.groupValues[1].trim()
+                    return@let
+                }
+
+                // Block-format active/enabled state line
+                if (currentName != null) {
+                    when {
+                        effectStateInactiveRegex.containsMatchIn(trimmed) -> currentActive = false
+                        effectStateActiveRegex.containsMatchIn(trimmed) -> currentActive = true
+                    }
+                }
+
+                // Single-line compact table format (e.g. `12  Dolby Atmos  ...  YES` or `ACTIVE`)
+                if (currentName == null &&
+                    (trimmed.contains(" YES", ignoreCase = true) || trimmed.contains(" ACTIVE", ignoreCase = true)) &&
+                    !trimmed.contains(" NO", ignoreCase = true) &&
+                    !trimmed.contains("INACTIVE", ignoreCase = true) &&
+                    !trimmed.contains("DISABLED", ignoreCase = true)
+                ) {
+                    classifyConflictingEffectName(trimmed)?.let { found.add(it) }
+                }
+            }
+            flushCurrent()
+            return found.toList()
+        }
+
+        private fun classifyConflictingEffectName(rawName: String): String? {
+            val lower = rawName.lowercase()
+            // Never flag EqualizerSP's own effects or Android core mixer/voice plumbing
+            if (lower.contains("dynamics processing") ||
+                lower.contains("dynamicsprocessing") ||
+                lower.contains("visualizer") ||
+                lower.contains("downmix") ||
+                lower.contains("haptic") ||
+                lower.contains("acoustic echo") ||
+                lower.contains("noise suppression") ||
+                lower.contains("automatic gain") ||
+                lower == "volume" ||
+                lower.startsWith("volume ")
+            ) {
+                return null
+            }
+
+            return when {
+                lower.contains("dolby") || Regex("""\b(dax\d*|dap)\b""").containsMatchIn(lower) -> "Dolby Atmos"
+                lower.contains("dirac") -> "Dirac Audio"
+                lower.contains("misound") || lower.contains("mi sound") ||
+                    (lower.contains("xiaomi") && (lower.contains("sound") || lower.contains("audio"))) -> "Mi Sound"
+                lower.contains("soundalive") || lower.contains("sound alive") ||
+                    lower.contains("adaptsound") || lower.contains("adapt sound") -> "Samsung SoundAlive"
+                lower.contains("dts:x") || lower.contains("dtsx") ||
+                    lower.contains("dts audio") || lower.contains("dts sound") ||
+                    Regex("""\bdts\b""").containsMatchIn(lower) -> "DTS Audio"
+                lower.contains("oreality") || lower.contains("real sound") ||
+                    lower.contains("realsound") || lower.contains("holo audio") ||
+                    (lower.contains("oplus") && (lower.contains("audio") || lower.contains("sound") || lower.contains("effect"))) -> "Real Sound / OReality"
+                lower.contains("histen") -> "Huawei Histen"
+                lower.contains("maxxaudio") || lower.contains("waves") -> "Waves MaxxAudio"
+                lower.contains("trubass") || lower.contains("wowhd") || Regex("""\bsrs\b""").containsMatchIn(lower) -> "SRS Audio"
+                lower.contains("spatializer") || lower.contains("spatial audio") -> "Spatial Audio"
+                lower.contains("viper") || lower.contains("jamesdsp") || lower.contains("musicfx") -> "Equalizer Lain Aktif"
+                lower.contains("bass boost") || lower.contains("bassboost") ||
+                    lower.contains("virtualizer") || lower.contains("reverb") -> "Efek Bass/Virtualizer HP"
+                lower.contains("equalizer") -> "Equalizer Bawaan HP"
+                else -> null
+            }
+        }
+
+        /**
+         * Parses active output thread PCM bit-depth format and mixer type from `dumpsys media.audio_flinger`.
+         * Returns `outputFormat to mixerType` (e.g. `"PCM Float 32-bit" to "Fast Mixer"`).
+         */
+        fun parseAudioPipelineFormatAndMixer(audioFlingerDump: String): Pair<String?, String?> {
+            if (audioFlingerDump.isBlank()) return null to null
+            val sections = audioFlingerDump.split(Regex("""(?=Output thread\s+0x)""", RegexOption.IGNORE_CASE))
+                .filter { it.trimStart().startsWith("Output thread", ignoreCase = true) }
+            if (sections.isEmpty()) return null to null
+
+            var bestScore = Int.MIN_VALUE
+            var bestFormat: String? = null
+            var bestMixer: String? = null
+
+            for (section in sections) {
+                val lines = section.lines()
+                val header = lines.firstOrNull().orEmpty()
+                val headerLower = header.lowercase()
+                if (headerLower.contains("telephony") || headerLower.contains("voice_call")) continue
+
+                val typeToken = outputThreadTypeRegex.find(header)?.groupValues?.getOrNull(1)?.uppercase().orEmpty()
+                var standby = true
+                var activeTrackCount = 0
+                var hasFastMixerHot = false
+                var hasFastMixer = false
+                var formatLabel: String? = null
+
+                for (line in lines) {
+                    val t = line.trim()
+                    if (t.startsWith("Standby:", ignoreCase = true)) {
+                        val v = t.substringAfter(':').trim().lowercase()
+                        standby = !(v == "no" || v == "false" || v == "0")
+                    } else if (t.contains("Active tracks", ignoreCase = true)) {
+                        val n = Regex("""(\d+)""").find(t.substringAfter("tracks", ""))?.groupValues?.getOrNull(1)?.toIntOrNull()
+                        if (n != null && n > activeTrackCount) activeTrackCount = n
+                    } else if (t.contains("FastMixer", ignoreCase = true)) {
+                        hasFastMixer = true
+                        if (t.contains("HOT", ignoreCase = true) || t.contains("ACTIVE", ignoreCase = true)) {
+                            hasFastMixerHot = true
+                        }
+                    } else if (t.contains("Fast track", ignoreCase = true) && !t.contains("none", ignoreCase = true)) {
+                        hasFastMixer = true
+                    } else if (formatLabel == null) {
+                        formatLineRegex.find(t)?.let { m ->
+                            formatLabel = normalizeAudioFormat(m.groupValues[1])
+                        }
+                    }
+                }
+
+                val mixerLabel = when {
+                    typeToken.contains("OFFLOAD") -> "Offload"
+                    typeToken.contains("DIRECT") -> "Direct PCM"
+                    typeToken.contains("MMAP") -> "AAudio MMAP"
+                    typeToken.contains("MIXER") -> if (hasFastMixerHot || hasFastMixer) "Fast Mixer" else "Normal Mixer"
+                    typeToken.isNotBlank() -> typeToken.lowercase().replaceFirstChar { it.uppercase() }
+                    else -> null
+                }
+
+                if (formatLabel == null && mixerLabel == null) continue
+
+                var score = 0
+                if (!standby) score += 100
+                if (activeTrackCount > 0) score += 50
+                if (typeToken.contains("OFFLOAD") || typeToken.contains("DIRECT")) score += 20
+                if (hasFastMixerHot) score += 15
+                if (formatLabel != null) score += 10
+                if (mixerLabel != null) score += 5
+
+                if (score > bestScore) {
+                    bestScore = score
+                    bestFormat = formatLabel
+                    bestMixer = mixerLabel
+                }
+            }
+            return bestFormat to bestMixer
+        }
+
+        private fun normalizeAudioFormat(rawFormat: String): String? {
+            val f = rawFormat.lowercase()
+            return when {
+                f.contains("float") || f.contains("0x5") -> "PCM Float 32-bit"
+                f.contains("pcm32") || f.contains("pcm_32") || f.contains("0x3") -> "PCM 32-bit"
+                f.contains("pcm24") || f.contains("pcm_24") || f.contains("8_24") || f.contains("0x4") || f.contains("0x6") -> "PCM 24-bit"
+                f.contains("pcm16") || f.contains("pcm_16") || f.contains("0x1") -> "PCM 16-bit"
+                else -> null
+            }
+        }
+
+        /**
+         * Parses the active Bluetooth A2DP / LE Audio codec (e.g. `LDAC 990kbps • 24-bit`,
+         * `AAC • 16-bit`, `aptX HD`, `SBC`) from `dumpsys bluetooth_manager` (with optional
+         * `media.audio_flinger` fallback). Skips selectable/supported capability lists.
+         */
+        fun parseBluetoothCodecFromDump(
+            btManagerDump: String,
+            audioFlingerDump: String? = null
+        ): String? {
+            fun extractFromLine(line: String): String? {
+                val codecMatch = codecNameRegex.find(line) ?: return null
+                val rawCodec = codecMatch.groupValues[1].uppercase().replace('-', '_').replace(' ', '_')
+                val baseName = when {
+                    rawCodec == "LDAC" -> {
+                        val quality = ldacQualityRegex.find(line)?.groupValues?.getOrNull(1)
+                        when (quality) {
+                            "1000" -> "LDAC 990kbps"
+                            "1001" -> "LDAC 660kbps"
+                            "1002" -> "LDAC 330kbps"
+                            else -> "LDAC"
+                        }
+                    }
+                    rawCodec.startsWith("LHDC") || rawCodec == "LLAC" -> "LHDC"
+                    rawCodec == "APTX_ADAPTIVE" -> "aptX Adaptive"
+                    rawCodec == "APTX_HD" -> "aptX HD"
+                    rawCodec.startsWith("APTX") -> "aptX"
+                    rawCodec == "LC3" -> "LE Audio (LC3)"
+                    rawCodec == "OPUS" -> "Opus"
+                    rawCodec == "AAC" -> "AAC"
+                    rawCodec == "SBC" -> "SBC"
+                    else -> rawCodec
+                }
+                val bits = bitsPerSampleRegex.find(line)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    ?.takeIf { it == 16 || it == 24 || it == 32 }
+                return if (bits != null) "$baseName • ${bits}-bit" else baseName
+            }
+
+            if (btManagerDump.isNotBlank()) {
+                val lines = btManagerDump.lines()
+                // Pass 1: Explicit active/current codec config lines
+                for (i in lines.indices) {
+                    val line = lines[i].trim()
+                    val lower = line.lowercase()
+                    if (lower.contains("selectable") || lower.contains("localcapabilities") || lower.contains("defaultcodec")) {
+                        continue
+                    }
+                    if (lower.contains("mcurrentcodecconfig") ||
+                        lower.contains("current codec") ||
+                        lower.contains("active codec") ||
+                        lower.contains("selected codec")
+                    ) {
+                        val window = (i..minOf(i + 5, lines.lastIndex))
+                            .joinToString(" ") { lines[it].trim() }
+                        extractFromLine(window)?.let { return it }
+                    }
+                }
+                // Pass 2: Active mCodecConfig line outside selectable lists
+                for (line in lines) {
+                    val t = line.trim()
+                    val lower = t.lowercase()
+                    if (lower.contains("selectable") || lower.contains("capabilities") || lower.contains("default")) continue
+                    if (lower.contains("mcodecconfig") || lower.contains("codecname:")) {
+                        extractFromLine(t)?.let { return it }
+                    }
+                }
+            }
+
+            // Pass 3: Fallback scan in media.audio_flinger for A2DP codec tags
+            if (!audioFlingerDump.isNullOrBlank()) {
+                for (line in audioFlingerDump.lines()) {
+                    val lower = line.lowercase()
+                    if (lower.contains("a2dp") || lower.contains("bt_codec")) {
+                        extractFromLine(line)?.let { return it }
+                    }
+                }
+            }
+            return null
+        }
     }
 }

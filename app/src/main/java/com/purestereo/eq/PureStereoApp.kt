@@ -9,7 +9,9 @@ import com.purestereo.eq.audio.DualChannelDynamicsEngine
 import com.purestereo.eq.audio.LiveAudioSpectrumAnalyzer
 import com.purestereo.eq.data.EqRepository
 import com.purestereo.eq.model.ActiveAudioSessionInfo
+import com.purestereo.eq.model.OutputRouteCategory
 import com.purestereo.eq.service.AdbAudioFlingerTracker
+import com.purestereo.eq.service.AudioPipelineDiagnostics
 import com.purestereo.eq.service.EngineKeepAliveJobService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -47,6 +49,9 @@ class PureStereoApp : Application() {
 
     private val _batteryUnrestricted = MutableStateFlow(false)
     val batteryUnrestricted: StateFlow<Boolean> = _batteryUnrestricted.asStateFlow()
+
+    private val _pipelineDiagnostics = MutableStateFlow(AudioPipelineDiagnostics())
+    val pipelineDiagnostics: StateFlow<AudioPipelineDiagnostics> = _pipelineDiagnostics.asStateFlow()
 
     private val appPlaybackCallback = object : AudioManager.AudioPlaybackCallback() {
         override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
@@ -114,10 +119,23 @@ class PureStereoApp : Application() {
         return unrestricted
     }
 
+    suspend fun refreshPipelineDiagnostics(): AudioPipelineDiagnostics = withContext(Dispatchers.IO) {
+        engine.refreshHardwareAudioInfo()
+        val isBt = engine.telemetry.value.outputDevice.routeCategory == OutputRouteCategory.BLUETOOTH
+        val diag = adbTracker.pollAudioPipelineDiagnostics(isBluetoothRouteActive = isBt)
+        engine.setAdbDumpGranted(diag.dumpPermissionGranted)
+        _pipelineDiagnostics.value = diag
+        diag
+    }
+
     suspend fun scanAudioFlingerSessionsNow(): AudioScanResult = withContext(Dispatchers.IO) {
         engine.refreshHardwareAudioInfo()
         val granted = adbTracker.isDumpPermissionGranted()
         engine.setAdbDumpGranted(granted)
+        if (granted) {
+            val isBt = engine.telemetry.value.outputDevice.routeCategory == OutputRouteCategory.BLUETOOTH
+            _pipelineDiagnostics.value = adbTracker.pollAudioPipelineDiagnostics(isBluetoothRouteActive = isBt)
+        }
         val eqState = repository.state.value
         if (eqState.globalMixFallback && engine.isPureGlobalOutputActive()) {
             if (eqState.masterEnabled && !engine.telemetry.value.globalMixAttached) {

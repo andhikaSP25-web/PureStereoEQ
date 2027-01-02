@@ -1,6 +1,8 @@
 package com.purestereo.eq.ui.screens
 
 import android.content.Intent
+import android.provider.OpenableColumns
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -61,6 +63,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -100,11 +103,13 @@ import com.purestereo.eq.data.TargetChannel
 import com.purestereo.eq.model.ChannelPassFilterMode
 import com.purestereo.eq.model.ChannelProfile
 import com.purestereo.eq.model.GraphicBandCount
+import com.purestereo.eq.model.OutputRouteCategory
 import com.purestereo.eq.model.StereoChannelMode
 import com.purestereo.eq.model.StereoEqState
 import com.purestereo.eq.model.StereoPreset
 import com.purestereo.eq.model.formatDbOneDecimal
 import com.purestereo.eq.model.formatFrequencyCompact
+import com.purestereo.eq.service.AudioPipelineDiagnostics
 import com.purestereo.eq.ui.EqViewModel
 import com.purestereo.eq.ui.StereoCurveUiData
 import com.purestereo.eq.ui.components.LinearPrecisionBar
@@ -175,6 +180,13 @@ fun EqualizerMainScreen(
                 Toast.makeText(context, "File preset kosong atau tidak terbaca", Toast.LENGTH_SHORT).show()
                 return@rememberLauncherForActivityResult
             }
+            val displayName = try {
+                context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+            } catch (_: Throwable) {
+                null
+            }
             val bulkPreview = viewModel.previewPresetBackupImport(raw)
             if (bulkPreview != null && bulkPreview.isBulkBundle) {
                 val res = viewModel.importPresetBackupJson(raw, replaceConflicts = false)
@@ -186,13 +198,18 @@ fun EqualizerMainScreen(
                 }
                 return@rememberLauncherForActivityResult
             }
-            val imported = viewModel.importPresetJson(raw)
+            val imported = viewModel.importPresetOrAutoEq(raw, suggestedFileName = displayName)
             if (imported != null) {
                 showImportPresetDialog = false
                 showPresetSheet = false
-                Toast.makeText(context, "Preset \"${imported.name}\" berhasil diimpor", Toast.LENGTH_SHORT).show()
+                val msg = if (imported.category == "AutoEQ") {
+                    "AutoEQ \"${imported.name}\" berhasil diimpor (31 Band)"
+                } else {
+                    "Preset \"${imported.name}\" berhasil diimpor"
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             } else {
-                Toast.makeText(context, "File preset tidak valid atau rusak", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "File preset (.json / AutoEQ .txt) tidak valid", Toast.LENGTH_SHORT).show()
             }
         } catch (_: Throwable) {
             Toast.makeText(context, "Gagal membaca file preset", Toast.LENGTH_SHORT).show()
@@ -972,9 +989,14 @@ fun EqualizerMainScreen(
 
     // Original EqualizerSP Audio Info Studio Dashboard Modal (opened by clicking 1/48K pill)
     if (showAudioInfoDialog) {
+        val pipelineDiagnostics by viewModel.pipelineDiagnostics.collectAsState()
+        LaunchedEffect(telemetry.outputDevice.deviceKey) {
+            viewModel.refreshPipelineDiagnostics()
+        }
         AudioInfoDialog(
             state = state,
             telemetry = telemetry,
+            pipelineDiagnostics = pipelineDiagnostics,
             masterVolumePercent = masterVolumePercent,
             uiAccentColor = uiAccentColor,
             curveMainColor = curveMainColor,
@@ -984,6 +1006,13 @@ fun EqualizerMainScreen(
             onOpenSettings = {
                 showAudioInfoDialog = false
                 onJumpToSettings()
+            },
+            onOpenSystemSoundSettings = {
+                try {
+                    context.startActivity(Intent(Settings.ACTION_SOUND_SETTINGS))
+                } catch (_: Throwable) {
+                    Toast.makeText(context, "Tidak bisa membuka setelan suara HP", Toast.LENGTH_SHORT).show()
+                }
             }
         )
     }
@@ -1136,7 +1165,7 @@ fun EqualizerMainScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Tempel teks preset dari teman atau pilih file preset (.json).",
+                        text = "Tempel teks preset (.json / AutoEQ .txt) atau pilih file.",
                         color = PowerAmoledColors.TextSecondary,
                         fontSize = 12.sp
                     )
@@ -1176,7 +1205,7 @@ fun EqualizerMainScreen(
                                 .padding(vertical = 8.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text("Pilih File (.json)", color = PowerAmoledColors.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                            Text("Pilih File (.json/.txt)", color = PowerAmoledColors.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
 
@@ -1186,7 +1215,7 @@ fun EqualizerMainScreen(
                             importText = it
                             importError = null
                         },
-                        label = { Text("Teks Preset (JSON)") },
+                        label = { Text("Teks Preset (JSON / AutoEQ)") },
                         maxLines = 4,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -1215,16 +1244,17 @@ fun EqualizerMainScreen(
                             }
                             return@TextButton
                         }
-                        val imported = viewModel.importPresetJson(importText)
+                        val imported = viewModel.importPresetOrAutoEq(importText)
                         if (imported != null) {
                             showImportPresetDialog = false
-                            Toast.makeText(
-                                context,
-                                "Preset \"${imported.name}\" berhasil diimpor",
-                                Toast.LENGTH_SHORT
-                            ).show()
+                            val msg = if (imported.category == "AutoEQ") {
+                                "AutoEQ \"${imported.name}\" berhasil diimpor (31 Band)"
+                            } else {
+                                "Preset \"${imported.name}\" berhasil diimpor"
+                            }
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                         } else {
-                            importError = "Format teks preset tidak valid."
+                            importError = "Format preset (.json / AutoEQ .txt) tidak valid."
                         }
                     }
                 ) {
@@ -1486,13 +1516,15 @@ private fun formatSampleRateCompact(sampleRateHz: Int): String {
 private fun AudioInfoDialog(
     state: StereoEqState,
     telemetry: EngineTelemetry,
+    pipelineDiagnostics: AudioPipelineDiagnostics,
     masterVolumePercent: Int,
     uiAccentColor: Color,
     curveMainColor: Color,
     leftColor: Color,
     rightColor: Color,
     onDismiss: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onOpenSystemSoundSettings: () -> Unit
 ) {
     val srKhzText = String.format(Locale.US, "%.1f kHz", telemetry.sampleRateHz / 1000.0)
     val effectiveQ = String.format(
@@ -1545,10 +1577,10 @@ private fun AudioInfoDialog(
         }
     }
     val deviceIcon: ImageVector = when (telemetry.outputDevice.routeCategory) {
-        com.purestereo.eq.model.OutputRouteCategory.BLUETOOTH -> Icons.Default.BluetoothAudio
-        com.purestereo.eq.model.OutputRouteCategory.USB -> Icons.Default.Usb
-        com.purestereo.eq.model.OutputRouteCategory.WIRED -> Icons.Default.Headphones
-        com.purestereo.eq.model.OutputRouteCategory.SPEAKER -> Icons.Default.Speaker
+        OutputRouteCategory.BLUETOOTH -> Icons.Default.BluetoothAudio
+        OutputRouteCategory.USB -> Icons.Default.Usb
+        OutputRouteCategory.WIRED -> Icons.Default.Headphones
+        OutputRouteCategory.SPEAKER -> Icons.Default.Speaker
     }
 
     Dialog(
@@ -1747,6 +1779,47 @@ private fun AudioInfoDialog(
                     }
                 }
 
+                // A2: Active OEM Conflicting Audio Effect Warning Banner (via ADB DUMP)
+                if (pipelineDiagnostics.conflictingOemEffects.isNotEmpty()) {
+                    val warnAmber = PowerAmoledColors.HeadroomWarnYellow
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(warnAmber.copy(alpha = 0.12f))
+                            .border(1.dp, warnAmber.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
+                            .padding(11.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Text(
+                            text = "EFEK AUDIO BAWAAN HP AKTIF",
+                            color = warnAmber,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Text(
+                            text = "Terdeteksi ${pipelineDiagnostics.conflictingOemEffects.joinToString(", ")} ikut aktif. Matikan efek bawaan HP agar suara EqualizerSP murni dan bass tidak ketahan.",
+                            color = PowerAmoledColors.TextPrimary,
+                            fontSize = 11.sp
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(warnAmber.copy(alpha = 0.22f))
+                                .border(1.dp, warnAmber.copy(alpha = 0.75f), RoundedCornerShape(8.dp))
+                                .clickable { onOpenSystemSoundSettings() }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = "Buka Setelan Suara HP",
+                                color = warnAmber,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+
                 // Row B: Core Equalizer & Preamp Spec Card
                 val leftFilterMode = state.leftChannel.passFilterMode
                 val rightFilterMode = state.rightChannel.passFilterMode
@@ -1814,6 +1887,42 @@ private fun AudioInfoDialog(
                         label = "Preamp",
                         value = preampFullText
                     )
+                    // A2 & A3: Live AudioFlinger Pipeline, Bluetooth Codec & OEM Effect Status (ADB DUMP)
+                    if (pipelineDiagnostics.dumpPermissionGranted) {
+                        val pipelineLabel = listOfNotNull(
+                            pipelineDiagnostics.outputFormat,
+                            pipelineDiagnostics.mixerType
+                        ).joinToString(" • ")
+                        if (pipelineLabel.isNotBlank()) {
+                            AudioInfoMetricRow(
+                                label = "Format & Mixer",
+                                value = pipelineLabel,
+                                valueColor = uiAccentColor
+                            )
+                        }
+                        if (telemetry.outputDevice.routeCategory == OutputRouteCategory.BLUETOOTH &&
+                            !pipelineDiagnostics.bluetoothCodec.isNullOrBlank()
+                        ) {
+                            AudioInfoMetricRow(
+                                label = "Codec Bluetooth",
+                                value = pipelineDiagnostics.bluetoothCodec,
+                                valueColor = uiAccentColor
+                            )
+                        }
+                        AudioInfoMetricRow(
+                            label = "Efek Bawaan HP",
+                            value = if (pipelineDiagnostics.conflictingOemEffects.isEmpty()) {
+                                "Bersih ✓"
+                            } else {
+                                "Aktif (${pipelineDiagnostics.conflictingOemEffects.joinToString(", ")})"
+                            },
+                            valueColor = if (pipelineDiagnostics.conflictingOemEffects.isEmpty()) {
+                                uiAccentColor
+                            } else {
+                                PowerAmoledColors.HeadroomWarnYellow
+                            }
+                        )
+                    }
                 }
 
                 // Row C: Tone & Volume 3-Column Strip

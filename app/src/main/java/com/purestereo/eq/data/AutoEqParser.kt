@@ -1,11 +1,15 @@
 package com.purestereo.eq.data
 
+import com.purestereo.eq.audio.BiquadDspMath
 import com.purestereo.eq.model.ChannelProfile
 import com.purestereo.eq.model.EqBand
 import com.purestereo.eq.model.EqMode
+import com.purestereo.eq.model.EqTopology
 import com.purestereo.eq.model.FilterType
 import com.purestereo.eq.model.GraphicBandCount
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.round
 
 /**
  * Parses AutoEQ / EqualizerAPO / Squig.link `.txt` parametric and graphic EQ files.
@@ -129,6 +133,117 @@ object AutoEqParser {
         }
 
         return null
+    }
+
+    /**
+     * Parses either a ParametricEQ or GraphicEQ AutoEQ `.txt` profile and fits it accurately onto
+     * EqualizerSP's 31-Band ISO Cascade graphic EQ using damped iterative cascade compensation so
+     * neighbor band overlap never over-boosts or distorts the target headphone/IEM curve.
+     */
+    fun parseToGraphic31Profile(
+        text: String,
+        baseChannel: ChannelProfile = ChannelProfile(),
+        sampleRateHz: Double = 48000.0
+    ): ParseResult? {
+        val parsed = parse(text, baseChannel) ?: return null
+        val freqs31 = GraphicBandCount.BANDS_31.frequencies()
+        val baseQ = GraphicBandCount.BANDS_31.baseQ
+
+        val targetCurveDb = when (parsed.detectedMode) {
+            EqMode.PARAMETRIC -> {
+                val peqEval = BiquadDspMath.createChannelEvaluator(
+                    channel = parsed.profile.copy(preampDb = 0.0, trimDb = 0.0, bassToneDb = 0.0, trebleToneDb = 0.0),
+                    mode = EqMode.PARAMETRIC,
+                    topology = EqTopology.CASCADE,
+                    sampleRateHz = sampleRateHz,
+                    smoothnessQMultiplier = 1.0
+                )
+                DoubleArray(freqs31.size) { i -> peqEval(freqs31[i]).coerceIn(-24.0, 24.0) }
+            }
+            EqMode.GRAPHIC -> {
+                DoubleArray(freqs31.size) { i ->
+                    parsed.profile.graphicBands.getOrNull(i)?.gainDb?.coerceIn(-24.0, 24.0) ?: 0.0
+                }
+            }
+        }
+
+        // Damped iterative cascade fit (8 passes, < 0.5 ms) so 31-band Cascade response matches targetCurveDb
+        val sliderGains = DoubleArray(freqs31.size) { i -> (targetCurveDb[i] * 0.72).coerceIn(-24.0, 24.0) }
+        repeat(8) {
+            val probeBands = freqs31.mapIndexed { i, f ->
+                EqBand(i, f, sliderGains[i], baseQ, FilterType.PEAKING, true)
+            }
+            val probeEval = BiquadDspMath.createChannelEvaluator(
+                channel = ChannelProfile(graphicBands = probeBands),
+                mode = EqMode.GRAPHIC,
+                topology = EqTopology.CASCADE,
+                sampleRateHz = sampleRateHz,
+                smoothnessQMultiplier = 1.0
+            )
+            for (i in freqs31.indices) {
+                val err = targetCurveDb[i] - probeEval(freqs31[i])
+                sliderGains[i] = (sliderGains[i] + 0.62 * err).coerceIn(-24.0, 24.0)
+            }
+        }
+
+        val finalBands = freqs31.mapIndexed { i, f ->
+            val rounded = (round(sliderGains[i] * 10.0) / 10.0).coerceIn(-24.0, 24.0)
+            EqBand(i, f, rounded, baseQ, FilterType.PEAKING, true)
+        }
+        val finalEval = BiquadDspMath.createChannelEvaluator(
+            channel = ChannelProfile(graphicBands = finalBands),
+            mode = EqMode.GRAPHIC,
+            topology = EqTopology.CASCADE,
+            sampleRateHz = sampleRateHz,
+            smoothnessQMultiplier = 1.0
+        )
+        val (exactPeakDb, _) = BiquadDspMath.findExactPeak(finalEval, finalBands)
+        val safePreampDb = (round((-max(0.0, exactPeakDb)) * 10.0) / 10.0).coerceIn(-24.0, 0.0)
+
+        return ParseResult(
+            profile = ChannelProfile(
+                preampDb = safePreampDb,
+                trimDb = 0.0,
+                bassToneDb = 0.0,
+                bassFreqHz = 90.0,
+                trebleToneDb = 0.0,
+                graphicBands = finalBands
+            ),
+            detectedMode = EqMode.GRAPHIC,
+            summary = "AutoEQ 31-Band (${if (parsed.detectedMode == EqMode.PARAMETRIC) "ParametricEQ" else "GraphicEQ"}, Preamp ${String.format(java.util.Locale.US, "%.1f", safePreampDb)} dB)"
+        )
+    }
+
+    /**
+     * Derives a clean preset name from an AutoEQ filename (e.g. `Sony_WH-1000XM4_GraphicEQ.txt`)
+     * or `#` header comment line inside the file.
+     */
+    fun extractSuggestedName(rawText: String, fileName: String? = null): String {
+        if (!fileName.isNullOrBlank()) {
+            val cleaned = fileName
+                .substringAfterLast('/')
+                .replace(Regex("""\.(txt|json)$""", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("""[_\s-]*(ParametricEQ|GraphicEQ|FixedBandEQ|AutoEQ|Wavelet)$""", RegexOption.IGNORE_CASE), "")
+                .replace('_', ' ')
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+            if (cleaned.isNotBlank()) return cleaned
+        }
+        for (raw in rawText.lines().take(5)) {
+            val trimmed = raw.trim()
+            if (trimmed.startsWith("#")) {
+                val candidate = trimmed.removePrefix("#")
+                    .replace(Regex("""[_\s-]*(ParametricEQ|GraphicEQ|FixedBandEQ|AutoEQ)$""", RegexOption.IGNORE_CASE), "")
+                    .trim()
+                if (candidate.length in 2..48 &&
+                    !candidate.startsWith("Filter", ignoreCase = true) &&
+                    !candidate.startsWith("Preamp", ignoreCase = true)
+                ) {
+                    return candidate
+                }
+            }
+        }
+        return "AutoEQ Impor"
     }
 
     private fun interpolateLogGain(points: List<Pair<Double, Double>>, freq: Double): Double {

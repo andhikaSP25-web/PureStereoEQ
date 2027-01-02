@@ -4,6 +4,7 @@ import com.purestereo.eq.audio.BiquadDspMath
 import com.purestereo.eq.audio.DualChannelDynamicsEngine
 import com.purestereo.eq.audio.EngineTelemetry
 import com.purestereo.eq.data.AutoEqParser
+import com.purestereo.eq.data.EqRepository
 import com.purestereo.eq.data.PresetBackupCodec
 import com.purestereo.eq.model.ActiveAudioSessionInfo
 import com.purestereo.eq.model.ChannelProfile
@@ -12,8 +13,11 @@ import com.purestereo.eq.model.EqMode
 import com.purestereo.eq.model.EqTopology
 import com.purestereo.eq.model.FilterType
 import com.purestereo.eq.model.GraphicBandCount
+import com.purestereo.eq.model.OutputDeviceProfile
+import com.purestereo.eq.model.OutputRouteCategory
 import com.purestereo.eq.model.StageResolutionMode
 import com.purestereo.eq.model.StereoPreset
+import com.purestereo.eq.service.AdbAudioFlingerTracker
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -1347,6 +1351,152 @@ class BiquadDspAndAutoEqTest {
         assertEquals(btId, restoredBt.id)
         assertEquals(btId, replaceOutcome.updatedDeviceBindings["route_bluetooth"])
         assertEquals(4.0, restoredBt.leftChannel.bassToneDb, 0.01)
+    }
+
+    @Test
+    fun adbAntiKillCommandIncludesWhitelistAppOpsAndStandbyBucket() {
+        val cmd = AdbAudioFlingerTracker.BREVENT_ANTI_KILL_CMD
+        assertTrue(cmd.contains("deviceidle whitelist +com.purestereo.eq"))
+        assertTrue(cmd.contains("RUN_ANY_IN_BACKGROUND allow"))
+        assertTrue(cmd.contains("set-standby-bucket com.purestereo.eq active"))
+    }
+
+    @Test
+    fun adbConflictingOemEffectParserFlagsOnlyActiveOemEffectsAndIgnoresOwnEngine() {
+        val dump = """
+            Effect Chains:
+              1 effects for session 0
+              Effect 0:
+                Effect ID: 11
+                Name: Dynamics Processing
+                State: ACTIVE
+                Enabled: YES
+              Effect 1:
+                Effect ID: 12
+                Name: Visualizer
+                Enabled: YES
+              Effect 2:
+                Effect ID: 13
+                Name: Dolby Atmos
+                State: ACTIVE
+                Enabled: YES
+              Effect 3:
+                Effect ID: 14
+                Name: Dirac Sound
+                State: INACTIVE
+                Enabled: NO
+              Effect 4:
+                Effect ID: 15
+                Name: MiSound
+                Enabled: YES
+              Effect 5:
+                Effect ID: 16
+                Name: Volume
+                Enabled: YES
+        """.trimIndent()
+
+        val conflicts = AdbAudioFlingerTracker.parseConflictingOemEffects(dump)
+        assertEquals(listOf("Dolby Atmos", "Mi Sound"), conflicts)
+    }
+
+    @Test
+    fun adbPipelineAndBluetoothCodecParsersExtractActiveFormatMixerAndCodec() {
+        val afDump = """
+            Output thread 0x70001000, name AudioOut_D, tid 1001, type 0 (MIXER):
+              Standby: yes
+              Format: 0x1 (pcm16)
+            Output thread 0x70002000, name AudioOut_15, tid 1002, type 0 (MIXER):
+              Standby: no
+              Active tracks: 1
+              Format: 0x5 (float)
+              FastMixer: state=HOT
+        """.trimIndent()
+
+        val (fmt, mixer) = AdbAudioFlingerTracker.parseAudioPipelineFormatAndMixer(afDump)
+        assertEquals("PCM Float 32-bit", fmt)
+        assertEquals("Fast Mixer", mixer)
+
+        val btDumpLdac = """
+            mCodecSelectableCapabilities: [{codecName:SBC},{codecName:AAC},{codecName:LDAC}]
+            mCurrentCodecConfig: {codecName:LDAC,mCodecType:4,mSampleRate:0x8(96000),mBitsPerSample:0x2(24),mChannelMode:0x2(STEREO),mCodecSpecific1:1000}
+        """.trimIndent()
+        assertEquals("LDAC 990kbps • 24-bit", AdbAudioFlingerTracker.parseBluetoothCodecFromDump(btDumpLdac))
+
+        val btDumpAac = """
+            SelectableCapabilities: {codecName:SBC}
+            Current Codec:
+              codecName: AAC
+              bitsPerSample: 16
+        """.trimIndent()
+        assertEquals("AAC • 16-bit", AdbAudioFlingerTracker.parseBluetoothCodecFromDump(btDumpAac))
+    }
+
+    @Test
+    fun perBluetoothDevicePresetResolutionPrioritizesSpecificDeviceOverGenericRoute() {
+        val xfwBt = OutputDeviceProfile(
+            deviceKey = "route_bluetooth_xfw_bt",
+            displayName = "Bluetooth • XFW-BT",
+            routeType = "Bluetooth",
+            sampleRateHz = 44100,
+            routeCategory = OutputRouteCategory.BLUETOOTH
+        )
+        val tws = OutputDeviceProfile(
+            deviceKey = "route_bluetooth_tws_buds",
+            displayName = "Bluetooth • TWS Buds",
+            routeType = "Bluetooth",
+            sampleRateHz = 48000,
+            routeCategory = OutputRouteCategory.BLUETOOTH
+        )
+
+        val bindings = mapOf(
+            OutputRouteCategory.BLUETOOTH.routeKey to "preset_bt_generic",
+            "route_bluetooth_xfw_bt" to "preset_xfw_sound_system"
+        )
+
+        assertEquals("preset_xfw_sound_system", EqRepository.resolveBoundPresetIdForDevice(xfwBt, bindings))
+        assertEquals("preset_bt_generic", EqRepository.resolveBoundPresetIdForDevice(tws, bindings))
+        assertEquals("route_bluetooth_xfw_bt", EqRepository.resolveAutoRememberKey(xfwBt))
+    }
+
+    @Test
+    fun autoEqParserFitsParametricAndGraphicTxtAccuratelyTo31BandCascade() {
+        val peqTxt = """
+            # Sony WH-1000XM4 ParametricEQ
+            Preamp: -6.2 dB
+            Filter 1: ON LSC Fc 105 Hz Gain 4.5 dB Q 0.70
+            Filter 2: ON PK Fc 250 Hz Gain -3.5 dB Q 1.20
+            Filter 3: ON PK Fc 3200 Hz Gain 4.0 dB Q 2.00
+            Filter 4: ON HSC Fc 10000 Hz Gain 2.0 dB Q 0.70
+        """.trimIndent()
+
+        assertEquals("Sony WH-1000XM4", AutoEqParser.extractSuggestedName(peqTxt))
+        assertEquals("Moondrop Chu II", AutoEqParser.extractSuggestedName("", "Moondrop_Chu_II_GraphicEQ.txt"))
+
+        val peqResult = AutoEqParser.parseToGraphic31Profile(peqTxt)
+        assertNotNull(peqResult)
+        assertEquals(EqMode.GRAPHIC, peqResult!!.detectedMode)
+        assertEquals(31, peqResult.profile.graphicBands.size)
+
+        // Compare fitted 31-band Cascade response against original PEQ target across audible spectrum
+        val origPeq = AutoEqParser.parse(peqTxt)!!
+        val origEval = BiquadDspMath.createChannelEvaluator(origPeq.profile, EqMode.PARAMETRIC, EqTopology.CASCADE, 48000.0, 1.0)
+        val fitEval = BiquadDspMath.createChannelEvaluator(peqResult.profile, EqMode.GRAPHIC, EqTopology.CASCADE, 48000.0, 1.0)
+        val checkFreqs = listOf(40.0, 100.0, 250.0, 1000.0, 3150.0, 10000.0)
+        for (f in checkFreqs) {
+            val err = abs(fitEval(f) - origEval(f))
+            assertTrue("Expected AutoEQ 31-band cascade fit error < 0.7 dB at ${f}Hz, got $err dB", err < 0.7)
+        }
+        // Safe preamp must keep net peak <= 0.1 dB (zero clipping!)
+        val (peakDb, _) = BiquadDspMath.findExactPeak(fitEval, peqResult.profile.graphicBands)
+        assertTrue("Expected net peak <= 0.1 dB after auto-preamp, got ${peakDb + peqResult.profile.preampDb}", peakDb + peqResult.profile.preampDb <= 0.1)
+
+        val graphicTxt = "GraphicEQ: 20 3.0; 40 3.0; 100 1.5; 250 -2.0; 1000 0.0; 4000 2.5; 10000 1.0; 20000 0.0"
+        val graphicResult = AutoEqParser.parseToGraphic31Profile(graphicTxt)
+        assertNotNull(graphicResult)
+        assertEquals(31, graphicResult!!.profile.graphicBands.size)
+        val gEval = BiquadDspMath.createChannelEvaluator(graphicResult.profile, EqMode.GRAPHIC, EqTopology.CASCADE, 48000.0, 1.0)
+        assertTrue("Expected fitted GraphicEQ 40Hz close to +3.0 dB, got ${gEval(40.0)}", abs(gEval(40.0) - 3.0) < 0.6)
+        assertTrue("Expected fitted GraphicEQ 250Hz close to -2.0 dB, got ${gEval(250.0)}", abs(gEval(250.0) - (-2.0)) < 0.6)
     }
 }
 
